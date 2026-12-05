@@ -5,8 +5,10 @@ import android.animation.AnimatorSet;
 import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.app.KeyguardManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -16,6 +18,7 @@ import android.view.animation.LinearInterpolator;
 import android.widget.Button;
 import android.widget.TextView;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -29,6 +32,14 @@ public class IncomingCallActivity extends AppCompatActivity {
     public static final String EXTRA_ANSWERED_REMINDER_JSON = "ultron_answered_reminder_json";
     private String alarmJson;
     private final List<Animator> animators = new ArrayList<>();
+    private final BroadcastReceiver timeoutCloseReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (CallRingService.ACTION_CALL_TIMED_OUT.equals(intent != null ? intent.getAction() : null)) {
+                finish();
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -49,6 +60,26 @@ public class IncomingCallActivity extends AppCompatActivity {
         setContentView(R.layout.activity_incoming_call);
         startHudAnimations();
         bindIntent(getIntent());
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        IntentFilter filter = new IntentFilter(CallRingService.ACTION_CALL_TIMED_OUT);
+        ContextCompat.registerReceiver(
+            this,
+            timeoutCloseReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        );
+    }
+
+    @Override
+    protected void onStop() {
+        try {
+            unregisterReceiver(timeoutCloseReceiver);
+        } catch (Exception ignored) {}
+        super.onStop();
     }
 
     @Override
@@ -154,6 +185,7 @@ public class IncomingCallActivity extends AppCompatActivity {
         String id = "call_" + System.currentTimeMillis();
         String source = "manual";
         String dueAtIso = "";
+        int retryAttempt = 0;
 
         try {
             if (alarmJson != null && !alarmJson.isEmpty()) {
@@ -162,12 +194,14 @@ public class IncomingCallActivity extends AppCompatActivity {
                 title = obj.optString("title", title);
                 source = obj.optString("source", source);
                 dueAtIso = obj.optString("dueAtIso", "");
+                retryAttempt = Math.max(0, obj.optInt("retryAttempt", 0));
             }
         } catch (Exception ignored) {}
 
         TextView titleView = findViewById(R.id.call_title);
         TextView timeView = findViewById(R.id.call_time);
         TextView sourceChip = findViewById(R.id.call_source_chip);
+        TextView ringStateView = findViewById(R.id.call_ring_state);
         titleView.setText(title);
         timeView.setText("SIGNAL TIME // " + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date()));
         if (sourceChip != null) {
@@ -175,6 +209,13 @@ public class IncomingCallActivity extends AppCompatActivity {
                 "calendar".equalsIgnoreCase(source)
                     ? "CALENDAR INTERCEPT // PRIORITY BRIEFING"
                     : "NEURAL REMINDER // PRIORITY CALL"
+            );
+        }
+        if (ringStateView != null) {
+            ringStateView.setText(
+                retryAttempt > 0
+                    ? "RETRY CALL " + retryAttempt + "/2 // INCOMING TRANSMISSION"
+                    : "INCOMING TRANSMISSION..."
             );
         }
 
@@ -188,9 +229,13 @@ public class IncomingCallActivity extends AppCompatActivity {
         Button btnDecline = findViewById(R.id.btn_decline_call);
 
         btnAnswer.setOnClickListener((v) -> answerCall(finalId, finalTitle, finalSource, finalDueAtIso));
-        btnSnooze.setOnClickListener((v) -> snoozeCall(finalTitle, finalSource));
-        btnDecline.setOnClickListener((v) -> declineCall());
+        btnSnooze.setOnClickListener((v) -> snoozeCall(finalId, finalTitle, finalSource));
+        btnDecline.setOnClickListener((v) -> declineCall(finalId));
 
+        if (intent != null && intent.getBooleanExtra("autoSnooze", false)) {
+            snoozeCall(finalId, finalTitle, finalSource);
+            return;
+        }
         if (intent != null && intent.getBooleanExtra("autoAnswer", false)) {
             answerCall(finalId, finalTitle, finalSource, finalDueAtIso);
         }
@@ -202,8 +247,16 @@ public class IncomingCallActivity extends AppCompatActivity {
         startService(stopIntent);
     }
 
+    private void clearPendingRetriesAndNotifs(String id) {
+        if (id == null || id.isEmpty()) return;
+        AlarmScheduler.cancel(this, id);
+        AlarmStore.removeAlarm(this, id);
+        CallRingService.cancelMissedNotification(this, id);
+    }
+
     private void answerCall(String id, String title, String source, String dueAtIso) {
         stopServiceRing();
+        clearPendingRetriesAndNotifs(id);
 
         JSONObject reminderPayload = new JSONObject();
         try {
@@ -241,8 +294,9 @@ public class IncomingCallActivity extends AppCompatActivity {
         finish();
     }
 
-    private void snoozeCall(String title, String source) {
+    private void snoozeCall(String id, String title, String source) {
         stopServiceRing();
+        clearPendingRetriesAndNotifs(id);
         long snoozeTriggerMs = System.currentTimeMillis() + 5 * 60_000L;
         try {
             JSONObject snooze = new JSONObject();
@@ -252,14 +306,16 @@ public class IncomingCallActivity extends AppCompatActivity {
             snooze.put("leadMinutes", 0);
             snooze.put("triggerAtMs", snoozeTriggerMs);
             snooze.put("source", source);
+            snooze.put("retryAttempt", 0);
             AlarmStore.upsertAlarm(this, snooze);
             AlarmScheduler.schedule(this, snooze);
         } catch (Exception ignored) {}
         finish();
     }
 
-    private void declineCall() {
+    private void declineCall(String id) {
         stopServiceRing();
+        clearPendingRetriesAndNotifs(id);
         finish();
     }
 

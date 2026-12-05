@@ -1,13 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#000000"/>
-  <circle cx="256" cy="256" r="196" fill="none" stroke="#00e5ff" stroke-opacity="0.35" stroke-width="6" stroke-dasharray="28 16"/>
-  <circle cx="256" cy="256" r="154" fill="none" stroke="#ff3046" stroke-opacity="0.85" stroke-width="10"/>
-  <circle cx="256" cy="256" r="112" fill="none" stroke="#00e5ff" stroke-opacity="0.65" stroke-width="4" stroke-dasharray="12 10"/>
-  <radialGradient id="core" cx="50%" cy="50%" r="50%">
-    <stop offset="0%" stop-color="#ffffff"/>
-    <stop offset="28%" stop-color="#ff6b7b"/>
-    <stop offset="68%" stop-color="#ff3046"/>
-    <stop offset="100%" stop-color="#ff3046" stop-opacity="0"/>
-  </radialGradient>
-  <circle cx="256" cy="256" r="96" fill="url(#core)"/>
+  <rect width="512" height="512" rx="112" fill="#01050E"/>
+  <circle cx="256" cy="256" r="204" fill="none" stroke="#00E5FF" stroke-opacity="0.45" stroke-width="6" stroke-dasharray="36 16 10 16"/>
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#00E5FF" stroke-opacity="0.85" stroke-width="5"/>
+  <path d="M256 98 L392 150 L374 300 C366 364 316 406 256 430 C196 406 146 364 138 300 L120 150 Z" fill="#18212C" stroke="#8FA3B8" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M256 122 L366 164 L350 294 C343 346 303 382 256 402 C209 382 169 346 162 294 L146 164 Z" fill="#0C131B" stroke="#334155" stroke-width="4"/>
+  <path d="M174 206 L256 246 L338 206 L320 236 L256 268 L192 236 Z" fill="#FF3046"/>
+  <path d="M212 328 Q256 300 300 328" fill="none" stroke="#FF3046" stroke-width="10" stroke-linecap="round"/>
 </svg>

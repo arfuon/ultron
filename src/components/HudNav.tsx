@@ -5,7 +5,10 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Bell, Brain, Cpu, Download, Globe, Sun } from "lucide-react";
 import { loadReminders } from "@/lib/memory";
-import { isAndroidApkRuntime } from "@/lib/native-bridge";
+import {
+  getUltronAlarmPlugin,
+  isAndroidApkRuntime,
+} from "@/lib/native-bridge";
 
 const NAV_ITEMS = [
   { href: "/", label: "Core", icon: Cpu },
@@ -33,6 +36,16 @@ export function HudNav() {
     const refreshReminders = () => {
       const list = loadReminders().filter((r) => !r.completed && !r.notified);
       setActiveReminderCount(list.length);
+      if (isAndroidApkRuntime()) {
+        const plugin = getUltronAlarmPlugin();
+        plugin
+          ?.checkPermissions()
+          .then((p) => {
+            setNotifPerm(p.notifications ? "granted" : "default");
+          })
+          .catch(() => {});
+        return;
+      }
       if (typeof window !== "undefined" && "Notification" in window) {
         setNotifPerm(Notification.permission);
       }
@@ -68,6 +81,18 @@ export function HudNav() {
   };
 
   const handleBellClick = async () => {
+    if (isAndroidApkRuntime()) {
+      const plugin = getUltronAlarmPlugin();
+      if (plugin) {
+        try {
+          const p = await plugin.requestPermissions();
+          setNotifPerm(p.notifications ? "granted" : "default");
+        } catch {
+          // Ignore
+        }
+      }
+      return;
+    }
     if (
       typeof window !== "undefined" &&
       "Notification" in window &&
@@ -88,7 +113,17 @@ export function HudNav() {
       <header className="sticky top-0 z-40 border-b border-[#00e5ff]/20 bg-[#03060c]/88 backdrop-blur-xl pt-[env(safe-area-inset-top)] shadow-[0_4px_24px_rgba(0,0,0,0.65)]">
         <div className="mx-auto max-w-5xl px-3 sm:px-4 h-14 flex items-center justify-between gap-2">
           <Link href="/" className="flex items-center gap-2 shrink-0 group">
-            <span className="h-2.5 w-2.5 sm:h-3 sm:w-3 rounded-full bg-[#ff3046] shadow-[0_0_12px_#ff3046]" />
+            <svg
+              viewBox="0 0 512 512"
+              aria-hidden="true"
+              className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg shadow-[0_0_12px_rgba(0,229,255,0.35)]"
+            >
+              <rect width="512" height="512" rx="112" fill="#01050E" />
+              <circle cx="256" cy="256" r="196" fill="none" stroke="#00E5FF" strokeOpacity="0.8" strokeWidth="14" />
+              <path d="M256 108 L382 156 L364 298 C356 358 310 398 256 420 C202 398 156 358 148 298 L130 156 Z" fill="#18212C" stroke="#94A3B8" strokeWidth="14" strokeLinejoin="round" />
+              <path d="M178 208 L256 248 L334 208 L316 240 L256 272 L196 240 Z" fill="#FF3046" />
+              <path d="M214 328 Q256 302 298 328" fill="none" stroke="#FF3046" strokeWidth="14" strokeLinecap="round" />
+            </svg>
             <span className="font-display tracking-[0.2em] sm:tracking-[0.24em] text-xs sm:text-sm font-bold text-white">
               ULTRON
             </span>

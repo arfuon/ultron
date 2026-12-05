@@ -123,7 +123,10 @@ export default function MemoryPage() {
         const plugin = getUltronAlarmPlugin();
         plugin
           ?.checkPermissions()
-          .then((p) => setApkPerms(p))
+          .then((p) => {
+            setApkPerms(p);
+            setNotifPerm(p.notifications ? "granted" : "default");
+          })
           .catch(() => {});
         plugin
           ?.getRingtoneSettings?.()
@@ -154,6 +157,10 @@ export default function MemoryPage() {
   }, []);
 
   const requestNotifPermission = async () => {
+    if (isAndroidApkRuntime()) {
+      await handleGrantApkPerms();
+      return;
+    }
     if (typeof window === "undefined" || !("Notification" in window)) return;
     try {
       const res = await Notification.requestPermission();
@@ -282,6 +289,7 @@ export default function MemoryPage() {
     try {
       const p = await plugin.requestPermissions();
       setApkPerms(p);
+      setNotifPerm(p.notifications ? "granted" : "default");
       setCallStatus(
         p.exactAlarm && p.notifications
           ? "Android APK Alarm & Full-Screen Call permissions ready!"
@@ -364,6 +372,13 @@ export default function MemoryPage() {
   };
 
   const handleTestBackgroundPush = async () => {
+    if (isAndroidApk) {
+      await handleTestNativeApkRing();
+      setCallStatus(
+        "Android APK uses Native AlarmManager (Web Push not needed) — triggered Native Call & Notification!"
+      );
+      return;
+    }
     setTestingPush(true);
     setCallStatus(null);
     try {
@@ -584,7 +599,11 @@ export default function MemoryPage() {
               disabled={testingPush}
               className="px-3 py-1.5 rounded-full border border-[#00e5ff]/45 bg-[#00e5ff]/10 hover:bg-[#00e5ff]/20 text-cyan-200 text-[11px] font-mono cursor-pointer disabled:opacity-50"
             >
-              {testingPush ? "Sending Push..." : "Test Background Push"}
+              {isAndroidApk
+                ? "Test Background Call"
+                : testingPush
+                ? "Sending Push..."
+                : "Test Background Push"}
             </button>
           </div>
         </div>
@@ -599,14 +618,16 @@ export default function MemoryPage() {
               </span>
               <span
                 className={`px-2 py-0.5 rounded-full text-[10px] border ${
-                  cloudPushReady
+                  isAndroidApk || cloudPushReady
                     ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
                     : vapidConfigured
                     ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
                     : "border-zinc-700 bg-zinc-900 text-zinc-400"
                 }`}
               >
-                {cloudPushReady
+                {isAndroidApk
+                  ? "APK NATIVE ALARM ACTIVE"
+                  : cloudPushReady
                   ? "CLOUD PUSH READY"
                   : vapidConfigured
                   ? "NEEDS QSTASH_TOKEN"

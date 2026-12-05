@@ -32,17 +32,28 @@ public class CallRingService extends Service {
     public static final String ACTION_START_RING = "com.ultron.assistant.ACTION_START_RING";
     public static final String ACTION_STOP_RING = "com.ultron.assistant.ACTION_STOP_RING";
     public static final String ACTION_SNOOZE_RING = "com.ultron.assistant.ACTION_SNOOZE_RING";
+    public static final String ACTION_CALL_TIMED_OUT = "com.ultron.assistant.ACTION_CALL_TIMED_OUT";
     private static final String CHANNEL_ID = "ultron_incoming_call_v2";
+    private static final String MISSED_CHANNEL_ID = "ultron_missed_call_v1";
     private static final int NOTIFICATION_ID = 7701;
     private static final long MAX_RING_MS = 60_000L;
+    private static final int MAX_MISSED_RETRIES = 2;
+    private static final long RETRY_DELAY_MS = 5 * 60_000L;
 
     private MediaPlayer mediaPlayer;
     private Ringtone systemRingtone;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     private Vibrator vibrator;
+    private String activeAlarmJson;
+    private String activeId = "";
+    private String activeTitle = "Scheduled Reminder";
+    private String activeSource = "manual";
+    private String activeDueAtIso = "";
+    private String activeVoiceGender = "male";
+    private int activeRetryAttempt = 0;
     private final Handler timeoutHandler = new Handler(Looper.getMainLooper());
-    private final Runnable timeoutRunnable = this::stopRingingAndSelf;
+    private final Runnable timeoutRunnable = this::handleMissedCallTimeout;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -67,23 +78,37 @@ public class CallRingService extends Service {
         }
 
         String alarmJson = intent != null ? intent.getStringExtra("alarmJson") : null;
+        String id = "call_" + System.currentTimeMillis();
         String title = "Scheduled Reminder";
         String source = "manual";
+        String dueAtIso = "";
+        String voiceGender = "male";
+        int retryAttempt = 0;
         try {
             if (alarmJson != null && !alarmJson.isEmpty()) {
                 JSONObject obj = new JSONObject(alarmJson);
+                String parsedId = obj.optString("id", "");
+                if (!parsedId.isEmpty()) id = parsedId;
                 String parsedTitle = obj.optString("title", "");
-                if (!parsedTitle.isEmpty()) {
-                    title = parsedTitle;
-                }
+                if (!parsedTitle.isEmpty()) title = parsedTitle;
                 String parsedSource = obj.optString("source", "");
-                if (!parsedSource.isEmpty()) {
-                    source = parsedSource;
-                }
+                if (!parsedSource.isEmpty()) source = parsedSource;
+                dueAtIso = obj.optString("dueAtIso", "");
+                voiceGender = obj.optString("voiceGender", "male");
+                retryAttempt = Math.max(0, obj.optInt("retryAttempt", 0));
             }
         } catch (Exception ignored) {}
 
+        activeAlarmJson = alarmJson;
+        activeId = id;
+        activeTitle = title;
+        activeSource = source;
+        activeDueAtIso = dueAtIso;
+        activeVoiceGender = voiceGender;
+        activeRetryAttempt = retryAttempt;
+
         ensureChannel();
+        cancelMissedNotification(this, activeId);
 
         Intent fullScreenIntent = new Intent(this, IncomingCallActivity.class);
         fullScreenIntent.setFlags(
@@ -191,6 +216,133 @@ public class CallRingService extends Service {
         }
 
         return START_NOT_STICKY;
+    }
+
+    public static int missedNotifIdFor(String id) {
+        if (id == null || id.isEmpty()) return 8100;
+        return 8100 + (id.hashCode() & 0x0FFF);
+    }
+
+    public static void cancelMissedNotification(Context context, String id) {
+        NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.cancel(missedNotifIdFor(id));
+        }
+    }
+
+    private void handleMissedCallTimeout() {
+        boolean isTestCall = activeId != null && activeId.startsWith("test_");
+        boolean scheduledRetry = false;
+        int nextRetry = activeRetryAttempt + 1;
+
+        if (!isTestCall && activeRetryAttempt < MAX_MISSED_RETRIES) {
+            long retryTriggerMs = System.currentTimeMillis() + RETRY_DELAY_MS;
+            try {
+                JSONObject retryAlarm = new JSONObject();
+                retryAlarm.put("id", activeId);
+                retryAlarm.put("title", activeTitle);
+                retryAlarm.put("dueAtIso", activeDueAtIso);
+                retryAlarm.put("leadMinutes", 0);
+                retryAlarm.put("triggerAtMs", retryTriggerMs);
+                retryAlarm.put("source", activeSource);
+                retryAlarm.put("voiceGender", activeVoiceGender);
+                retryAlarm.put("retryAttempt", nextRetry);
+                AlarmStore.upsertAlarm(this, retryAlarm);
+                scheduledRetry = AlarmScheduler.schedule(this, retryAlarm);
+            } catch (Exception ignored) {}
+        }
+
+        postMissedCallNotification(scheduledRetry, nextRetry);
+
+        Intent closeUiIntent = new Intent(ACTION_CALL_TIMED_OUT);
+        closeUiIntent.setPackage(getPackageName());
+        sendBroadcast(closeUiIntent);
+
+        stopRingingAndSelf();
+    }
+
+    private void postMissedCallNotification(boolean scheduledRetry, int nextRetry) {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel existing = nm.getNotificationChannel(MISSED_CHANNEL_ID);
+            if (existing == null) {
+                NotificationChannel ch = new NotificationChannel(
+                    MISSED_CHANNEL_ID,
+                    "ULTRON Missed Reminder Calls",
+                    NotificationManager.IMPORTANCE_HIGH
+                );
+                ch.setDescription("Persistent alerts for unanswered ULTRON reminder calls");
+                ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                ch.enableVibration(true);
+                nm.createNotificationChannel(ch);
+            }
+        }
+
+        int missedId = missedNotifIdFor(activeId);
+
+        Intent callbackIntent = new Intent(this, IncomingCallActivity.class);
+        callbackIntent.setFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK |
+            Intent.FLAG_ACTIVITY_SINGLE_TOP |
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        );
+        if (activeAlarmJson != null) {
+            callbackIntent.putExtra("alarmJson", activeAlarmJson);
+        }
+        callbackIntent.putExtra("autoAnswer", true);
+        PendingIntent callbackPi = PendingIntent.getActivity(
+            this,
+            missedId + 1,
+            callbackIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Intent snoozeIntent = new Intent(this, IncomingCallActivity.class);
+        snoozeIntent.setFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK |
+            Intent.FLAG_ACTIVITY_SINGLE_TOP |
+            Intent.FLAG_ACTIVITY_CLEAR_TOP
+        );
+        if (activeAlarmJson != null) {
+            snoozeIntent.putExtra("alarmJson", activeAlarmJson);
+        }
+        snoozeIntent.putExtra("autoSnooze", true);
+        PendingIntent snoozePi = PendingIntent.getActivity(
+            this,
+            missedId + 2,
+            snoozeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        String header = scheduledRetry
+            ? "ULTRON // MISSED CALL (RETRY " + nextRetry + "/" + MAX_MISSED_RETRIES + ")"
+            : "ULTRON // MISSED CALL";
+        String summary = scheduledRetry
+            ? activeTitle + " — Call missed. Re-ringing automatically in 5 min. Tap to answer now."
+            : activeTitle + " — Unanswered. Tap to Call Back & hear 2-way voice briefing.";
+
+        Bitmap largeIcon = BitmapFactory.decodeResource(getResources(), R.mipmap.ic_launcher);
+        NotificationCompat.Builder b = new NotificationCompat.Builder(this, MISSED_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setColor(0xFFFF3046)
+            .setContentTitle(header)
+            .setContentText(activeTitle)
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(summary).setBigContentTitle(header))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setContentIntent(callbackPi)
+            .addAction(0, "Call Back", callbackPi)
+            .addAction(0, "Snooze 5m", snoozePi);
+
+        if (largeIcon != null) {
+            b.setLargeIcon(largeIcon);
+        }
+
+        nm.notify(missedId, b.build());
     }
 
     private void scheduleQuickSnooze(String title, String source) {
