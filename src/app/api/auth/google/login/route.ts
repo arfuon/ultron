@@ -25,6 +25,9 @@ export async function GET(req: NextRequest) {
   const upgrade = req.nextUrl.searchParams.get("upgrade");
   const returnTo = req.nextUrl.searchParams.get("returnTo") || "/google";
   const safeReturnTo = returnTo.startsWith("/") ? returnTo : "/google";
+  const mobileApp =
+    req.nextUrl.searchParams.get("mobileApp") === "1" ||
+    req.headers.get("x-requested-with") === "com.ultron.assistant";
 
   const scopes = [...READONLY_SCOPES];
   if (upgrade === "calendar") {
@@ -51,7 +54,7 @@ export async function GET(req: NextRequest) {
   const res = NextResponse.redirect(authUrl.toString());
   res.cookies.set(
     GOOGLE_STATE_COOKIE,
-    encryptJson({ state, returnTo: safeReturnTo }),
+    encryptJson({ state, returnTo: safeReturnTo, mobileApp }),
     {
       httpOnly: true,
       sameSite: "lax",

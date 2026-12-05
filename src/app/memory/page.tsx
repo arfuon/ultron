@@ -41,6 +41,7 @@ import {
   getUltronAlarmPlugin,
   isAndroidApkRuntime,
   type NativePermissionStatus,
+  type NativeRingtoneSettings,
 } from "@/lib/native-bridge";
 import type {
   MeetingSummary,
@@ -81,6 +82,9 @@ export default function MemoryPage() {
   const [callStatus, setCallStatus] = useState<string | null>(null);
   const [isAndroidApk, setIsAndroidApk] = useState(false);
   const [apkPerms, setApkPerms] = useState<NativePermissionStatus | null>(null);
+  const [ringSettings, setRingSettings] = useState<NativeRingtoneSettings>({
+    mode: "phone",
+  });
   const [remTitle, setRemTitle] = useState("");
   const [remDue, setRemDue] = useState("");
   const [remLead, setRemLead] = useState(10);
@@ -120,6 +124,10 @@ export default function MemoryPage() {
         plugin
           ?.checkPermissions()
           .then((p) => setApkPerms(p))
+          .catch(() => {});
+        plugin
+          ?.getRingtoneSettings?.()
+          .then((r) => setRingSettings(r))
           .catch(() => {});
       }
     });
@@ -301,6 +309,56 @@ export default function MemoryPage() {
     } catch (err) {
       setCallStatus(
         err instanceof Error ? err.message : "Native test call failed"
+      );
+    }
+  };
+
+  const handleSetRingMode = async (mode: "phone" | "ultron") => {
+    const plugin = getUltronAlarmPlugin();
+    if (!plugin?.setRingtoneMode) return;
+    try {
+      const next = await plugin.setRingtoneMode({ mode });
+      setRingSettings(next);
+      setCallStatus(
+        mode === "phone"
+          ? "Call ringtone set to Mobile Default Ringtone (with ULTRON fallback)."
+          : "Call ringtone set to ULTRON Built-in Cyber Ring."
+      );
+    } catch (err) {
+      setCallStatus(
+        err instanceof Error ? err.message : "Could not change ringtone mode"
+      );
+    }
+  };
+
+  const handlePickSystemRingtone = async () => {
+    const plugin = getUltronAlarmPlugin();
+    if (!plugin?.pickSystemRingtone) return;
+    try {
+      const next = await plugin.pickSystemRingtone();
+      setRingSettings(next);
+      if (next.mode === "custom" && next.customName) {
+        setCallStatus(`Selected system ringtone: ${next.customName}`);
+      }
+    } catch (err) {
+      setCallStatus(
+        err instanceof Error ? err.message : "Could not open ringtone picker"
+      );
+    }
+  };
+
+  const handlePickCustomAudio = async () => {
+    const plugin = getUltronAlarmPlugin();
+    if (!plugin?.pickCustomAudio) return;
+    try {
+      const next = await plugin.pickCustomAudio();
+      setRingSettings(next);
+      if (next.mode === "custom" && next.customName) {
+        setCallStatus(`Selected custom audio ringtone: ${next.customName}`);
+      }
+    } catch (err) {
+      setCallStatus(
+        err instanceof Error ? err.message : "Could not pick custom audio file"
       );
     }
   };
@@ -645,6 +703,57 @@ export default function MemoryPage() {
               Reminders automatically schedule an exact Android AlarmManager call
               that rings full-screen over lock screen without Twilio.
             </p>
+
+            <div className="pt-2 border-t border-emerald-500/20 flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-mono text-zinc-300">
+                Ringtone:
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleSetRingMode("phone")}
+                className={`px-2.5 py-1 rounded-full border text-[10px] font-mono cursor-pointer ${
+                  ringSettings.mode === "phone"
+                    ? "border-[#00e5ff]/60 bg-[#00e5ff]/20 text-cyan-100"
+                    : "border-zinc-800 bg-black text-zinc-400"
+                }`}
+              >
+                Phone Default
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSetRingMode("ultron")}
+                className={`px-2.5 py-1 rounded-full border text-[10px] font-mono cursor-pointer ${
+                  ringSettings.mode === "ultron"
+                    ? "border-[#00e5ff]/60 bg-[#00e5ff]/20 text-cyan-100"
+                    : "border-zinc-800 bg-black text-zinc-400"
+                }`}
+              >
+                ULTRON Cyber Ring
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePickSystemRingtone()}
+                className={`px-2.5 py-1 rounded-full border text-[10px] font-mono cursor-pointer ${
+                  ringSettings.mode === "custom"
+                    ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-100"
+                    : "border-zinc-700 bg-black text-zinc-300 hover:border-[#00e5ff]/50"
+                }`}
+              >
+                Pick Phone Ringtone...
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePickCustomAudio()}
+                className="px-2.5 py-1 rounded-full border border-zinc-700 bg-black hover:border-[#00e5ff]/50 text-zinc-300 text-[10px] font-mono cursor-pointer"
+              >
+                Pick Custom MP3/Audio...
+              </button>
+              {ringSettings.mode === "custom" && ringSettings.customName && (
+                <span className="text-[10px] font-mono text-emerald-300">
+                  Active: {ringSettings.customName}
+                </span>
+              )}
+            </div>
           </div>
         )}
 

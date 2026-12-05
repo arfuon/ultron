@@ -9,6 +9,12 @@ export interface NativePermissionStatus {
   fullScreenIntent: boolean;
 }
 
+export interface NativeRingtoneSettings {
+  mode: "phone" | "ultron" | "custom";
+  customUri?: string;
+  customName?: string;
+}
+
 interface UltronAlarmPlugin {
   scheduleCallAlarm(options: {
     id: string;
@@ -35,9 +41,17 @@ interface UltronAlarmPlugin {
     title?: string;
     voiceGender?: VoiceGender;
   }): Promise<{ ok: boolean }>;
+  getRingtoneSettings(): Promise<NativeRingtoneSettings>;
+  setRingtoneMode(options: {
+    mode: "phone" | "ultron" | "custom";
+  }): Promise<NativeRingtoneSettings>;
+  pickSystemRingtone(): Promise<NativeRingtoneSettings>;
+  pickCustomAudio(): Promise<NativeRingtoneSettings>;
   checkPermissions(): Promise<NativePermissionStatus>;
   requestPermissions(): Promise<NativePermissionStatus>;
+  openExternalUrl(options: { url: string }): Promise<{ opened: boolean }>;
   consumePendingAnswer(): Promise<{ reminderJson?: string | null }>;
+  consumePendingAuthHandoff(): Promise<{ url?: string | null }>;
 }
 
 interface CapacitorWindow extends Window {
@@ -137,4 +151,20 @@ export async function cancelNativeCallAlarm(id: string): Promise<void> {
   } catch {
     // Ignore native cleanup failure
   }
+}
+
+export async function startGoogleOAuthLogin(relativeLoginPath: string): Promise<void> {
+  if (typeof window === "undefined") return;
+  const plugin = getUltronAlarmPlugin();
+  if (plugin && isAndroidApkRuntime()) {
+    const sep = relativeLoginPath.includes("?") ? "&" : "?";
+    const fullUrl = `${window.location.origin}${relativeLoginPath}${sep}mobileApp=1`;
+    if (plugin.openExternalUrl) {
+      const res = await plugin.openExternalUrl({ url: fullUrl }).catch(() => null);
+      if (res?.opened) return;
+    }
+    window.open(fullUrl, "_system");
+    return;
+  }
+  window.location.assign(relativeLoginPath);
 }

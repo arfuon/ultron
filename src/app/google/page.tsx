@@ -16,6 +16,7 @@ import {
   Video,
 } from "lucide-react";
 import { SearchConsolePanel } from "@/components/SearchConsolePanel";
+import { startGoogleOAuthLogin } from "@/lib/native-bridge";
 import type {
   CalendarEventItem,
   GoogleAuthStatus,
@@ -165,8 +166,8 @@ export default function GoogleHubPage() {
         error?: string;
       };
       if (resp.status === 403 && data.needsScope === "calendar") {
-        window.location.assign(
-          `${window.location.origin}/api/auth/google/login?upgrade=calendar&returnTo=/google`
+        await startGoogleOAuthLogin(
+          "/api/auth/google/login?upgrade=calendar&returnTo=/google"
         );
         return;
       }
@@ -230,8 +231,8 @@ export default function GoogleHubPage() {
       };
 
       if (resp.status === 403 && data.needsScope === "youtube") {
-        window.location.assign(
-          `${window.location.origin}/api/auth/google/login?upgrade=youtube&returnTo=/google`
+        await startGoogleOAuthLogin(
+          "/api/auth/google/login?upgrade=youtube&returnTo=/google"
         );
         return;
       }
@@ -309,12 +310,17 @@ export default function GoogleHubPage() {
                   .
                 </p>
               </div>
-              <a
-                href="/api/auth/google/login?returnTo=/google"
-                className="px-4 py-2.5 rounded-xl bg-[#ff3046] hover:bg-[#ff3046]/90 text-white text-xs font-mono uppercase tracking-wider glow-red transition"
+              <button
+                type="button"
+                onClick={() =>
+                  void startGoogleOAuthLogin(
+                    "/api/auth/google/login?returnTo=/google"
+                  )
+                }
+                className="px-4 py-2.5 rounded-xl bg-[#ff3046] hover:bg-[#ff3046]/90 text-white text-xs font-mono uppercase tracking-wider glow-red transition cursor-pointer"
               >
                 Sign in with Google (Read-Only)
-              </a>
+              </button>
             </div>
             {auth.redirectUri && (
               <div className="rounded-xl border border-zinc-800 bg-black/80 px-3 py-2 text-[11px] font-mono text-zinc-400 break-all">
@@ -359,36 +365,51 @@ export default function GoogleHubPage() {
                   Search Console: ACTIVE
                 </span>
               ) : (
-                <a
-                  href="/api/auth/google/login?upgrade=searchconsole&returnTo=/google"
-                  className="px-2.5 py-1 rounded-full border border-amber-500/45 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                <button
+                  type="button"
+                  onClick={() =>
+                    void startGoogleOAuthLogin(
+                      "/api/auth/google/login?upgrade=searchconsole&returnTo=/google"
+                    )
+                  }
+                  className="px-2.5 py-1 rounded-full border border-amber-500/45 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 cursor-pointer"
                 >
                   + Grant Search Console Read
-                </a>
+                </button>
               )}
               {auth.hasCalendarWrite ? (
                 <span className="px-2.5 py-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 text-emerald-200">
                   Calendar Write: GRANTED
                 </span>
               ) : (
-                <a
-                  href="/api/auth/google/login?upgrade=calendar&returnTo=/google"
-                  className="px-2.5 py-1 rounded-full border border-amber-500/45 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                <button
+                  type="button"
+                  onClick={() =>
+                    void startGoogleOAuthLogin(
+                      "/api/auth/google/login?upgrade=calendar&returnTo=/google"
+                    )
+                  }
+                  className="px-2.5 py-1 rounded-full border border-amber-500/45 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 cursor-pointer"
                 >
                   + Grant Calendar Write
-                </a>
+                </button>
               )}
               {auth.hasYouTubeWrite ? (
                 <span className="px-2.5 py-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 text-emerald-200">
                   YouTube Reply: GRANTED
                 </span>
               ) : (
-                <a
-                  href="/api/auth/google/login?upgrade=youtube&returnTo=/google"
-                  className="px-2.5 py-1 rounded-full border border-amber-500/45 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                <button
+                  type="button"
+                  onClick={() =>
+                    void startGoogleOAuthLogin(
+                      "/api/auth/google/login?upgrade=youtube&returnTo=/google"
+                    )
+                  }
+                  className="px-2.5 py-1 rounded-full border border-amber-500/45 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20 cursor-pointer"
                 >
                   + Grant YouTube Reply
-                </a>
+                </button>
               )}
             </div>
           </div>

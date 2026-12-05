@@ -36,6 +36,7 @@ import {
   selectRelevantMemories,
   upsertReminder,
 } from "@/lib/memory";
+import { startGoogleOAuthLogin } from "@/lib/native-bridge";
 import { syncReminderToCloud } from "@/lib/push-client";
 import type {
   CalendarDraft,
@@ -1220,8 +1221,8 @@ export default function UltronHomePage() {
       };
 
       if (resp.status === 401 || resp.status === 403 || data.needsScope) {
-        window.location.assign(
-          `${window.location.origin}/api/auth/google/login?upgrade=calendar&returnTo=/`
+        await startGoogleOAuthLogin(
+          "/api/auth/google/login?upgrade=calendar&returnTo=/"
         );
         return;
       }
@@ -1275,10 +1276,10 @@ export default function UltronHomePage() {
   };
 
   return (
-    <div className="mx-auto max-w-4xl px-4 pt-4 pb-10 flex flex-col items-center gap-6">
+    <div className="mx-auto max-w-4xl px-3 sm:px-4 pt-3 sm:pt-4 pb-8 flex flex-col items-center gap-4 sm:gap-6">
       {/* Top Quick Status Strip */}
-      <div className="w-full flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-        <div className="flex items-center gap-2">
+      <div className="w-full flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-2 text-[10px] sm:text-[11px] font-mono">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={() => {
@@ -1340,7 +1341,7 @@ export default function UltronHomePage() {
           </select>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           <VoiceGenderToggle />
 
           <button
@@ -1374,7 +1375,7 @@ export default function UltronHomePage() {
       </div>
 
       {/* CENTERPIECE ULTRON CORE */}
-      <section className="flex flex-col items-center justify-center py-2 w-full">
+      <section className="flex flex-col items-center justify-center py-1 sm:py-2 w-full">
         <UltronCore
           state={coreState}
           audioLevel={audioLevel}
@@ -1390,26 +1391,26 @@ export default function UltronHomePage() {
 
         {/* Live Speech Transcript Preview */}
         {liveTranscript ? (
-          <div className="mt-3 max-w-md px-4 py-2 rounded-xl border border-[#00e5ff]/35 bg-[#00e5ff]/5 text-center text-sm text-cyan-100 font-mono">
+          <div className="mt-3 max-w-md w-full px-4 py-2 rounded-xl border border-[#00e5ff]/35 bg-[#00e5ff]/5 text-center text-sm text-cyan-100 font-mono">
             &ldquo;{liveTranscript}&rdquo;
           </div>
         ) : (
           coreState === "wake_listening" &&
           wakeHeardPreview && (
-            <div className="mt-2 max-w-md px-3 py-1 rounded-lg border border-zinc-800/80 bg-zinc-950/70 text-center text-[11px] text-zinc-500 font-mono">
+            <div className="mt-2 max-w-md w-full px-3 py-1 rounded-lg border border-zinc-800/80 bg-zinc-950/70 text-center text-[11px] text-zinc-500 font-mono truncate">
               Heard: &ldquo;{wakeHeardPreview}&rdquo;
             </div>
           )
         )}
 
         {/* BIG MIC BUTTON + TACTICAL ACTION ROW */}
-        <div className="mt-5 flex flex-wrap items-center justify-center gap-4">
+        <div className="mt-5 w-full max-w-md grid grid-cols-[1fr_auto_1fr] items-center gap-2.5 sm:gap-4">
           <Link
             href="/brief"
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-[#00e5ff]/30 bg-zinc-950/90 hover:bg-[#00e5ff]/10 text-cyan-200 text-xs font-mono uppercase tracking-wider transition glow-cyan"
+            className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border border-[#00e5ff]/30 bg-zinc-950/90 hover:bg-[#00e5ff]/10 text-cyan-200 text-[11px] sm:text-xs font-mono uppercase tracking-wider transition glow-cyan"
           >
-            <Sun className="w-4 h-4 text-[#00e5ff]" />
-            Morning Brief
+            <Sun className="w-4 h-4 text-[#00e5ff] shrink-0" />
+            <span className="truncate">Brief</span>
           </Link>
 
           <button
@@ -1441,19 +1442,19 @@ export default function UltronHomePage() {
               type="button"
               onClick={startMeetingMode}
               disabled={meetingProcessing}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-[#ff3046]/35 bg-zinc-950/90 hover:bg-[#ff3046]/15 text-red-200 text-xs font-mono uppercase tracking-wider transition cursor-pointer disabled:opacity-50"
+              className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border border-[#ff3046]/35 bg-zinc-950/90 hover:bg-[#ff3046]/15 text-red-200 text-[11px] sm:text-xs font-mono uppercase tracking-wider transition cursor-pointer disabled:opacity-50"
             >
-              <Radio className="w-4 h-4 text-[#ff3046]" />
-              Meeting Mode
+              <Radio className="w-4 h-4 text-[#ff3046] shrink-0" />
+              <span className="truncate">Meeting</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={stopAndSummarizeMeeting}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl border border-[#ff3046] bg-[#ff3046]/25 text-white text-xs font-mono uppercase tracking-wider transition cursor-pointer animate-pulse"
+              className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl border border-[#ff3046] bg-[#ff3046]/25 text-white text-[11px] sm:text-xs font-mono uppercase tracking-wider transition cursor-pointer animate-pulse"
             >
-              <Square className="w-3.5 h-3.5 fill-current" />
-              End ({formatTimer(meetingSeconds)})
+              <Square className="w-3.5 h-3.5 fill-current shrink-0" />
+              <span className="truncate">End ({formatTimer(meetingSeconds)})</span>
             </button>
           )}
         </div>

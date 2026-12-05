@@ -1,13 +1,19 @@
 package com.ultron.assistant;
 
 import android.Manifest;
+import android.app.Activity;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.media.Ringtone;
+import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
+import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
@@ -15,6 +21,7 @@ import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -136,6 +143,131 @@ public class UltronAlarmPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getRingtoneSettings(PluginCall call) {
+        call.resolve(buildRingtoneSettings());
+    }
+
+    @PluginMethod
+    public void setRingtoneMode(PluginCall call) {
+        String mode = call.getString("mode", AlarmStore.RINGTONE_MODE_PHONE);
+        Context ctx = getContext();
+        AlarmStore.setRingtoneConfig(ctx, mode, null, null);
+        call.resolve(buildRingtoneSettings());
+    }
+
+    @PluginMethod
+    public void pickSystemRingtone(PluginCall call) {
+        Context ctx = getContext();
+        Intent intent = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
+        intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_RINGTONE);
+        intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Select ULTRON Call Ringtone");
+        intent.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false);
+        intent.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true);
+
+        String existingUri = AlarmStore.getCustomRingtoneUri(ctx);
+        if (existingUri != null && !existingUri.isEmpty()) {
+            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, Uri.parse(existingUri));
+        } else {
+            Uri def = RingtoneManager.getActualDefaultRingtoneUri(ctx, RingtoneManager.TYPE_RINGTONE);
+            if (def != null) {
+                intent.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, def);
+            }
+        }
+        startActivityForResult(call, intent, "handleSystemRingtoneResult");
+    }
+
+    @ActivityCallback
+    private void handleSystemRingtoneResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            call.resolve(buildRingtoneSettings());
+            return;
+        }
+        Uri uri;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            uri = result.getData().getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri.class);
+        } else {
+            @SuppressWarnings("deprecation")
+            Uri legacyUri = result.getData().getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
+            uri = legacyUri;
+        }
+        if (uri != null) {
+            Context ctx = getContext();
+            String label = "Phone System Ringtone";
+            try {
+                Ringtone r = RingtoneManager.getRingtone(ctx, uri);
+                if (r != null) {
+                    String title = r.getTitle(ctx);
+                    if (title != null && !title.isEmpty()) {
+                        label = title;
+                    }
+                }
+            } catch (Exception ignored) {}
+            AlarmStore.setRingtoneConfig(ctx, AlarmStore.RINGTONE_MODE_CUSTOM, uri.toString(), label);
+        }
+        call.resolve(buildRingtoneSettings());
+    }
+
+    @PluginMethod
+    public void pickCustomAudio(PluginCall call) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("audio/*");
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION |
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        );
+        startActivityForResult(call, intent, "handleCustomAudioResult");
+    }
+
+    @ActivityCallback
+    private void handleCustomAudioResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            call.resolve(buildRingtoneSettings());
+            return;
+        }
+        Uri uri = result.getData().getData();
+        if (uri != null) {
+            Context ctx = getContext();
+            try {
+                int takeFlags = result.getData().getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
+                ctx.getContentResolver().takePersistableUriPermission(
+                    uri,
+                    takeFlags != 0 ? takeFlags : Intent.FLAG_GRANT_READ_URI_PERMISSION
+                );
+            } catch (Exception ignored) {}
+
+            String name = resolveDisplayName(ctx, uri);
+            AlarmStore.setRingtoneConfig(ctx, AlarmStore.RINGTONE_MODE_CUSTOM, uri.toString(), name);
+        }
+        call.resolve(buildRingtoneSettings());
+    }
+
+    private String resolveDisplayName(Context ctx, Uri uri) {
+        try (Cursor cursor = ctx.getContentResolver().query(uri, null, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String name = cursor.getString(idx);
+                    if (name != null && !name.isEmpty()) return name;
+                }
+            }
+        } catch (Exception ignored) {}
+        String last = uri.getLastPathSegment();
+        return (last != null && !last.isEmpty()) ? last : "Custom Audio Ringtone";
+    }
+
+    private JSObject buildRingtoneSettings() {
+        Context ctx = getContext();
+        JSObject obj = new JSObject();
+        obj.put("mode", AlarmStore.getRingtoneMode(ctx));
+        obj.put("customUri", AlarmStore.getCustomRingtoneUri(ctx));
+        obj.put("customName", AlarmStore.getCustomRingtoneName(ctx));
+        return obj;
+    }
+
+    @PluginMethod
     public void checkPermissions(PluginCall call) {
         call.resolve(buildPermissionStatus());
     }
@@ -188,10 +320,41 @@ public class UltronAlarmPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openExternalUrl(PluginCall call) {
+        String url = call.getString("url", "");
+        if (url == null || url.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("opened", false);
+            call.resolve(ret);
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            JSObject ret = new JSObject();
+            ret.put("opened", false);
+            call.resolve(ret);
+        }
+    }
+
+    @PluginMethod
     public void consumePendingAnswer(PluginCall call) {
         String json = AlarmStore.consumePendingAnswer(getContext());
         JSObject ret = new JSObject();
         ret.put("reminderJson", json);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void consumePendingAuthHandoff(PluginCall call) {
+        String url = AlarmStore.consumePendingAuthHandoff(getContext());
+        JSObject ret = new JSObject();
+        ret.put("url", url);
         call.resolve(ret);
     }
 

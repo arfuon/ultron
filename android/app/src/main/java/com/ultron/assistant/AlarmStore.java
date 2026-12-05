@@ -12,6 +12,14 @@ public final class AlarmStore {
     private static final String PREFS_NAME = "ultron_native_alarms";
     private static final String KEY_ALARMS = "alarms_json";
     private static final String KEY_PENDING_ANSWER = "pending_answer_json";
+    private static final String KEY_PENDING_AUTH_URL = "pending_auth_handoff_url";
+    private static final String KEY_RINGTONE_MODE = "ringtone_mode";
+    private static final String KEY_CUSTOM_URI = "custom_ringtone_uri";
+    private static final String KEY_CUSTOM_NAME = "custom_ringtone_name";
+
+    public static final String RINGTONE_MODE_PHONE = "phone";
+    public static final String RINGTONE_MODE_ULTRON = "ultron";
+    public static final String RINGTONE_MODE_CUSTOM = "custom";
 
     private AlarmStore() {}
 
@@ -86,5 +94,54 @@ public final class AlarmStore {
             p.edit().remove(KEY_PENDING_ANSWER).apply();
         }
         return val;
+    }
+
+    public static synchronized void setPendingAuthHandoff(Context context, String url) {
+        if (url == null || url.isEmpty()) return;
+        prefs(context).edit().putString(KEY_PENDING_AUTH_URL, url).apply();
+    }
+
+    public static synchronized String consumePendingAuthHandoff(Context context) {
+        SharedPreferences p = prefs(context);
+        String val = p.getString(KEY_PENDING_AUTH_URL, null);
+        if (val != null) {
+            p.edit().remove(KEY_PENDING_AUTH_URL).apply();
+        }
+        return val;
+    }
+
+    public static synchronized void setRingtoneConfig(
+        Context context,
+        String mode,
+        String customUri,
+        String customName
+    ) {
+        SharedPreferences.Editor ed = prefs(context).edit();
+        String safeMode =
+            RINGTONE_MODE_ULTRON.equals(mode)
+                ? RINGTONE_MODE_ULTRON
+                : RINGTONE_MODE_CUSTOM.equals(mode)
+                    ? RINGTONE_MODE_CUSTOM
+                    : RINGTONE_MODE_PHONE;
+        ed.putString(KEY_RINGTONE_MODE, safeMode);
+        if (customUri != null) {
+            ed.putString(KEY_CUSTOM_URI, customUri);
+        }
+        if (customName != null) {
+            ed.putString(KEY_CUSTOM_NAME, customName);
+        }
+        ed.apply();
+    }
+
+    public static synchronized String getRingtoneMode(Context context) {
+        return prefs(context).getString(KEY_RINGTONE_MODE, RINGTONE_MODE_PHONE);
+    }
+
+    public static synchronized String getCustomRingtoneUri(Context context) {
+        return prefs(context).getString(KEY_CUSTOM_URI, "");
+    }
+
+    public static synchronized String getCustomRingtoneName(Context context) {
+        return prefs(context).getString(KEY_CUSTOM_NAME, "");
     }
 }

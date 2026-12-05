@@ -234,6 +234,13 @@ export function ReminderEngine() {
       const plugin = getUltronAlarmPlugin();
       if (!plugin) return;
       try {
+        if (plugin.consumePendingAuthHandoff) {
+          const authRes = await plugin.consumePendingAuthHandoff();
+          if (authRes?.url) {
+            window.location.replace(authRes.url);
+            return;
+          }
+        }
         const res = await plugin.consumePendingAnswer();
         if (res.reminderJson) {
           const parsed = JSON.parse(res.reminderJson) as ReminderItem;

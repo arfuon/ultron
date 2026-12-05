@@ -549,53 +549,68 @@ export function UltronCallModal({
       role="dialog"
       aria-modal="true"
       aria-label="ULTRON Two-Way Reminder Call"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/92 backdrop-blur-xl px-4 py-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#02050b]/95 backdrop-blur-2xl px-4 py-4"
     >
-      <div className="w-full max-w-md rounded-3xl border border-[#ff3046]/50 bg-gradient-to-b from-zinc-950 via-black to-zinc-950 p-5 shadow-[0_0_60px_rgba(255,48,70,0.3)] flex flex-col items-center text-center gap-4 max-h-[92vh]">
-        <div className="w-full flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 px-3 py-1 rounded-full border border-[#00e5ff]/40 bg-[#00e5ff]/10 font-mono text-[10px] tracking-[0.16em] uppercase text-cyan-200">
+      <div className="relative w-full max-w-md rounded-3xl border border-[#00e5ff]/40 bg-gradient-to-b from-[#040d18] via-[#020409] to-[#08030a] p-5 shadow-[0_0_80px_rgba(0,229,255,0.22)] flex flex-col items-center text-center gap-4 max-h-[92vh] overflow-hidden">
+        {/* Futuristic HUD Corner Brackets */}
+        <span className="pointer-events-none absolute top-3 left-3 w-4 h-4 border-t-2 border-l-2 border-[#00e5ff]/80 rounded-tl-md" />
+        <span className="pointer-events-none absolute top-3 right-3 w-4 h-4 border-t-2 border-r-2 border-[#00e5ff]/80 rounded-tr-md" />
+        <span className="pointer-events-none absolute bottom-3 left-3 w-4 h-4 border-b-2 border-l-2 border-[#ff3046]/80 rounded-bl-md" />
+        <span className="pointer-events-none absolute bottom-3 right-3 w-4 h-4 border-b-2 border-r-2 border-[#ff3046]/80 rounded-br-md" />
+
+        <div className="w-full flex items-center justify-between gap-2 pt-1">
+          <div className="flex items-center gap-2 px-3 py-1 rounded-full border border-[#00e5ff]/45 bg-[#00e5ff]/10 font-mono text-[10px] tracking-[0.18em] uppercase text-cyan-200 shadow-[0_0_16px_rgba(0,229,255,0.2)]">
             <Radio className="w-3 h-3 text-[#ff3046] animate-pulse" />
             {isConnected
-              ? `2-WAY CALL // ${formatDuration(callSeconds)}`
-              : "INCOMING ULTRON CALL"}
+              ? `NEURAL LINK // ${formatDuration(callSeconds)}`
+              : "INCOMING TRANSMISSION"}
           </div>
 
-          {isConnected && (
+          {isConnected ? (
             <button
               type="button"
               onClick={() => setTwoWayAutoListen((v) => !v)}
-              className={`px-2.5 py-1 rounded-full border text-[10px] font-mono cursor-pointer ${
+              className={`px-2.5 py-1 rounded-full border text-[10px] font-mono cursor-pointer transition-colors ${
                 twoWayAutoListen
-                  ? "border-emerald-500/45 bg-emerald-500/10 text-emerald-300"
+                  ? "border-emerald-400/55 bg-emerald-500/15 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.25)]"
                   : "border-zinc-800 bg-zinc-950 text-zinc-500"
               }`}
             >
               Auto-Mic: {twoWayAutoListen ? "ON" : "OFF"}
             </button>
+          ) : (
+            <span className="px-2.5 py-1 rounded-full border border-[#ff3046]/45 bg-[#ff3046]/10 font-mono text-[9px] tracking-[0.16em] uppercase text-red-200">
+              ENCRYPTED
+            </span>
           )}
         </div>
 
-        {/* Caller Avatar */}
-        <div className="relative flex items-center justify-center w-24 h-24 shrink-0">
-          {(phase === "ringing" || phase === "listening") && (
+        {/* Multi-Ring Futuristic HUD Core */}
+        <div className="relative flex items-center justify-center w-32 h-32 shrink-0">
+          {(phase === "ringing" || phase === "listening" || phase === "speaking") && (
             <span
               className={`absolute inset-0 rounded-full border-2 animate-ping ${
                 phase === "listening"
-                  ? "border-emerald-400/60"
-                  : "border-[#ff3046]/60"
+                  ? "border-emerald-400/50"
+                  : phase === "speaking"
+                  ? "border-[#00e5ff]/50"
+                  : "border-[#ff3046]/55"
               }`}
             />
           )}
           <span
-            className={`absolute inset-2 rounded-full border ${
+            className="absolute inset-1 rounded-full border border-dashed border-[#00e5ff]/60 animate-[spin_9s_linear_infinite]"
+          />
+          <span
+            className={`absolute inset-3 rounded-full border-2 border-dashed animate-[spin_6s_linear_infinite_reverse] ${
               phase === "listening"
-                ? "border-emerald-400 shadow-[0_0_28px_rgba(16,185,129,0.5)]"
+                ? "border-emerald-400/80 shadow-[0_0_24px_rgba(16,185,129,0.4)]"
                 : phase === "speaking"
-                ? "border-[#00e5ff] shadow-[0_0_28px_rgba(0,229,255,0.5)]"
-                : "border-[#ff3046] shadow-[0_0_28px_rgba(255,48,70,0.45)]"
+                ? "border-[#00e5ff]/90 shadow-[0_0_24px_rgba(0,229,255,0.45)]"
+                : "border-[#ff3046]/80 shadow-[0_0_24px_rgba(255,48,70,0.45)]"
             }`}
           />
-          <div className="relative z-10 w-16 h-16 rounded-full bg-zinc-950 border border-zinc-800 flex flex-col items-center justify-center">
+          <div className="relative z-10 w-20 h-20 rounded-full bg-gradient-to-b from-[#07192c] to-[#02060d] border border-[#00e5ff]/70 shadow-[inset_0_0_20px_rgba(0,229,255,0.28)] flex flex-col items-center justify-center">
             {phase === "listening" ? (
               <Mic className="w-6 h-6 text-emerald-400 animate-pulse" />
             ) : phase === "thinking" ? (
@@ -605,19 +620,45 @@ export function UltronCallModal({
             ) : (
               <Phone className="w-6 h-6 text-[#ff3046] animate-bounce" />
             )}
-            <span className="font-display text-[8px] tracking-[0.22em] text-zinc-300 mt-1">
+            <span className="font-display text-[9px] tracking-[0.24em] text-cyan-200 mt-1">
               ULTRON
             </span>
           </div>
         </div>
 
-        {/* Reminder Title */}
-        <div className="space-y-1">
-          <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+        {/* Live Telemetry Equalizer */}
+        <div className="flex items-center justify-center gap-1 h-4">
+          {[10, 16, 12, 18, 14, 16, 10].map((h, idx) => (
+            <span
+              key={idx}
+              style={{
+                height: `${
+                  phase === "ringing" || phase === "speaking" || phase === "listening"
+                    ? h
+                    : 4
+                }px`,
+                animationDelay: `${idx * 90}ms`,
+              }}
+              className={`w-1 rounded-full transition-all ${
+                phase === "listening"
+                  ? "bg-emerald-400 animate-pulse"
+                  : phase === "speaking"
+                  ? "bg-[#00e5ff] animate-pulse"
+                  : phase === "ringing"
+                  ? "bg-[#ff3046] animate-pulse"
+                  : "bg-zinc-700"
+              }`}
+            />
+          ))}
+        </div>
+
+        {/* Reminder HUD Card */}
+        <div className="w-full rounded-2xl border border-[#00e5ff]/25 bg-[#040c16]/85 px-4 py-3 space-y-1">
+          <div className="font-mono text-[10px] uppercase tracking-[0.18em] text-[#00e5ff]/80">
             {call.item.source === "calendar"
-              ? "Meeting Reminder"
-              : "Task Reminder"}{" "}
-            · {call.timeStr}
+              ? "MEETING BRIEFING"
+              : "PRIORITY REMINDER"}{" "}
+            {"//"} {call.timeStr}
           </div>
           <h3 className="text-base font-semibold text-white leading-snug">
             {call.item.title}

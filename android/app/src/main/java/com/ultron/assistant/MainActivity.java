@@ -1,32 +1,59 @@
 package com.ultron.assistant;
 
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
 import com.getcapacitor.BridgeActivity;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
+    private static final String APP_ORIGIN = "https://ultron-seven-beta.vercel.app";
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(UltronAlarmPlugin.class);
         super.onCreate(savedInstanceState);
-        handleAnswerIntent(getIntent());
+        handleIncomingIntent(getIntent(), false);
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleAnswerIntent(intent);
+        handleIncomingIntent(intent, true);
     }
 
-    private void handleAnswerIntent(Intent intent) {
+    private void handleIncomingIntent(Intent intent, boolean isWarmNewIntent) {
         if (intent == null) return;
+
+        // 1. Handle Google OAuth handoff deep link: com.ultron.assistant://auth?token=...&returnTo=...
+        Uri data = intent.getData();
+        if (data != null && "com.ultron.assistant".equals(data.getScheme()) && "auth".equals(data.getHost())) {
+            String token = data.getQueryParameter("token");
+            String returnTo = data.getQueryParameter("returnTo");
+            if (token != null && !token.isEmpty()) {
+                String safeReturn = (returnTo != null && returnTo.startsWith("/")) ? returnTo : "/google";
+                final String handoffUrl =
+                    APP_ORIGIN +
+                    "/api/auth/google/handoff?token=" + Uri.encode(token) +
+                    "&returnTo=" + Uri.encode(safeReturn);
+                if (isWarmNewIntent && getBridge() != null && getBridge().getWebView() != null) {
+                    getBridge().getWebView().post(() ->
+                        getBridge().getWebView().loadUrl(handoffUrl)
+                    );
+                } else {
+                    AlarmStore.setPendingAuthHandoff(this, handoffUrl);
+                }
+            }
+            return;
+        }
+
+        // 2. Handle Answered Call deep payload from IncomingCallActivity
         String reminderJson = intent.getStringExtra(IncomingCallActivity.EXTRA_ANSWERED_REMINDER_JSON);
         if (reminderJson == null || reminderJson.isEmpty()) return;
 
         AlarmStore.setPendingAnswer(this, reminderJson);
-        if (getBridge() != null && getBridge().getWebView() != null) {
+        if (isWarmNewIntent && getBridge() != null && getBridge().getWebView() != null) {
             final String quoted = JSONObject.quote(reminderJson);
             getBridge().getWebView().post(() ->
                 getBridge().getWebView().evaluateJavascript(

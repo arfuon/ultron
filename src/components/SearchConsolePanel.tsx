@@ -14,6 +14,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { loadVoiceGender } from "@/lib/memory";
+import { startGoogleOAuthLogin } from "@/lib/native-bridge";
 import type {
   SearchConsoleDashboard,
   SearchConsoleSeoAdvice,
@@ -222,12 +223,17 @@ export function SearchConsolePanel({
               ULTRON can inspect website clicks, impressions, and SEO wins.
             </p>
           </div>
-          <a
-            href="/api/auth/google/login?upgrade=searchconsole&returnTo=/google"
-            className="px-3.5 py-2 rounded-xl bg-[#00e5ff]/20 hover:bg-[#00e5ff]/30 border border-[#00e5ff]/50 text-cyan-100 text-xs font-mono uppercase tracking-wider"
+          <button
+            type="button"
+            onClick={() =>
+              void startGoogleOAuthLogin(
+                "/api/auth/google/login?upgrade=searchconsole&returnTo=/google"
+              )
+            }
+            className="px-3.5 py-2 rounded-xl bg-[#00e5ff]/20 hover:bg-[#00e5ff]/30 border border-[#00e5ff]/50 text-cyan-100 text-xs font-mono uppercase tracking-wider cursor-pointer"
           >
             + Grant Search Console Read
-          </a>
+          </button>
         </div>
       ) : error ? (
         <div className="rounded-xl border border-[#ff3046]/45 bg-[#ff3046]/10 p-3 text-xs font-mono text-red-200">

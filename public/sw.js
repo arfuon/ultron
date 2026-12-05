@@ -22,8 +22,8 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("push", (event) => {
   let payload = {
-    title: "ULTRON CALLING // REMINDER",
-    body: "Boss, aapka scheduled reminder aa gaya hai.",
+    title: "ULTRON // INCOMING NEURAL CALL",
+    body: "Boss, aapka scheduled briefing ready hai — tap to answer.",
     url: "/",
     tag: `ultron-push-${Date.now()}`,
     reminder: null,
@@ -50,10 +50,11 @@ self.addEventListener("push", (event) => {
       body: payload.body,
       icon: "/icons/icon-192.png",
       badge: "/icons/icon-192.png",
-      vibrate: [400, 180, 400, 180, 400],
+      vibrate: [300, 120, 300, 120, 600],
       requireInteraction: true,
+      renotify: true,
       tag: payload.tag,
-      actions: [{ action: "answer", title: "Answer Call" }],
+      actions: [{ action: "answer", title: "Answer 2-Way Call" }],
       data: {
         url: payload.url || "/",
         reminder: payload.reminder || null,
