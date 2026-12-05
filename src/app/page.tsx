@@ -1659,7 +1659,7 @@ export default function UltronHomePage() {
             </div>
           </div>
         ) : (
-          <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
+          <div className="space-y-3 sm:max-h-[480px] sm:overflow-y-auto sm:pr-1">
             {[...messages].reverse().map((msg) => (
               <div
                 key={msg.id}

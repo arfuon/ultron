@@ -551,7 +551,7 @@ export function UltronCallModal({
       aria-label="ULTRON Two-Way Reminder Call"
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#02050b]/95 backdrop-blur-2xl px-4 py-4"
     >
-      <div className="relative w-full max-w-md rounded-3xl border border-[#00e5ff]/40 bg-gradient-to-b from-[#040d18] via-[#020409] to-[#08030a] p-5 shadow-[0_0_80px_rgba(0,229,255,0.22)] flex flex-col items-center text-center gap-4 max-h-[92vh] overflow-hidden">
+      <div className="relative w-full max-w-md rounded-3xl border border-[#00e5ff]/40 bg-gradient-to-b from-[#040d18] via-[#020409] to-[#08030a] p-5 shadow-[0_0_80px_rgba(0,229,255,0.22)] flex flex-col items-center text-center gap-4 max-h-[92dvh] overflow-y-auto">
         {/* Futuristic HUD Corner Brackets */}
         <span className="pointer-events-none absolute top-3 left-3 w-4 h-4 border-t-2 border-l-2 border-[#00e5ff]/80 rounded-tl-md" />
         <span className="pointer-events-none absolute top-3 right-3 w-4 h-4 border-t-2 border-r-2 border-[#00e5ff]/80 rounded-tr-md" />

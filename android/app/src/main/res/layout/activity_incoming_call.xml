@@ -1,272 +1,278 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/hud_call_bg"
-    android:gravity="center_horizontal"
-    android:orientation="vertical"
-    android:paddingLeft="24dp"
-    android:paddingRight="24dp"
-    android:paddingTop="40dp"
-    android:paddingBottom="28dp">
+    android:fillViewport="true">
 
-    <!-- Top Telemetry Pill -->
     <LinearLayout
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@drawable/hud_pill_badge"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingLeft="14dp"
-        android:paddingRight="14dp"
-        android:paddingTop="6dp"
-        android:paddingBottom="6dp">
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingLeft="24dp"
+        android:paddingRight="24dp"
+        android:paddingTop="36dp"
+        android:paddingBottom="28dp">
 
-        <TextView
-            android:id="@+id/call_badge"
+        <!-- Top Telemetry Pill -->
+        <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:fontFamily="monospace"
-            android:letterSpacing="0.16"
-            android:text="ULTRON // NEURAL CALL"
-            android:textColor="#00E5FF"
-            android:textSize="11sp"
-            android:textStyle="bold" />
-    </LinearLayout>
-
-    <TextView
-        android:id="@+id/call_ring_state"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:fontFamily="monospace"
-        android:letterSpacing="0.14"
-        android:text="INCOMING TRANSMISSION..."
-        android:textColor="#FF6B7F"
-        android:textSize="11sp"
-        android:textStyle="bold" />
-
-    <!-- Animated Concentric ULTRON Reactor Orb -->
-    <FrameLayout
-        android:layout_width="210dp"
-        android:layout_height="210dp"
-        android:layout_marginTop="24dp">
-
-        <ImageView
-            android:id="@+id/hud_pulse_glow"
-            android:layout_width="206dp"
-            android:layout_height="206dp"
-            android:layout_gravity="center"
-            android:contentDescription="Pulse ring"
-            android:src="@drawable/hud_ring_outer" />
-
-        <ImageView
-            android:id="@+id/hud_ring_outer_view"
-            android:layout_width="192dp"
-            android:layout_height="192dp"
-            android:layout_gravity="center"
-            android:contentDescription="Outer telemetry ring"
-            android:src="@drawable/hud_ring_outer" />
-
-        <ImageView
-            android:id="@+id/hud_ring_inner_view"
-            android:layout_width="156dp"
-            android:layout_height="156dp"
-            android:layout_gravity="center"
-            android:contentDescription="Inner scanner ring"
-            android:src="@drawable/hud_ring_inner" />
-
-        <LinearLayout
-            android:id="@+id/hud_core_container"
-            android:layout_width="118dp"
-            android:layout_height="118dp"
-            android:layout_gravity="center"
-            android:background="@drawable/hud_core_orb"
-            android:gravity="center"
-            android:orientation="vertical">
+            android:background="@drawable/hud_pill_badge"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingLeft="14dp"
+            android:paddingRight="14dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="6dp">
 
             <TextView
+                android:id="@+id/call_badge"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:fontFamily="monospace"
-                android:letterSpacing="0.22"
-                android:text="ULTRON"
+                android:letterSpacing="0.16"
+                android:text="ULTRON // NEURAL CALL"
                 android:textColor="#00E5FF"
-                android:textSize="18sp"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/call_ring_state"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:fontFamily="monospace"
+            android:letterSpacing="0.14"
+            android:text="INCOMING TRANSMISSION..."
+            android:textColor="#FF6B7F"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <!-- Animated Concentric ULTRON Reactor Orb -->
+        <FrameLayout
+            android:layout_width="210dp"
+            android:layout_height="210dp"
+            android:layout_marginTop="20dp">
+
+            <ImageView
+                android:id="@+id/hud_pulse_glow"
+                android:layout_width="206dp"
+                android:layout_height="206dp"
+                android:layout_gravity="center"
+                android:contentDescription="Pulse ring"
+                android:src="@drawable/hud_ring_outer" />
+
+            <ImageView
+                android:id="@+id/hud_ring_outer_view"
+                android:layout_width="192dp"
+                android:layout_height="192dp"
+                android:layout_gravity="center"
+                android:contentDescription="Outer telemetry ring"
+                android:src="@drawable/hud_ring_outer" />
+
+            <ImageView
+                android:id="@+id/hud_ring_inner_view"
+                android:layout_width="156dp"
+                android:layout_height="156dp"
+                android:layout_gravity="center"
+                android:contentDescription="Inner scanner ring"
+                android:src="@drawable/hud_ring_inner" />
+
+            <LinearLayout
+                android:id="@+id/hud_core_container"
+                android:layout_width="118dp"
+                android:layout_height="118dp"
+                android:layout_gravity="center"
+                android:background="@drawable/hud_core_orb"
+                android:gravity="center"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:letterSpacing="0.22"
+                    android:text="ULTRON"
+                    android:textColor="#00E5FF"
+                    android:textSize="18sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:fontFamily="monospace"
+                    android:letterSpacing="0.12"
+                    android:text="CORE v4"
+                    android:textColor="#9967E8F9"
+                    android:textSize="9sp" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <!-- Animated Signal Waveform Bars -->
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <View
+                android:id="@+id/wave_bar_1"
+                android:layout_width="4dp"
+                android:layout_height="14dp"
+                android:layout_marginLeft="3dp"
+                android:layout_marginRight="3dp"
+                android:background="@drawable/hud_wave_bar" />
+
+            <View
+                android:id="@+id/wave_bar_2"
+                android:layout_width="4dp"
+                android:layout_height="24dp"
+                android:layout_marginLeft="3dp"
+                android:layout_marginRight="3dp"
+                android:background="@drawable/hud_wave_bar" />
+
+            <View
+                android:id="@+id/wave_bar_3"
+                android:layout_width="4dp"
+                android:layout_height="30dp"
+                android:layout_marginLeft="3dp"
+                android:layout_marginRight="3dp"
+                android:background="@drawable/hud_wave_bar" />
+
+            <View
+                android:id="@+id/wave_bar_4"
+                android:layout_width="4dp"
+                android:layout_height="22dp"
+                android:layout_marginLeft="3dp"
+                android:layout_marginRight="3dp"
+                android:background="@drawable/hud_wave_bar" />
+
+            <View
+                android:id="@+id/wave_bar_5"
+                android:layout_width="4dp"
+                android:layout_height="16dp"
+                android:layout_marginLeft="3dp"
+                android:layout_marginRight="3dp"
+                android:background="@drawable/hud_wave_bar" />
+
+            <View
+                android:id="@+id/wave_bar_6"
+                android:layout_width="4dp"
+                android:layout_height="26dp"
+                android:layout_marginLeft="3dp"
+                android:layout_marginRight="3dp"
+                android:background="@drawable/hud_wave_bar" />
+
+            <View
+                android:id="@+id/wave_bar_7"
+                android:layout_width="4dp"
+                android:layout_height="14dp"
+                android:layout_marginLeft="3dp"
+                android:layout_marginRight="3dp"
+                android:background="@drawable/hud_wave_bar" />
+        </LinearLayout>
+
+        <!-- Glassmorphic Reminder Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/hud_card_glass"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:padding="18dp">
+
+            <TextView
+                android:id="@+id/call_source_chip"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:letterSpacing="0.16"
+                android:text="PRIORITY BRIEFING // REMINDER"
+                android:textColor="#94A3B8"
+                android:textSize="10sp" />
+
+            <TextView
+                android:id="@+id/call_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center"
+                android:text="Scheduled Reminder"
+                android:textColor="#F8FAFC"
+                android:textSize="22sp"
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/call_time"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="3dp"
+                android:layout_marginTop="8dp"
                 android:fontFamily="monospace"
-                android:letterSpacing="0.12"
-                android:text="CORE v4"
-                android:textColor="#9967E8F9"
-                android:textSize="9sp" />
+                android:letterSpacing="0.1"
+                android:text="Now"
+                android:textColor="#00E5FF"
+                android:textSize="13sp" />
         </LinearLayout>
-    </FrameLayout>
-
-    <!-- Animated Signal Waveform Bars -->
-    <LinearLayout
-        android:layout_width="wrap_content"
-        android:layout_height="34dp"
-        android:layout_marginTop="8dp"
-        android:gravity="center"
-        android:orientation="horizontal">
 
         <View
-            android:id="@+id/wave_bar_1"
-            android:layout_width="4dp"
-            android:layout_height="14dp"
-            android:layout_marginLeft="3dp"
-            android:layout_marginRight="3dp"
-            android:background="@drawable/hud_wave_bar" />
-
-        <View
-            android:id="@+id/wave_bar_2"
-            android:layout_width="4dp"
+            android:layout_width="match_parent"
             android:layout_height="24dp"
-            android:layout_marginLeft="3dp"
-            android:layout_marginRight="3dp"
-            android:background="@drawable/hud_wave_bar" />
+            android:layout_weight="1" />
 
-        <View
-            android:id="@+id/wave_bar_3"
-            android:layout_width="4dp"
-            android:layout_height="30dp"
-            android:layout_marginLeft="3dp"
-            android:layout_marginRight="3dp"
-            android:background="@drawable/hud_wave_bar" />
-
-        <View
-            android:id="@+id/wave_bar_4"
-            android:layout_width="4dp"
-            android:layout_height="22dp"
-            android:layout_marginLeft="3dp"
-            android:layout_marginRight="3dp"
-            android:background="@drawable/hud_wave_bar" />
-
-        <View
-            android:id="@+id/wave_bar_5"
-            android:layout_width="4dp"
-            android:layout_height="16dp"
-            android:layout_marginLeft="3dp"
-            android:layout_marginRight="3dp"
-            android:background="@drawable/hud_wave_bar" />
-
-        <View
-            android:id="@+id/wave_bar_6"
-            android:layout_width="4dp"
-            android:layout_height="26dp"
-            android:layout_marginLeft="3dp"
-            android:layout_marginRight="3dp"
-            android:background="@drawable/hud_wave_bar" />
-
-        <View
-            android:id="@+id/wave_bar_7"
-            android:layout_width="4dp"
-            android:layout_height="14dp"
-            android:layout_marginLeft="3dp"
-            android:layout_marginRight="3dp"
-            android:background="@drawable/hud_wave_bar" />
-    </LinearLayout>
-
-    <!-- Glassmorphic Reminder Card -->
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="16dp"
-        android:background="@drawable/hud_card_glass"
-        android:gravity="center_horizontal"
-        android:orientation="vertical"
-        android:padding="18dp">
-
-        <TextView
-            android:id="@+id/call_source_chip"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+        <!-- Tactical Call Actions -->
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btn_answer_call"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/hud_btn_answer"
             android:fontFamily="monospace"
-            android:letterSpacing="0.16"
-            android:text="PRIORITY BRIEFING // REMINDER"
-            android:textColor="#94A3B8"
-            android:textSize="10sp" />
+            android:letterSpacing="0.08"
+            android:text="ANSWER CALL // 2-WAY VOICE"
+            android:textColor="#021014"
+            android:textSize="14sp"
+            android:textStyle="bold" />
 
-        <TextView
-            android:id="@+id/call_title"
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:gravity="center"
-            android:text="Scheduled Reminder"
-            android:textColor="#F8FAFC"
-            android:textSize="22sp"
-            android:textStyle="bold" />
+            android:orientation="horizontal"
+            android:weightSum="2">
 
-        <TextView
-            android:id="@+id/call_time"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:fontFamily="monospace"
-            android:letterSpacing="0.1"
-            android:text="Now"
-            android:textColor="#00E5FF"
-            android:textSize="13sp" />
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/btn_snooze_call"
+                android:layout_width="0dp"
+                android:layout_height="48dp"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/hud_btn_snooze"
+                android:fontFamily="monospace"
+                android:letterSpacing="0.08"
+                android:text="SNOOZE 5M"
+                android:textColor="#FDE68A"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/btn_decline_call"
+                android:layout_width="0dp"
+                android:layout_height="48dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/hud_btn_decline"
+                android:fontFamily="monospace"
+                android:letterSpacing="0.08"
+                android:text="DECLINE"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
     </LinearLayout>
-
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1" />
-
-    <!-- Tactical Call Actions -->
-    <androidx.appcompat.widget.AppCompatButton
-        android:id="@+id/btn_answer_call"
-        android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:layout_marginBottom="12dp"
-        android:background="@drawable/hud_btn_answer"
-        android:fontFamily="monospace"
-        android:letterSpacing="0.08"
-        android:text="ANSWER CALL // 2-WAY VOICE"
-        android:textColor="#021014"
-        android:textSize="14sp"
-        android:textStyle="bold" />
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:weightSum="2">
-
-        <androidx.appcompat.widget.AppCompatButton
-            android:id="@+id/btn_snooze_call"
-            android:layout_width="0dp"
-            android:layout_height="48dp"
-            android:layout_marginEnd="6dp"
-            android:layout_weight="1"
-            android:background="@drawable/hud_btn_snooze"
-            android:fontFamily="monospace"
-            android:letterSpacing="0.08"
-            android:text="SNOOZE 5M"
-            android:textColor="#FDE68A"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-
-        <androidx.appcompat.widget.AppCompatButton
-            android:id="@+id/btn_decline_call"
-            android:layout_width="0dp"
-            android:layout_height="48dp"
-            android:layout_marginStart="6dp"
-            android:layout_weight="1"
-            android:background="@drawable/hud_btn_decline"
-            android:fontFamily="monospace"
-            android:letterSpacing="0.08"
-            android:text="DECLINE"
-            android:textColor="#FFFFFF"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-    </LinearLayout>
-
-</LinearLayout>
+</ScrollView>

@@ -25,9 +25,11 @@ html,
 body {
   background-color: #000000;
   color: #f4f6f9;
-  overscroll-behavior-y: contain;
-  overflow-x: hidden;
   -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  overflow-x: clip;
 }
 
 .no-scrollbar::-webkit-scrollbar {
