@@ -2,9 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   createInteractionWithFallback,
   safeParseJsonFromText,
+  streamInteractionWithFallback,
 } from "@/lib/gemini";
 import {
   createCalendarEvent,
+  fetchSearchConsoleDashboard,
   fetchTodayCalendarEvents,
 } from "@/lib/google-apis";
 import {
@@ -13,15 +15,22 @@ import {
   setSessionCookie,
 } from "@/lib/google-oauth";
 import { gatherLiveWebContext } from "@/lib/live-web";
-import type { CalendarDraft, MemoryCategory, MemoryItem } from "@/lib/types";
+import type {
+  CalendarDraft,
+  MemoryCategory,
+  MemoryItem,
+  ReminderItem,
+  VoiceGender,
+} from "@/lib/types";
 
 interface ChatTurnInput {
   role: "user" | "assistant";
   text: string;
 }
 
-interface StructuredChatResponse {
-  reply: string;
+interface StructuredChatMeta {
+  reply?: string;
+  tts_text?: string;
   extracted_memories?: Array<{
     category: MemoryCategory;
     key: string;
@@ -34,6 +43,12 @@ interface StructuredChatResponse {
     end_iso?: string;
     description?: string;
   };
+  reminder_intent?: {
+    should_create: boolean;
+    title?: string;
+    due_iso?: string;
+    lead_minutes?: number;
+  };
 }
 
 const CHAT_RESPONSE_SCHEMA = {
@@ -42,12 +57,10 @@ const CHAT_RESPONSE_SCHEMA = {
     reply: {
       type: "string",
       description:
-        "Ultron's short, punchy spoken reply calling the user Boss. Match English or Hinglish to the user's language.",
+        "Ultron's spoken reply calling the user Boss. Match English or Hinglish to the user's language.",
     },
     extracted_memories: {
       type: "array",
-      description:
-        "New or updated personal facts learned about Boss from this message (name, goals, preferences, people, tasks). Empty array if none.",
       items: {
         type: "object",
         properties: {
@@ -70,26 +83,139 @@ const CHAT_RESPONSE_SCHEMA = {
     },
     calendar_intent: {
       type: "object",
-      description:
-        "Populate with should_create=true ONLY when Boss explicitly asks to schedule/book/set a calendar meeting or event.",
       properties: {
         should_create: { type: "boolean" },
         summary: { type: "string" },
-        start_iso: {
-          type: "string",
-          description: "ISO-8601 datetime with timezone offset, e.g. 2026-12-04T16:00:00+05:30",
-        },
-        end_iso: {
-          type: "string",
-          description: "ISO-8601 datetime with timezone offset (default 30-60 mins after start_iso)",
-        },
+        start_iso: { type: "string" },
+        end_iso: { type: "string" },
         description: { type: "string" },
+      },
+      required: ["should_create"],
+    },
+    reminder_intent: {
+      type: "object",
+      properties: {
+        should_create: { type: "boolean" },
+        title: { type: "string" },
+        due_iso: { type: "string" },
+        lead_minutes: {
+          type: "number",
+          description:
+            "Minutes before due_iso to trigger alert: 0 for exact-time tasks ('10 min baad'), 10 for meetings/events.",
+        },
       },
       required: ["should_create"],
     },
   },
   required: ["reply", "extracted_memories", "calendar_intent"],
 };
+
+function buildReminderAction(
+  parsedMeta: StructuredChatMeta | null,
+  calendarAction: CalendarDraft | null
+): ReminderItem | null {
+  const rem = parsedMeta?.reminder_intent;
+  if (rem?.should_create && rem.title && rem.due_iso) {
+    const dueMs = new Date(rem.due_iso).getTime();
+    if (!Number.isNaN(dueMs)) {
+      return {
+        id: `rem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        title: rem.title.trim(),
+        dueAtIso: rem.due_iso,
+        leadMinutes:
+          typeof rem.lead_minutes === "number" && rem.lead_minutes >= 0
+            ? rem.lead_minutes
+            : 0,
+        source: "task",
+      };
+    }
+  }
+
+  if (calendarAction?.summary && calendarAction.startIso) {
+    return {
+      id: `cal_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      title: calendarAction.summary,
+      dueAtIso: calendarAction.startIso,
+      leadMinutes: 10,
+      source: "calendar",
+    };
+  }
+
+  return null;
+}
+
+const VALID_MEMORY_CATEGORIES = new Set<MemoryCategory>([
+  "name",
+  "goals",
+  "preferences",
+  "people",
+  "tasks",
+  "meeting_notes",
+  "other",
+]);
+
+function normalizeMemories(
+  raw: StructuredChatMeta["extracted_memories"]
+): Array<{ category: MemoryCategory; key: string; value: string }> {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((m) => m && m.key && m.value)
+    .map((m) => ({
+      ...m,
+      category: VALID_MEMORY_CATEGORIES.has(m.category) ? m.category : "other",
+    }));
+}
+
+async function resolveCalendarIntent(
+  intent: StructuredChatMeta["calendar_intent"],
+  accessToken: string | undefined,
+  hasCalendarWrite: boolean,
+  timeZone: string
+): Promise<CalendarDraft | null> {
+  if (
+    !intent?.should_create ||
+    !intent.summary ||
+    !intent.start_iso ||
+    !intent.end_iso
+  ) {
+    return null;
+  }
+
+  const draft: CalendarDraft = {
+    summary: intent.summary,
+    startIso: intent.start_iso,
+    endIso: intent.end_iso,
+    description: intent.description,
+  };
+
+  if (accessToken && hasCalendarWrite) {
+    try {
+      const created = await createCalendarEvent(accessToken, {
+        ...draft,
+        timeZone,
+      });
+      return {
+        ...draft,
+        status: "created",
+        htmlLink: created.htmlLink,
+      };
+    } catch (calErr) {
+      return {
+        ...draft,
+        status: "error",
+        error:
+          calErr instanceof Error ? calErr.message : "Failed to create event",
+      };
+    }
+  }
+
+  return {
+    ...draft,
+    status: "needs_scope",
+  };
+}
+
+const META_MARKER = "---META---";
 
 export async function POST(req: NextRequest) {
   try {
@@ -99,6 +225,7 @@ export async function POST(req: NextRequest) {
       memories?: MemoryItem[];
       timeZone?: string;
       previousInteractionId?: string | null;
+      voiceGender?: VoiceGender;
     };
 
     const userMessage = body.message?.trim();
@@ -109,6 +236,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const wantStream = req.nextUrl.searchParams.get("stream") === "1";
+    const voiceGender: VoiceGender =
+      body.voiceGender === "female" ? "female" : "male";
     const timeZone = body.timeZone || "Asia/Kolkata";
     const memories = Array.isArray(body.memories) ? body.memories : [];
     const history = Array.isArray(body.history) ? body.history.slice(-8) : [];
@@ -121,11 +251,25 @@ export async function POST(req: NextRequest) {
         userMessage
       );
 
-    const [liveWeb, calendarResult] = await Promise.all([
-      gatherLiveWebContext(userMessage),
+    const needsSearchConsoleLookup =
+      /\b(search console|gsc|site traffic|web traffic|website traffic|website clicks|new clicks|naye clicks|impressions|ctr|seo|organic traffic|google search|ranking|keywords?)\b/i.test(
+        userMessage
+      );
+
+    const [liveWeb, calendarResult, gscResult] = await Promise.all([
+      needsSearchConsoleLookup && !/https?:\/\/|\b(news|headline|latest|khabar)\b/i.test(userMessage)
+        ? Promise.resolve({ contextText: "", sources: [] })
+        : gatherLiveWebContext(userMessage),
       session && authStatus.hasCalendarRead && needsCalendarLookup
         ? fetchTodayCalendarEvents(session.access_token, timeZone).catch(
             () => null
+          )
+        : Promise.resolve(null),
+      session && authStatus.hasSearchConsoleRead && needsSearchConsoleLookup
+        ? fetchSearchConsoleDashboard(session.access_token, undefined, 7).catch(
+            (err) => ({
+              error: err instanceof Error ? err.message : "GSC fetch failed",
+            })
           )
         : Promise.resolve(null),
     ]);
@@ -161,13 +305,59 @@ export async function POST(req: NextRequest) {
             .join("\n")
         : "No stored memories yet.";
 
-    const systemInstruction = `You are ULTRON, Boss's personal AI tactical assistant.
+    const recentHistoryText = history
+      .map((h) => `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text}`)
+      .join("\n");
+
+    let searchConsoleContext = "";
+    if (needsSearchConsoleLookup) {
+      if (!authStatus.connected) {
+        searchConsoleContext =
+          "GOOGLE SEARCH CONSOLE: User has not signed into Google yet. Tell Boss to connect Google on /google to inspect live Search Console traffic.";
+      } else if (!authStatus.hasSearchConsoleRead) {
+        searchConsoleContext =
+          "GOOGLE SEARCH CONSOLE: Google account is linked, but Search Console permission is not granted yet. Tell Boss to tap '+ Grant Search Console Read' on the Google page (/google).";
+      } else if (gscResult && "error" in gscResult) {
+        searchConsoleContext = `GOOGLE SEARCH CONSOLE ERROR: ${gscResult.error}`;
+      } else if (gscResult && !gscResult.selectedSiteUrl) {
+        searchConsoleContext =
+          "GOOGLE SEARCH CONSOLE: Connected, but no verified website properties were found on this Google account.";
+      } else if (gscResult) {
+        searchConsoleContext = [
+          `GOOGLE SEARCH CONSOLE LIVE TELEMETRY (${gscResult.selectedSiteUrl}, last ${gscResult.days} days: ${gscResult.current.startDate} to ${gscResult.current.endDate}):`,
+          `- Clicks: ${gscResult.current.clicks} (${gscResult.clicksDelta >= 0 ? "+" : ""}${gscResult.clicksDelta} vs prev ${gscResult.days} days${gscResult.clicksDeltaPct !== null ? `, ${gscResult.clicksDeltaPct}%` : ""})`,
+          `- Impressions: ${gscResult.current.impressions} (${gscResult.impressionsDelta >= 0 ? "+" : ""}${gscResult.impressionsDelta} delta)`,
+          `- Avg CTR: ${(gscResult.current.ctr * 100).toFixed(2)}% | Avg Position: #${gscResult.current.position.toFixed(1)}`,
+          `- New/Rising Click Queries: ${JSON.stringify(gscResult.risingQueries.slice(0, 5))}`,
+          `- High-Impression Quick-Win Queries (improve title/content): ${JSON.stringify(gscResult.quickWinQueries.slice(0, 5))}`,
+          `- Top Pages: ${JSON.stringify(gscResult.topPages.slice(0, 5))}`,
+        ].join("\n");
+      }
+    }
+
+    const promptInput = [
+      recentHistoryText ? `Recent conversation:\n${recentHistoryText}` : "",
+      searchConsoleContext ? searchConsoleContext : "",
+      liveWeb.contextText ? `LIVE WEB & NEWS DATA:\n${liveWeb.contextText}` : "",
+      `Boss: ${userMessage}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const genderInstruction =
+      voiceGender === "female"
+        ? `- VOICE & GRAMMAR GENDER: You are speaking with a FEMALE AI voice. Whenever replying in Hinglish/Hindi, ALWAYS use feminine Hindi verbs and first-person forms for yourself (e.g. "main kar dungi", "bata rahi hoon", "check kar rahi hoon", "bhej dungi", "samajh gayi", "ready hoon"). NEVER use masculine verbs like "dunga", "raha hoon", or "karta hoon".`
+        : `- VOICE & GRAMMAR GENDER: You are speaking with a MALE AI voice. Whenever replying in Hinglish/Hindi, ALWAYS use masculine Hindi verbs and first-person forms for yourself (e.g. "main kar dunga", "bata raha hoon", "check kar raha hoon", "bhej dunga", "samajh gaya", "ready hoon"). NEVER use feminine verbs like "dungi", "rahi hoon", or "karti hoon".`;
+
+    const basePersona = `You are ULTRON, Boss's personal AI tactical assistant.
 PERSONALITY:
 - Confident, sharp, intelligent, slightly dramatic and theatrical (like a loyal, superior AI core), never rude.
 - Always address the user as "Boss".
 - Give engaging, natural spoken replies (3 to 5 sentences, around 15 to 25 seconds of speech) when sharing live news, website details, or answering questions; keep simple confirmations crisp (1 to 2 sentences).
 - LANGUAGE MIRRORING: If Boss writes or speaks in Hinglish (Hindi+English mix in Latin script like "kal 4 baje meeting set karo", "kya haal hai", "bhai", "batao"), reply naturally in confident Hinglish! Otherwise reply in crisp English.
+${genderInstruction}
 - LIVE WEB & NEWS: When LIVE WEBSITE CONTENT or LIVE NEWS HEADLINES are provided below, ground your answer strictly in those real-time facts and highlight the key details cleanly.
+- GOOGLE SEARCH CONSOLE & SEO: When GOOGLE SEARCH CONSOLE LIVE TELEMETRY is provided, report actual clicks, new click gain/drop vs the previous period, impressions, top/rising keywords, and give 2-3 specific SEO changes (meta titles, quick-win keywords, internal links) to boost Boss's website traffic!
 
 CONTEXT:
 - Current local date & time (${timeZone}): ${nowFormatted}
@@ -181,25 +371,145 @@ CONTEXT:
 - ${todayCalendarContext}
 
 BOSS'S RELEVANT MEMORIES:
-${memoryBlock}
+${memoryBlock}`;
+
+    if (wantStream) {
+      const streamInstruction = `${basePersona}
+
+OUTPUT FORMAT:
+Write ONLY Ultron's spoken reply first in English or natural Roman/Latin Hinglish (plain text, NO Devanagari in the main reply, NO JSON wrapper around the reply, no markdown bullets unless brief).
+If your reply is in Hinglish (Hindi+English mix), OR if Boss revealed a new personal fact (name, goals, preferences, people, tasks), OR asked to set a reminder / timed task / calendar meeting (e.g. "10 min baad yaad dilana", "kal 9 baje report bhejni hai", "meeting kal 4 baje set karo"), append ONE compact single-line metadata trailer on a new line at the very end:
+${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words + English words untouched)","extracted_memories":[],"calendar_intent":{"should_create":false,"summary":"","start_iso":"","end_iso":"","description":""},"reminder_intent":{"should_create":false,"title":"","due_iso":"","lead_minutes":0}}
+Reminder rule: set reminder_intent.should_create=true ONLY when Boss asks for a reminder/timed task/meeting; use lead_minutes=0 for exact-time tasks ("10 min baad") and lead_minutes=10 for meetings/events.
+Only omit ${META_MARKER} if the reply is pure English with zero memories, zero calendar action, and zero reminder.`;
+
+      const eventStream = await streamInteractionWithFallback({
+        input: promptInput,
+        system_instruction: streamInstruction,
+        fastMode: true,
+        ...(body.previousInteractionId
+          ? { previous_interaction_id: body.previousInteractionId }
+          : {}),
+      });
+
+      const encoder = new TextEncoder();
+      const sseStream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const sendEvent = (event: string, data: unknown) => {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+            );
+          };
+
+          let fullRaw = "";
+          let sentLength = 0;
+          let markerFound = false;
+          let nextInteractionId: string | undefined;
+
+          try {
+            for await (const ev of eventStream) {
+              if (ev.event_type === "interaction.created" && ev.interaction?.id) {
+                nextInteractionId = ev.interaction.id;
+              } else if (
+                ev.event_type === "interaction.completed" &&
+                ev.interaction?.id
+              ) {
+                nextInteractionId = ev.interaction.id;
+              } else if (
+                ev.event_type === "step.delta" &&
+                ev.delta?.type === "text" &&
+                ev.delta.text
+              ) {
+                fullRaw += ev.delta.text;
+                if (!markerFound) {
+                  const idx = fullRaw.indexOf(META_MARKER);
+                  if (idx >= 0) {
+                    markerFound = true;
+                    const safeSlice = fullRaw.slice(sentLength, idx);
+                    if (safeSlice) sendEvent("delta", { text: safeSlice });
+                    sentLength = idx;
+                  } else {
+                    const safeEnd = Math.max(
+                      sentLength,
+                      fullRaw.length - META_MARKER.length
+                    );
+                    if (safeEnd > sentLength) {
+                      const chunk = fullRaw.slice(sentLength, safeEnd);
+                      sendEvent("delta", { text: chunk });
+                      sentLength = safeEnd;
+                    }
+                  }
+                }
+              }
+            }
+
+            if (!markerFound && fullRaw.length > sentLength) {
+              const tail = fullRaw.slice(sentLength);
+              if (tail) sendEvent("delta", { text: tail });
+            }
+
+            const markerPos = fullRaw.indexOf(META_MARKER);
+            const cleanReply = (
+              markerPos >= 0 ? fullRaw.slice(0, markerPos) : fullRaw
+            ).trim();
+            const metaText =
+              markerPos >= 0
+                ? fullRaw.slice(markerPos + META_MARKER.length).trim()
+                : "";
+            const parsedMeta = metaText
+              ? safeParseJsonFromText<StructuredChatMeta>(metaText)
+              : null;
+
+            const extractedMemories = normalizeMemories(
+              parsedMeta?.extracted_memories
+            );
+            const calendarAction = await resolveCalendarIntent(
+              parsedMeta?.calendar_intent,
+              session?.access_token,
+              authStatus.hasCalendarWrite,
+              timeZone
+            );
+            const reminderAction = buildReminderAction(
+              parsedMeta,
+              calendarAction
+            );
+
+            sendEvent("done", {
+              reply: cleanReply || "Systems online, Boss. Repeat that command.",
+              ttsText: parsedMeta?.tts_text?.trim() || undefined,
+              interactionId: nextInteractionId,
+              extractedMemories,
+              calendarAction,
+              reminderAction,
+              sources: liveWeb.sources,
+            });
+          } catch (err) {
+            const msg =
+              err instanceof Error ? err.message : "Stream interrupted";
+            sendEvent("error", { error: msg });
+          } finally {
+            controller.close();
+          }
+        },
+      });
+
+      const res = new Response(sseStream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        },
+      });
+      return res;
+    }
+
+    const systemInstruction = `${basePersona}
 
 RULES:
 1. Extract genuinely useful personal facts about Boss (name, goals, preferences, people, tasks) into extracted_memories when Boss reveals them. Do not invent facts or extract trivial chatter.
-2. If Boss asks to schedule/create a meeting/event (e.g. "meeting kal 4 baje set karo"), compute exact start_iso and end_iso (default 30 min duration if unspecified) using ${timeZone} and set calendar_intent.should_create = true. If Google Calendar write is not yet authorized, tell Boss you prepped the event and they just need to approve/authorize Calendar write access.`;
-
-    const recentHistoryText = history
-      .map((h) => `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text}`)
-      .join("\n");
-
-    const contextSections = [
-      recentHistoryText ? `Recent conversation:\n${recentHistoryText}` : "",
-      liveWeb.contextText ? `LIVE WEB & NEWS DATA:\n${liveWeb.contextText}` : "",
-      `Boss: ${userMessage}`,
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    const promptInput = contextSections;
+2. If Boss asks to schedule/create a meeting/event (e.g. "meeting kal 4 baje set karo"), compute exact start_iso and end_iso (default 30 min duration if unspecified) using ${timeZone} and set calendar_intent.should_create = true. If Google Calendar write is not yet authorized, tell Boss you prepped the event and they just need to approve/authorize Calendar write access.
+3. If Boss asks to be reminded about a task or upcoming meeting (e.g. "10 min baad yaad dilana", "kal 9 baje report"), set reminder_intent.should_create = true with a concise title, exact due_iso in ${timeZone}, and lead_minutes = 0 for exact-time tasks or 10 for meetings.`;
 
     const interaction = await createInteractionWithFallback({
       input: promptInput,
@@ -215,7 +525,7 @@ RULES:
       },
     });
 
-    const parsed = safeParseJsonFromText<StructuredChatResponse>(
+    const parsed = safeParseJsonFromText<StructuredChatMeta>(
       interaction.output_text
     );
 
@@ -224,73 +534,21 @@ RULES:
       interaction.output_text?.trim() ||
       "Systems online, Boss. Repeat that command.";
 
-    const validCategories = new Set<MemoryCategory>([
-      "name",
-      "goals",
-      "preferences",
-      "people",
-      "tasks",
-      "meeting_notes",
-      "other",
-    ]);
-
-    const extractedMemories = Array.isArray(parsed?.extracted_memories)
-      ? parsed!.extracted_memories
-          .filter((m) => m && m.key && m.value)
-          .map((m) => ({
-            ...m,
-            category: validCategories.has(m.category) ? m.category : "other",
-          }))
-      : [];
-
-    let calendarAction: CalendarDraft | null = null;
-    if (
-      parsed?.calendar_intent?.should_create &&
-      parsed.calendar_intent.summary &&
-      parsed.calendar_intent.start_iso &&
-      parsed.calendar_intent.end_iso
-    ) {
-      const draft: CalendarDraft = {
-        summary: parsed.calendar_intent.summary,
-        startIso: parsed.calendar_intent.start_iso,
-        endIso: parsed.calendar_intent.end_iso,
-        description: parsed.calendar_intent.description,
-      };
-
-      if (session && authStatus.hasCalendarWrite) {
-        try {
-          const created = await createCalendarEvent(session.access_token, {
-            ...draft,
-            timeZone,
-          });
-          calendarAction = {
-            ...draft,
-            status: "created",
-            htmlLink: created.htmlLink,
-          };
-        } catch (calErr) {
-          calendarAction = {
-            ...draft,
-            status: "error",
-            error:
-              calErr instanceof Error
-                ? calErr.message
-                : "Failed to create event",
-          };
-        }
-      } else {
-        calendarAction = {
-          ...draft,
-          status: "needs_scope",
-        };
-      }
-    }
+    const extractedMemories = normalizeMemories(parsed?.extracted_memories);
+    const calendarAction = await resolveCalendarIntent(
+      parsed?.calendar_intent,
+      session?.access_token,
+      authStatus.hasCalendarWrite,
+      timeZone
+    );
+    const reminderAction = buildReminderAction(parsed, calendarAction);
 
     const res = NextResponse.json({
       reply,
       interactionId: interaction.id,
       extractedMemories,
       calendarAction,
+      reminderAction,
       sources: liveWeb.sources,
     });
 

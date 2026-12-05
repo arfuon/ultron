@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   loadMemories,
+  loadVoiceGender,
   loadWatchlist,
   saveWatchlist,
   selectRelevantMemories,
@@ -76,6 +77,7 @@ export default function MorningBriefPage() {
           watchlist,
           memories,
           timeZone,
+          voiceGender: loadVoiceGender(),
         }),
       });
 

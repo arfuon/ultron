@@ -1,7 +1,9 @@
 import type { Metadata, Viewport } from "next";
+import Link from "next/link";
 import "./globals.css";
 import { HudNav } from "@/components/HudNav";
 import { PwaRegister } from "@/components/PwaRegister";
+import { ReminderEngine } from "@/components/ReminderEngine";
 
 export const metadata: Metadata = {
   title: "ULTRON // Personal AI Core",
@@ -43,8 +45,28 @@ export default function RootLayout({
     <html lang="en" className="dark h-full antialiased">
       <body className="min-h-full bg-black text-zinc-100 font-sans hud-grid-bg selection:bg-[#ff3046]/40 selection:text-white flex flex-col">
         <PwaRegister />
+        <ReminderEngine />
         <HudNav />
-        <main className="flex-1 pb-24 sm:pb-8">{children}</main>
+        <main className="flex-1 pb-24 sm:pb-6">{children}</main>
+        <footer className="border-t border-zinc-900/90 bg-black/80 px-4 py-3 pb-20 sm:pb-3 text-center text-[11px] font-mono text-zinc-500">
+          <div className="mx-auto max-w-5xl flex flex-wrap items-center justify-center gap-4">
+            <span>ULTRON // Personal AI Core</span>
+            <span className="text-zinc-700">·</span>
+            <Link
+              href="/privacy"
+              className="text-zinc-400 hover:text-[#00e5ff] transition"
+            >
+              Privacy Policy
+            </Link>
+            <span className="text-zinc-700">·</span>
+            <Link
+              href="/terms"
+              className="text-zinc-400 hover:text-[#ff3046] transition"
+            >
+              Terms &amp; Conditions
+            </Link>
+          </div>
+        </footer>
       </body>
     </html>
   );

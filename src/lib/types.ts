@@ -1,3 +1,5 @@
+export type VoiceGender = "male" | "female";
+
 export type MemoryCategory =
   | "name"
   | "goals"
@@ -31,6 +33,36 @@ export interface CalendarDraft {
   error?: string;
 }
 
+export interface ReminderItem {
+  id: string;
+  title: string;
+  dueAtIso: string;
+  leadMinutes: number;
+  source: "task" | "calendar" | "manual";
+  notified?: boolean;
+  completed?: boolean;
+  cloudScheduled?: boolean;
+  qstashMessageId?: string;
+}
+
+export interface WebPushSubscriptionPayload {
+  endpoint: string;
+  expirationTime?: number | null;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+}
+
+export interface ReminderSettings {
+  enabled: boolean;
+  speakAlerts: boolean;
+  callAlerts?: boolean;
+  twilioCallEnabled?: boolean;
+  phoneNumber?: string;
+  defaultLeadMinutes: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -38,6 +70,7 @@ export interface ChatMessage {
   timestamp: string;
   sources?: GroundingSource[];
   calendarAction?: CalendarDraft | null;
+  reminderAction?: ReminderItem | null;
   savedMemoriesCount?: number;
 }
 
@@ -116,6 +149,76 @@ export interface GoogleAuthStatus {
   hasCalendarWrite: boolean;
   hasYouTubeRead: boolean;
   hasYouTubeWrite: boolean;
+  hasSearchConsoleRead: boolean;
+}
+
+export interface SearchConsoleSite {
+  siteUrl: string;
+  permissionLevel: string;
+}
+
+export interface SearchConsoleRow {
+  key: string;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  position: number;
+}
+
+export interface SearchConsoleDailyPoint {
+  date: string;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  position: number;
+}
+
+export interface SearchConsolePeriodTotals {
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  position: number;
+  startDate: string;
+  endDate: string;
+}
+
+export interface SearchConsoleRisingQuery {
+  query: string;
+  recentClicks: number;
+  prevClicks: number;
+  gain: number;
+  impressions: number;
+  position: number;
+}
+
+export interface SearchConsoleDashboard {
+  sites: SearchConsoleSite[];
+  selectedSiteUrl: string;
+  days: number;
+  current: SearchConsolePeriodTotals;
+  previous: SearchConsolePeriodTotals;
+  clicksDelta: number;
+  clicksDeltaPct: number | null;
+  impressionsDelta: number;
+  daily: SearchConsoleDailyPoint[];
+  topQueries: SearchConsoleRow[];
+  topPages: SearchConsoleRow[];
+  quickWinQueries: SearchConsoleRow[];
+  risingQueries: SearchConsoleRisingQuery[];
+}
+
+export interface SearchConsoleSeoAction {
+  priority: "HIGH" | "MEDIUM";
+  target: string;
+  issue: string;
+  recommendation: string;
+}
+
+export interface SearchConsoleSeoAdvice {
+  headline: string;
+  trafficSummary: string;
+  spokenSummary: string;
+  actions: SearchConsoleSeoAction[];
 }
 
 export interface MorningBriefResponse {

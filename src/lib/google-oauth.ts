@@ -6,12 +6,16 @@ import type { GoogleAuthStatus } from "./types";
 export const GOOGLE_SESSION_COOKIE = "ultron_google_session";
 export const GOOGLE_STATE_COOKIE = "ultron_oauth_state";
 
+export const SEARCH_CONSOLE_READ_SCOPE =
+  "https://www.googleapis.com/auth/webmasters.readonly";
+
 export const READONLY_SCOPES = [
   "openid",
   "email",
   "profile",
   "https://www.googleapis.com/auth/youtube.readonly",
   "https://www.googleapis.com/auth/calendar.readonly",
+  SEARCH_CONSOLE_READ_SCOPE,
 ];
 
 export const CALENDAR_WRITE_SCOPE =
@@ -163,6 +167,7 @@ export function getAuthStatusFromSession(
       hasCalendarWrite: false,
       hasYouTubeRead: false,
       hasYouTubeWrite: false,
+      hasSearchConsoleRead: false,
     };
   }
 
@@ -180,6 +185,10 @@ export function getAuthStatusFromSession(
     hasYouTubeWrite ||
     scopes.includes("https://www.googleapis.com/auth/youtube.readonly");
 
+  const hasSearchConsoleRead =
+    scopes.includes(SEARCH_CONSOLE_READ_SCOPE) ||
+    scopes.includes("https://www.googleapis.com/auth/webmasters");
+
   return {
     connected: true,
     email: session.email,
@@ -190,5 +199,6 @@ export function getAuthStatusFromSession(
     hasCalendarWrite,
     hasYouTubeRead,
     hasYouTubeWrite,
+    hasSearchConsoleRead,
   };
 }

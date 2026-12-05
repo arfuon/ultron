@@ -20,6 +20,78 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 
+self.addEventListener("push", (event) => {
+  let payload = {
+    title: "ULTRON CALLING // REMINDER",
+    body: "Boss, aapka scheduled reminder aa gaya hai.",
+    url: "/",
+    tag: `ultron-push-${Date.now()}`,
+    reminder: null,
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      payload = {
+        ...payload,
+        ...parsed,
+      };
+    } catch {
+      try {
+        payload.body = event.data.text() || payload.body;
+      } catch {
+        // Ignore malformed push payload
+      }
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: "/icons/icon-192.png",
+      badge: "/icons/icon-192.png",
+      vibrate: [400, 180, 400, 180, 400],
+      requireInteraction: true,
+      tag: payload.tag,
+      actions: [{ action: "answer", title: "Answer Call" }],
+      data: {
+        url: payload.url || "/",
+        reminder: payload.reminder || null,
+      },
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const notifData = event.notification.data || {};
+  const reminder = notifData.reminder || null;
+  let targetUrl = notifData.url || "/";
+  if (reminder && !targetUrl.includes("callReminder=")) {
+    const sep = targetUrl.includes("?") ? "&" : "?";
+    targetUrl = `${targetUrl}${sep}callReminder=${encodeURIComponent(
+      JSON.stringify(reminder)
+    )}`;
+  }
+
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientsArr) => {
+      for (const client of clientsArr) {
+        if ("focus" in client) {
+          if (reminder && "postMessage" in client) {
+            client.postMessage({ type: "ultron-open-call", reminder });
+          }
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
+  );
+});
+
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (

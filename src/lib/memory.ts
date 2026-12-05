@@ -1,9 +1,21 @@
-import type { ChatMessage, MeetingSummary, MemoryCategory, MemoryItem } from "./types";
+import { syncRemindersToNativeAndroid } from "./native-bridge";
+import type {
+  ChatMessage,
+  MeetingSummary,
+  MemoryCategory,
+  MemoryItem,
+  ReminderItem,
+  ReminderSettings,
+  VoiceGender,
+} from "./types";
 
 const MEMORIES_KEY = "ultron_memories_v1";
 const WATCHLIST_KEY = "ultron_watchlist_v1";
 const CHAT_KEY = "ultron_chat_history_v1";
 const MEETINGS_KEY = "ultron_meetings_v1";
+const REMINDERS_KEY = "ultron_reminders_v1";
+const REMINDER_SETTINGS_KEY = "ultron_reminder_settings_v1";
+const VOICE_GENDER_KEY = "ultron_voice_gender_v1";
 
 export const DEFAULT_WATCHLIST = ["RELIANCE", "TCS", "HDFCBANK", "NVDA", "AAPL"];
 
@@ -75,6 +87,79 @@ export function loadMeetings(): MeetingSummary[] {
 
 export function saveMeetings(meetings: MeetingSummary[]): void {
   safeWriteJson(MEETINGS_KEY, meetings.slice(0, 30));
+}
+
+export function loadReminders(): ReminderItem[] {
+  return safeReadJson<ReminderItem[]>(REMINDERS_KEY, []);
+}
+
+export function saveReminders(reminders: ReminderItem[]): void {
+  const clipped = reminders.slice(0, 60);
+  safeWriteJson(REMINDERS_KEY, clipped);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("ultron-reminders-updated"));
+    const settings = loadReminderSettings();
+    void syncRemindersToNativeAndroid(clipped, settings.enabled, loadVoiceGender());
+  }
+}
+
+export function upsertReminder(item: ReminderItem): ReminderItem[] {
+  const current = loadReminders();
+  const norm = item.title.trim().toLowerCase();
+  const idx = current.findIndex(
+    (r) =>
+      r.id === item.id ||
+      (r.title.trim().toLowerCase() === norm && r.dueAtIso === item.dueAtIso)
+  );
+  const next = [...current];
+  if (idx >= 0) {
+    next[idx] = { ...next[idx], ...item, notified: next[idx].notified };
+  } else {
+    next.unshift(item);
+  }
+  saveReminders(next);
+  return next;
+}
+
+export function loadReminderSettings(): ReminderSettings {
+  const saved = safeReadJson<Partial<ReminderSettings>>(
+    REMINDER_SETTINGS_KEY,
+    {}
+  );
+  return {
+    enabled: saved.enabled ?? true,
+    speakAlerts: saved.speakAlerts ?? true,
+    callAlerts: saved.callAlerts ?? true,
+    twilioCallEnabled: saved.twilioCallEnabled ?? false,
+    phoneNumber: saved.phoneNumber || "",
+    defaultLeadMinutes: saved.defaultLeadMinutes ?? 10,
+  };
+}
+
+export function saveReminderSettings(settings: ReminderSettings): void {
+  safeWriteJson(REMINDER_SETTINGS_KEY, settings);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("ultron-reminders-updated"));
+    void syncRemindersToNativeAndroid(
+      loadReminders(),
+      settings.enabled,
+      loadVoiceGender()
+    );
+  }
+}
+
+export function loadVoiceGender(): VoiceGender {
+  const val = safeReadJson<string>(VOICE_GENDER_KEY, "male");
+  return val === "female" ? "female" : "male";
+}
+
+export function saveVoiceGender(gender: VoiceGender): void {
+  safeWriteJson(VOICE_GENDER_KEY, gender);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("ultron-voice-gender-updated"));
+    const settings = loadReminderSettings();
+    void syncRemindersToNativeAndroid(loadReminders(), settings.enabled, gender);
+  }
 }
 
 export function createMemoryId(): string {

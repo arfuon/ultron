@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  Bell,
   Brain,
   CalendarCheck,
   CalendarPlus,
@@ -18,19 +19,24 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  Zap,
 } from "lucide-react";
 import { UltronCore, type CoreState } from "@/components/UltronCore";
+import { VoiceGenderToggle } from "@/components/VoiceGenderToggle";
 import {
   createMemoryId,
   loadChatHistory,
   loadMeetings,
   loadMemories,
+  loadVoiceGender,
   mergeExtractedMemories,
   saveChatHistory,
   saveMeetings,
   saveMemories,
   selectRelevantMemories,
+  upsertReminder,
 } from "@/lib/memory";
+import { syncReminderToCloud } from "@/lib/push-client";
 import type {
   CalendarDraft,
   ChatMessage,
@@ -38,12 +44,20 @@ import type {
   MeetingSummary,
   MemoryCategory,
   MemoryItem,
+  ReminderItem,
 } from "@/lib/types";
 import {
   getSpeechRecognitionCtor,
+  isMicPermissionDenied,
+  isMobileBrowser,
+  markMicBoostUnsupported,
   parseWakePhrase,
   playHudChime,
+  releaseSharedMicBoost,
   speakWithElevenLabs,
+  startBackgroundKeepAlive,
+  startRecognitionWithBoost,
+  stopBackgroundKeepAlive,
   stopSpeaking,
   type SpeechRecognitionInstance,
 } from "@/lib/voice";
@@ -57,8 +71,12 @@ export default function UltronHomePage() {
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [textInput, setTextInput] = useState("");
   const [liveTranscript, setLiveTranscript] = useState("");
+  const [wakeHeardPreview, setWakeHeardPreview] = useState("");
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [wakeWordEnabled, setWakeWordEnabled] = useState(true);
+  const [followUpEnabled, setFollowUpEnabled] = useState(true);
+  const [callModalOpen, setCallModalOpen] = useState(false);
+  const [keepAwake, setKeepAwake] = useState(false);
   const [speechLang, setSpeechLang] = useState<SpeechLang>("en-IN");
   const [speechSupported, setSpeechSupported] = useState(true);
   const [secureContextOk, setSecureContextOk] = useState(true);
@@ -79,11 +97,20 @@ export default function UltronHomePage() {
   const activeRecRef = useRef<SpeechRecognitionInstance | null>(null);
   const wakeRecRef = useRef<SpeechRecognitionInstance | null>(null);
   const meetingRecRef = useRef<SpeechRecognitionInstance | null>(null);
+  const activeMicCleanupRef = useRef<(() => void) | null>(null);
+  const wakeMicCleanupRef = useRef<(() => void) | null>(null);
   const meetingActiveRef = useRef(false);
   const wakeActiveRef = useRef(true);
+  const followUpRef = useRef(true);
+  const lastInputWasVoiceRef = useRef(false);
+  const callModalOpenRef = useRef(false);
   const busyRef = useRef(false);
-  const sendMessageRef = useRef<(text: string) => Promise<void>>(async () => {});
-  const startActiveMicRef = useRef<() => void>(() => {});
+  const sendMessageRef = useRef<
+    (text: string, fromVoice?: boolean) => Promise<void>
+  >(async () => {});
+  const startActiveMicRef = useRef<
+    (onFinalCaptured?: (text: string) => void, isFollowUp?: boolean) => void
+  >(() => {});
 
   useEffect(() => {
     queueMicrotask(() => {
@@ -98,11 +125,52 @@ export default function UltronHomePage() {
         setWakeWordEnabled(false);
       }
     });
+    const onReminderFired = (ev: Event) => {
+      const custom = ev as CustomEvent<{
+        item: ReminderItem;
+        spokenText: string;
+      }>;
+      if (!custom.detail?.spokenText) return;
+      const alertMsg: ChatMessage = {
+        id: createMemoryId(),
+        role: "assistant",
+        text: custom.detail.spokenText,
+        timestamp: new Date().toISOString(),
+        reminderAction: custom.detail.item,
+      };
+      setMessages((prev) => {
+        const next = [...prev, alertMsg];
+        saveChatHistory(next);
+        return next;
+      });
+    };
+
+    const onCallActive = (ev: Event) => {
+      const custom = ev as CustomEvent<{ active?: boolean }>;
+      const active = Boolean(custom.detail?.active);
+      callModalOpenRef.current = active;
+      setCallModalOpen(active);
+      if (active) {
+        stopSpeaking();
+        activeRecRef.current?.abort();
+      }
+    };
+
+    window.addEventListener("ultron-reminder-fired", onReminderFired);
+    window.addEventListener("ultron-call-active", onCallActive);
     return () => {
+      window.removeEventListener("ultron-reminder-fired", onReminderFired);
+      window.removeEventListener("ultron-call-active", onCallActive);
       stopSpeaking();
       activeRecRef.current?.abort();
+      activeMicCleanupRef.current?.();
+      activeMicCleanupRef.current = null;
       wakeRecRef.current?.abort();
+      wakeMicCleanupRef.current?.();
+      wakeMicCleanupRef.current = null;
       meetingRecRef.current?.abort();
+      releaseSharedMicBoost();
+      stopBackgroundKeepAlive();
     };
   }, []);
 
@@ -112,7 +180,48 @@ export default function UltronHomePage() {
 
   useEffect(() => {
     wakeActiveRef.current = wakeWordEnabled;
+    if (!wakeWordEnabled) {
+      releaseSharedMicBoost();
+      stopBackgroundKeepAlive();
+    }
   }, [wakeWordEnabled]);
+
+  useEffect(() => {
+    followUpRef.current = followUpEnabled;
+  }, [followUpEnabled]);
+
+  useEffect(() => {
+    if (!keepAwake || typeof navigator === "undefined" || !("wakeLock" in navigator)) {
+      return;
+    }
+
+    let sentinel: WakeLockSentinel | null = null;
+    let released = false;
+
+    const requestLock = async () => {
+      if (released || document.visibilityState !== "visible") return;
+      try {
+        sentinel = await navigator.wakeLock.request("screen");
+      } catch {
+        // Ignore if battery saver / unsupported
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void requestLock();
+      }
+    };
+
+    void requestLock();
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      released = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      sentinel?.release().catch(() => {});
+    };
+  }, [keepAwake]);
 
   useEffect(() => {
     if (!meetingActive) return;
@@ -122,19 +231,27 @@ export default function UltronHomePage() {
     return () => clearInterval(timer);
   }, [meetingActive]);
 
-  const stopWakeListener = useCallback(() => {
+  const stopWakeListener = useCallback((): boolean => {
+    let wasActive = false;
     if (wakeRecRef.current) {
+      wasActive = true;
       wakeRecRef.current.onend = null;
       wakeRecRef.current.abort();
       wakeRecRef.current = null;
     }
+    if (wakeMicCleanupRef.current) {
+      wakeMicCleanupRef.current();
+      wakeMicCleanupRef.current = null;
+    }
+    return wasActive;
   }, []);
 
   const speakReply = useCallback(
-    async (text: string) => {
+    async (text: string, ttsText?: string) => {
       if (!voiceEnabled) return;
       setCoreState("speaking");
       await speakWithElevenLabs(text, {
+        ttsText,
         onStart: () => setCoreState("speaking"),
         onLevel: (lvl) => setAudioLevel(lvl),
         onError: (err) => {
@@ -142,6 +259,21 @@ export default function UltronHomePage() {
         },
         onEnd: () => {
           setAudioLevel(0);
+          if (
+            lastInputWasVoiceRef.current &&
+            followUpRef.current &&
+            !meetingActiveRef.current &&
+            !callModalOpenRef.current &&
+            Boolean(getSpeechRecognitionCtor())
+          ) {
+            setCoreState("listening");
+            setTimeout(() => {
+              if (!meetingActiveRef.current && !callModalOpenRef.current && !busyRef.current) {
+                startActiveMicRef.current(undefined, true);
+              }
+            }, isMobileBrowser() ? 240 : 120);
+            return;
+          }
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
         },
       });
@@ -150,10 +282,11 @@ export default function UltronHomePage() {
   );
 
   const sendMessage = useCallback(
-    async (rawText: string) => {
+    async (rawText: string, fromVoice = false) => {
       const clean = rawText.trim();
       if (!clean || busyRef.current) return;
 
+      lastInputWasVoiceRef.current = fromVoice;
       busyRef.current = true;
       setStatusError(null);
       stopSpeaking();
@@ -168,9 +301,17 @@ export default function UltronHomePage() {
         timestamp: new Date().toISOString(),
       };
 
-      const nextHistory = [...messages, userMsg];
-      setMessages(nextHistory);
-      saveChatHistory(nextHistory);
+      const assistantId = createMemoryId();
+      const placeholderAssistant: ChatMessage = {
+        id: assistantId,
+        role: "assistant",
+        text: "...",
+        timestamp: new Date().toISOString(),
+      };
+
+      const historyWithUser = [...messages, userMsg];
+      setMessages([...historyWithUser, placeholderAssistant]);
+      saveChatHistory(historyWithUser);
 
       try {
         const currentMemories = loadMemories();
@@ -178,23 +319,32 @@ export default function UltronHomePage() {
         const timeZone =
           Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
 
-        const resp = await fetch("/api/chat", {
+        const resp = await fetch("/api/chat?stream=1", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             message: clean,
-            history: nextHistory.slice(-8).map((m) => ({
+            history: historyWithUser.slice(-8).map((m) => ({
               role: m.role,
               text: m.text,
             })),
             memories: relevantMemories,
             timeZone,
+            voiceGender: loadVoiceGender(),
             previousInteractionId: interactionId,
           }),
         });
 
-        const data = (await resp.json()) as {
+        if (!resp.ok || !resp.body) {
+          const errJson = (await resp.json().catch(() => ({}))) as {
+            error?: string;
+          };
+          throw new Error(errJson.error || `Request failed (${resp.status})`);
+        }
+
+        type StreamDonePayload = {
           reply?: string;
+          ttsText?: string;
           interactionId?: string;
           extractedMemories?: Array<{
             category: MemoryCategory;
@@ -202,23 +352,66 @@ export default function UltronHomePage() {
             value: string;
           }>;
           calendarAction?: CalendarDraft | null;
+          reminderAction?: ReminderItem | null;
           sources?: GroundingSource[];
-          error?: string;
         };
 
-        if (!resp.ok) {
-          throw new Error(data.error || `Request failed (${resp.status})`);
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let streamedText = "";
+        let donePayload: StreamDonePayload | null = null;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+
+          for (const frame of frames) {
+            const eventLine = frame
+              .split("\n")
+              .find((l) => l.startsWith("event:"));
+            const dataLine = frame
+              .split("\n")
+              .find((l) => l.startsWith("data:"));
+            if (!eventLine || !dataLine) continue;
+
+            const eventName = eventLine.slice(6).trim();
+            const jsonStr = dataLine.slice(5).trim();
+            const payload = JSON.parse(jsonStr) as Record<string, unknown>;
+
+            if (eventName === "delta" && typeof payload.text === "string") {
+              streamedText += payload.text;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId ? { ...m, text: streamedText } : m
+                )
+              );
+            } else if (eventName === "done") {
+              donePayload = payload as unknown as StreamDonePayload;
+            } else if (eventName === "error") {
+              throw new Error(
+                (payload.error as string) || "Stream interrupted"
+              );
+            }
+          }
         }
 
-        if (data.interactionId) {
-          setInteractionId(data.interactionId);
+        if (donePayload?.interactionId) {
+          setInteractionId(donePayload.interactionId);
         }
 
         let savedCount = 0;
-        if (data.extractedMemories && data.extractedMemories.length > 0) {
+        if (
+          donePayload?.extractedMemories &&
+          donePayload.extractedMemories.length > 0
+        ) {
           const merged = mergeExtractedMemories(
             currentMemories,
-            data.extractedMemories,
+            donePayload.extractedMemories,
             "auto"
           );
           savedCount = merged.addedCount;
@@ -228,23 +421,32 @@ export default function UltronHomePage() {
           }
         }
 
+        if (donePayload?.reminderAction) {
+          upsertReminder(donePayload.reminderAction);
+          void syncReminderToCloud(donePayload.reminderAction);
+        }
+
+        const finalText =
+          donePayload?.reply || streamedText.trim() || "Systems ready, Boss.";
+
         const assistantMsg: ChatMessage = {
-          id: createMemoryId(),
+          id: assistantId,
           role: "assistant",
-          text: data.reply || "Systems ready, Boss.",
+          text: finalText,
           timestamp: new Date().toISOString(),
-          sources: data.sources || [],
-          calendarAction: data.calendarAction || null,
+          sources: donePayload?.sources || [],
+          calendarAction: donePayload?.calendarAction || null,
+          reminderAction: donePayload?.reminderAction || null,
           savedMemoriesCount: savedCount,
         };
 
-        const finalHistory = [...nextHistory, assistantMsg];
+        const finalHistory = [...historyWithUser, assistantMsg];
         setMessages(finalHistory);
         saveChatHistory(finalHistory);
 
         busyRef.current = false;
         if (voiceEnabled && assistantMsg.text) {
-          await speakReply(assistantMsg.text);
+          await speakReply(assistantMsg.text, donePayload?.ttsText);
         } else {
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
         }
@@ -253,12 +455,12 @@ export default function UltronHomePage() {
           err instanceof Error ? err.message : "Communication link disrupted.";
         setStatusError(errMsg);
         const failMsg: ChatMessage = {
-          id: createMemoryId(),
+          id: assistantId,
           role: "assistant",
           text: `Boss, neural core hit a snag: ${errMsg}`,
           timestamp: new Date().toISOString(),
         };
-        const finalHistory = [...nextHistory, failMsg];
+        const finalHistory = [...historyWithUser, failMsg];
         setMessages(finalHistory);
         saveChatHistory(finalHistory);
         busyRef.current = false;
@@ -273,12 +475,14 @@ export default function UltronHomePage() {
   }, [sendMessage]);
 
   const startActiveMic = useCallback(
-    (onFinalCaptured?: (text: string) => void) => {
+    (onFinalCaptured?: (text: string) => void, isFollowUp = false) => {
       const Ctor = getSpeechRecognitionCtor();
       if (!Ctor) {
-        setStatusError(
-          "Web Speech API is not supported in this browser. Use Chrome/Edge/Android or type below."
-        );
+        if (!isFollowUp) {
+          setStatusError(
+            "Web Speech API is not supported in this browser. Use Chrome/Edge/Android or type below."
+          );
+        }
         return;
       }
 
@@ -288,21 +492,36 @@ export default function UltronHomePage() {
       }
 
       stopSpeaking();
-      stopWakeListener();
+      const hadWake = stopWakeListener();
+      if (activeMicCleanupRef.current) {
+        activeMicCleanupRef.current();
+        activeMicCleanupRef.current = null;
+      }
       setStatusError(null);
-      setLiveTranscript("");
+      setLiveTranscript(
+        isFollowUp ? "2-Way active — boliye Boss..." : "Listening, Boss..."
+      );
 
+      const mobile = isMobileBrowser();
       const rec = new Ctor();
       activeRecRef.current = rec;
-      rec.continuous = true;
+      rec.continuous = !mobile;
       rec.interimResults = true;
       rec.lang = speechLang;
       rec.maxAlternatives = 1;
 
       let latestText = "";
       let handled = false;
+      let usedBoost = false;
       let silenceTimer: ReturnType<typeof setTimeout> | null = null;
       let maxTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const releaseBoost = () => {
+        if (activeMicCleanupRef.current) {
+          activeMicCleanupRef.current();
+          activeMicCleanupRef.current = null;
+        }
+      };
 
       const clearMicTimers = () => {
         if (silenceTimer) {
@@ -326,10 +545,11 @@ export default function UltronHomePage() {
           } catch {
             // Ignore stop race
           }
+          releaseBoost();
           if (onFinalCaptured) {
             onFinalCaptured(latestText);
           } else {
-            void sendMessageRef.current(latestText);
+            void sendMessageRef.current(latestText, true);
           }
         }
       };
@@ -346,7 +566,7 @@ export default function UltronHomePage() {
               // Ignore
             }
           }
-        }, 45000);
+        }, isFollowUp ? 6000 : 45000);
       };
 
       rec.onresult = (event) => {
@@ -361,23 +581,47 @@ export default function UltronHomePage() {
 
         if (silenceTimer) clearTimeout(silenceTimer);
         if (latestText) {
-          silenceTimer = setTimeout(commitSpeech, hasFinal ? 1600 : 2400);
+          silenceTimer = setTimeout(commitSpeech, hasFinal ? 1500 : 2200);
         }
       };
 
       rec.onerror = (ev) => {
         clearMicTimers();
-        if (ev.error !== "aborted" && ev.error !== "no-speech") {
+        releaseBoost();
+        if (
+          usedBoost &&
+          !latestText &&
+          ev.error !== "aborted" &&
+          ev.error !== "no-speech" &&
+          ev.error !== "not-allowed" &&
+          ev.error !== "service-not-allowed"
+        ) {
+          markMicBoostUnsupported();
+        }
+        if (
+          ev.error === "no-speech" &&
+          !latestText &&
+          !onFinalCaptured &&
+          !isFollowUp
+        ) {
+          setStatusError(
+            mobile
+              ? "Speech detect nahi hui — Chrome & Google app me Microphone permission allow check karein."
+              : "No speech detected — tap Mic and speak clearly."
+          );
+        } else if (ev.error !== "aborted" && ev.error !== "no-speech") {
           setStatusError(`Mic error: ${ev.error}`);
         }
         activeRecRef.current = null;
         if (!busyRef.current) {
+          setLiveTranscript("");
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
         }
       };
 
       rec.onend = () => {
         clearMicTimers();
+        releaseBoost();
         activeRecRef.current = null;
         if (!handled && latestText) {
           handled = true;
@@ -385,7 +629,7 @@ export default function UltronHomePage() {
           if (onFinalCaptured) {
             onFinalCaptured(latestText);
           } else {
-            void sendMessageRef.current(latestText);
+            void sendMessageRef.current(latestText, true);
           }
         } else if (!busyRef.current && !handled) {
           setLiveTranscript("");
@@ -393,25 +637,40 @@ export default function UltronHomePage() {
         }
       };
 
-      try {
-        rec.start();
-      } catch (err) {
-        setStatusError(
-          err instanceof Error ? err.message : "Unable to access microphone"
-        );
-      }
+      const startDelayMs = hadWake ? (mobile ? 200 : 40) : 0;
+      setTimeout(() => {
+        if (activeRecRef.current !== rec) return;
+        void startRecognitionWithBoost(rec, () => activeRecRef.current !== rec)
+          .then(({ cleanup, boosted }) => {
+            usedBoost = boosted;
+            if (activeRecRef.current === rec) {
+              activeMicCleanupRef.current = cleanup;
+            } else {
+              cleanup();
+            }
+          })
+          .catch((err) => {
+            releaseBoost();
+            activeRecRef.current = null;
+            setStatusError(
+              err instanceof Error ? err.message : "Unable to access microphone"
+            );
+          });
+      }, startDelayMs);
     },
     [coreState, speechLang, stopWakeListener]
   );
 
   useEffect(() => {
-    startActiveMicRef.current = () => startActiveMic();
+    startActiveMicRef.current = (onFinalCaptured, isFollowUp) =>
+      startActiveMic(onFinalCaptured, isFollowUp);
   }, [startActiveMic]);
 
   const wakeShouldRun =
     wakeWordEnabled &&
     secureContextOk &&
     !meetingActive &&
+    !callModalOpen &&
     (coreState === "idle" || coreState === "wake_listening");
 
   // Passive "Hey Ultron" wake-phrase listener
@@ -427,8 +686,13 @@ export default function UltronHomePage() {
     }
 
     let cancelled = false;
+    let pausedForBackground = false;
     let restartTimer: ReturnType<typeof setTimeout> | null = null;
     let interimTriggerTimer: ReturnType<typeof setTimeout> | null = null;
+    let staleRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let previewClearTimer: ReturnType<typeof setTimeout> | null = null;
+    let wakePendingForCmdLen = -1;
+    let upgradedBoostOnce = false;
 
     const clearTimers = () => {
       if (restartTimer) {
@@ -439,48 +703,136 @@ export default function UltronHomePage() {
         clearTimeout(interimTriggerTimer);
         interimTriggerTimer = null;
       }
+      if (staleRefreshTimer) {
+        clearTimeout(staleRefreshTimer);
+        staleRefreshTimer = null;
+      }
+      if (previewClearTimer) {
+        clearTimeout(previewClearTimer);
+        previewClearTimer = null;
+      }
+    };
+
+    const releaseWakeBoost = () => {
+      if (wakeMicCleanupRef.current) {
+        wakeMicCleanupRef.current();
+        wakeMicCleanupRef.current = null;
+      }
     };
 
     const triggerWake = (command: string) => {
       if (cancelled) return;
       cancelled = true;
       clearTimers();
+      setWakeHeardPreview("");
       if (wakeRecRef.current) {
         wakeRecRef.current.onend = null;
         wakeRecRef.current.abort();
         wakeRecRef.current = null;
       }
+      releaseWakeBoost();
       playHudChime("wake");
       if (command.length > 2) {
-        void sendMessageRef.current(command);
+        void sendMessageRef.current(command, true);
       } else {
         setCoreState("listening");
+        setLiveTranscript("Listening, Boss...");
         setTimeout(() => {
           startActiveMicRef.current();
-        }, 180);
+        }, isMobileBrowser() ? 200 : 40);
       }
     };
 
+    const onFirstGestureUpgradeBoost = () => {
+      if (cancelled) return;
+      void startBackgroundKeepAlive(() => {
+        if (!cancelled && !wakeRecRef.current) {
+          pausedForBackground = false;
+          spawnWakeRecognizer();
+        }
+      });
+      if (upgradedBoostOnce) return;
+      upgradedBoostOnce = true;
+      // After a gesture unlocks AudioContext, cycle the recognizer once so it picks up the 2.6x boosted track
+      if (wakeRecRef.current) {
+        try {
+          wakeRecRef.current.stop();
+        } catch {
+          // Ignore stop race
+        }
+      }
+    };
+
+    window.addEventListener("pointerdown", onFirstGestureUpgradeBoost, {
+      passive: true,
+    });
+    window.addEventListener("keydown", onFirstGestureUpgradeBoost, {
+      passive: true,
+    });
+
     const spawnWakeRecognizer = () => {
-      if (cancelled || !wakeActiveRef.current || meetingActiveRef.current || busyRef.current) {
+      if (
+        cancelled ||
+        pausedForBackground ||
+        !wakeActiveRef.current ||
+        meetingActiveRef.current ||
+        busyRef.current ||
+        (typeof document !== "undefined" &&
+          document.visibilityState === "hidden")
+      ) {
         return;
       }
 
+      releaseWakeBoost();
+      wakePendingForCmdLen = -1;
       const rec = new Ctor();
       wakeRecRef.current = rec;
       rec.continuous = true;
       rec.interimResults = true;
       rec.lang = speechLang;
-      rec.maxAlternatives = 3;
+      rec.maxAlternatives = 5;
+
+      let usedBoost = false;
+      let sawAnyResult = false;
+
+      const scheduleStaleRefresh = () => {
+        if (staleRefreshTimer) clearTimeout(staleRefreshTimer);
+        staleRefreshTimer = setTimeout(() => {
+          if (!cancelled && wakeRecRef.current === rec) {
+            try {
+              rec.stop();
+            } catch {
+              // Ignore stop race
+            }
+          }
+        }, 40_000);
+      };
 
       rec.onstart = () => {
-        if (!cancelled) setCoreState("wake_listening");
+        if (!cancelled) {
+          setCoreState("wake_listening");
+          scheduleStaleRefresh();
+          void startBackgroundKeepAlive(() => {
+            if (!cancelled && !wakeRecRef.current) {
+              pausedForBackground = false;
+              spawnWakeRecognizer();
+            }
+          });
+        }
       };
 
       rec.onresult = (event) => {
         if (cancelled) return;
+        sawAnyResult = true;
+        scheduleStaleRefresh();
+
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const result = event.results[i];
+          const primaryCandidate = (result[0]?.transcript || "").trim();
+          const prevRaw =
+            i > 0 ? event.results[i - 1]?.[0]?.transcript || "" : "";
+          const prevText =
+            prevRaw && !parseWakePhrase(prevRaw).detected ? prevRaw : "";
           let matched: { detected: boolean; command: string } = {
             detected: false,
             command: "",
@@ -488,10 +840,17 @@ export default function UltronHomePage() {
 
           for (let alt = 0; alt < result.length; alt++) {
             const candidate = result[alt]?.transcript || "";
-            const parsed = parseWakePhrase(candidate);
-            if (parsed.detected) {
-              matched = parsed;
+            const direct = parseWakePhrase(candidate);
+            if (direct.detected) {
+              matched = direct;
               break;
+            }
+            if (prevText) {
+              const joined = parseWakePhrase(`${prevText} ${candidate}`);
+              if (joined.detected) {
+                matched = joined;
+                break;
+              }
             }
           }
 
@@ -500,57 +859,164 @@ export default function UltronHomePage() {
               triggerWake(matched.command);
               return;
             }
-            if (interimTriggerTimer) clearTimeout(interimTriggerTimer);
-            const capturedCmd = matched.command;
-            interimTriggerTimer = setTimeout(() => {
-              triggerWake(capturedCmd);
-            }, capturedCmd.length > 2 ? 1000 : 500);
+
+            const cmdLen = matched.command.length;
+            const shouldSchedule =
+              wakePendingForCmdLen < 0 ||
+              (cmdLen > 2 && cmdLen > wakePendingForCmdLen);
+
+            if (shouldSchedule) {
+              if (interimTriggerTimer) clearTimeout(interimTriggerTimer);
+              wakePendingForCmdLen = cmdLen;
+              const capturedCmd = matched.command;
+              interimTriggerTimer = setTimeout(() => {
+                triggerWake(capturedCmd);
+              }, cmdLen > 2 ? 700 : 180);
+            }
+          } else if (primaryCandidate) {
+            setWakeHeardPreview(primaryCandidate);
+            if (previewClearTimer) clearTimeout(previewClearTimer);
+            previewClearTimer = setTimeout(() => {
+              setWakeHeardPreview("");
+            }, 2500);
           }
         }
       };
 
       rec.onerror = (ev) => {
+        if (
+          usedBoost &&
+          !sawAnyResult &&
+          ev.error !== "aborted" &&
+          ev.error !== "no-speech" &&
+          ev.error !== "not-allowed" &&
+          ev.error !== "service-not-allowed"
+        ) {
+          markMicBoostUnsupported();
+        }
         if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-          cancelled = true;
-          clearTimers();
-          setWakeWordEnabled(false);
-          setCoreState("idle");
-          setStatusError(
-            "Mic permission blocked for 'Hey Ultron'. Allow mic access, then tap HEY ULTRON."
-          );
+          const isHidden =
+            typeof document !== "undefined" &&
+            document.visibilityState !== "visible";
+          if (isHidden) {
+            // Mobile OS / browser suspends web SpeechRecognition when PWA is backgrounded;
+            // keep wakeWordEnabled=true so it auto-resumes as soon as user returns!
+            pausedForBackground = true;
+            releaseWakeBoost();
+            return;
+          }
+
+          void isMicPermissionDenied().then((explicitlyDenied) => {
+            if (cancelled) return;
+            if (!explicitlyDenied) {
+              pausedForBackground = false;
+              restartTimer = setTimeout(spawnWakeRecognizer, 400);
+              return;
+            }
+            cancelled = true;
+            clearTimers();
+            releaseWakeBoost();
+            releaseSharedMicBoost();
+            setWakeWordEnabled(false);
+            setCoreState("idle");
+            setStatusError(
+              "Mic permission blocked for 'Hey Ultron'. Allow mic access, then tap HEY ULTRON."
+            );
+          });
         }
       };
 
       rec.onend = () => {
+        if (staleRefreshTimer) {
+          clearTimeout(staleRefreshTimer);
+          staleRefreshTimer = null;
+        }
+        releaseWakeBoost();
         wakeRecRef.current = null;
         if (
           !cancelled &&
+          !pausedForBackground &&
           wakeActiveRef.current &&
           !meetingActiveRef.current &&
           !busyRef.current &&
           !activeRecRef.current
         ) {
-          restartTimer = setTimeout(spawnWakeRecognizer, 250);
+          restartTimer = setTimeout(spawnWakeRecognizer, 25);
         }
       };
 
-      try {
-        rec.start();
-      } catch {
-        restartTimer = setTimeout(spawnWakeRecognizer, 400);
+      void startRecognitionWithBoost(
+        rec,
+        () => cancelled || wakeRecRef.current !== rec
+      )
+        .then(({ cleanup, boosted }) => {
+          usedBoost = boosted;
+          if (boosted) upgradedBoostOnce = true;
+          if (!cancelled && wakeRecRef.current === rec) {
+            wakeMicCleanupRef.current = cleanup;
+          } else {
+            cleanup();
+          }
+        })
+        .catch(() => {
+          releaseWakeBoost();
+          wakeRecRef.current = null;
+          if (!cancelled && !pausedForBackground) {
+            restartTimer = setTimeout(spawnWakeRecognizer, 120);
+          }
+        });
+    };
+
+    const onVisibilityOrFocus = () => {
+      if (cancelled) return;
+      if (document.visibilityState === "hidden") {
+        // Pause wake recognizer cleanly so OS doesn't emit permission errors while minimized
+        pausedForBackground = true;
+        if (wakeRecRef.current) {
+          try {
+            wakeRecRef.current.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        return;
+      }
+
+      if (
+        pausedForBackground ||
+        (!wakeRecRef.current &&
+          wakeActiveRef.current &&
+          !meetingActiveRef.current &&
+          !busyRef.current &&
+          !activeRecRef.current)
+      ) {
+        pausedForBackground = false;
+        if (restartTimer) clearTimeout(restartTimer);
+        restartTimer = setTimeout(spawnWakeRecognizer, 60);
       }
     };
+
+    document.addEventListener("visibilitychange", onVisibilityOrFocus);
+    window.addEventListener("focus", onVisibilityOrFocus);
+    window.addEventListener("pageshow", onVisibilityOrFocus);
 
     spawnWakeRecognizer();
 
     return () => {
       cancelled = true;
       clearTimers();
+      setWakeHeardPreview("");
+      window.removeEventListener("pointerdown", onFirstGestureUpgradeBoost);
+      window.removeEventListener("keydown", onFirstGestureUpgradeBoost);
+      document.removeEventListener("visibilitychange", onVisibilityOrFocus);
+      window.removeEventListener("focus", onVisibilityOrFocus);
+      window.removeEventListener("pageshow", onVisibilityOrFocus);
       if (wakeRecRef.current) {
         wakeRecRef.current.onend = null;
         wakeRecRef.current.abort();
         wakeRecRef.current = null;
       }
+      releaseWakeBoost();
     };
   }, [speechLang, stopWakeListener, wakeShouldRun]);
 
@@ -835,6 +1301,33 @@ export default function UltronHomePage() {
             HEY ULTRON: {wakeWordEnabled ? "ON" : "OFF"}
           </button>
 
+          <button
+            type="button"
+            onClick={() => setFollowUpEnabled((v) => !v)}
+            title="Two-way voice loop: automatically listen for your reply after ULTRON speaks"
+            className={`px-2.5 py-1.5 rounded-full border transition cursor-pointer ${
+              followUpEnabled
+                ? "border-cyan-500/50 bg-cyan-500/10 text-cyan-200"
+                : "border-zinc-800 bg-zinc-950/90 text-zinc-500"
+            }`}
+          >
+            2-WAY: {followUpEnabled ? "ON" : "OFF"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setKeepAwake((v) => !v)}
+            title="Keep screen awake so OS never suspends microphone during hands-free listening"
+            className={`px-2.5 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1 ${
+              keepAwake
+                ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-200"
+                : "border-zinc-800 bg-zinc-950/90 text-zinc-400 hover:border-emerald-500/35"
+            }`}
+          >
+            <Zap className="w-3 h-3" />
+            {keepAwake ? "AWAKE: ON" : "KEEP AWAKE"}
+          </button>
+
           <select
             aria-label="Speech recognition language"
             value={speechLang}
@@ -848,6 +1341,8 @@ export default function UltronHomePage() {
         </div>
 
         <div className="flex items-center gap-2">
+          <VoiceGenderToggle />
+
           <button
             type="button"
             onClick={() => {
@@ -894,10 +1389,17 @@ export default function UltronHomePage() {
         />
 
         {/* Live Speech Transcript Preview */}
-        {liveTranscript && (
+        {liveTranscript ? (
           <div className="mt-3 max-w-md px-4 py-2 rounded-xl border border-[#00e5ff]/35 bg-[#00e5ff]/5 text-center text-sm text-cyan-100 font-mono">
             &ldquo;{liveTranscript}&rdquo;
           </div>
+        ) : (
+          coreState === "wake_listening" &&
+          wakeHeardPreview && (
+            <div className="mt-2 max-w-md px-3 py-1 rounded-lg border border-zinc-800/80 bg-zinc-950/70 text-center text-[11px] text-zinc-500 font-mono">
+              Heard: &ldquo;{wakeHeardPreview}&rdquo;
+            </div>
+          )
         )}
 
         {/* BIG MIC BUTTON + TACTICAL ACTION ROW */}
@@ -1202,6 +1704,20 @@ export default function UltronHomePage() {
                 <p className="text-sm text-zinc-100 leading-relaxed whitespace-pre-wrap">
                   {msg.text}
                 </p>
+
+                {msg.reminderAction && (
+                  <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-amber-500/35 bg-amber-500/10 text-[10px] font-mono text-amber-200">
+                    <Bell className="w-3 h-3" />
+                    Reminder set: {msg.reminderAction.title} (
+                    {new Date(msg.reminderAction.dueAtIso).toLocaleString([], {
+                      month: "short",
+                      day: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                    )
+                  </div>
+                )}
 
                 {msg.sources && msg.sources.length > 0 && (
                   <div className="mt-2.5 flex flex-wrap gap-1.5">

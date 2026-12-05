@@ -2,26 +2,52 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  Bell,
   Brain,
   Check,
+  CheckCircle2,
+  Clock,
   Edit3,
   FileText,
   Plus,
+  Phone,
   Search,
   Trash2,
+  Volume2,
   X,
 } from "lucide-react";
+import { triggerReminderAlert } from "@/components/ReminderEngine";
+import { VoiceGenderToggle } from "@/components/VoiceGenderToggle";
 import {
   MEMORY_CATEGORY_LABELS,
   createMemoryId,
   loadMeetings,
   loadMemories,
+  loadReminderSettings,
+  loadReminders,
+  loadVoiceGender,
   saveMemories,
+  saveReminderSettings,
+  saveReminders,
+  upsertReminder,
 } from "@/lib/memory";
+import {
+  cancelCloudReminder,
+  ensureWebPushSubscription,
+  syncReminderToCloud,
+} from "@/lib/push-client";
+import {
+  cancelNativeCallAlarm,
+  getUltronAlarmPlugin,
+  isAndroidApkRuntime,
+  type NativePermissionStatus,
+} from "@/lib/native-bridge";
 import type {
   MeetingSummary,
   MemoryCategory,
   MemoryItem,
+  ReminderItem,
+  ReminderSettings,
 } from "@/lib/types";
 
 const CATEGORIES: MemoryCategory[] = [
@@ -37,6 +63,28 @@ const CATEGORIES: MemoryCategory[] = [
 export default function MemoryPage() {
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [meetings, setMeetings] = useState<MeetingSummary[]>([]);
+  const [reminders, setReminders] = useState<ReminderItem[]>([]);
+  const [remSettings, setRemSettings] = useState<ReminderSettings>({
+    enabled: true,
+    speakAlerts: true,
+    callAlerts: true,
+    twilioCallEnabled: false,
+    phoneNumber: "",
+    defaultLeadMinutes: 10,
+  });
+  const [notifPerm, setNotifPerm] = useState<string>("default");
+  const [twilioConfigured, setTwilioConfigured] = useState(false);
+  const [cloudPushReady, setCloudPushReady] = useState(false);
+  const [vapidConfigured, setVapidConfigured] = useState(false);
+  const [callingPhone, setCallingPhone] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
+  const [callStatus, setCallStatus] = useState<string | null>(null);
+  const [isAndroidApk, setIsAndroidApk] = useState(false);
+  const [apkPerms, setApkPerms] = useState<NativePermissionStatus | null>(null);
+  const [remTitle, setRemTitle] = useState("");
+  const [remDue, setRemDue] = useState("");
+  const [remLead, setRemLead] = useState(10);
+
   const [activeCategory, setActiveCategory] = useState<MemoryCategory | "all">(
     "all"
   );
@@ -54,11 +102,273 @@ export default function MemoryPage() {
   const [editValue, setEditValue] = useState("");
 
   useEffect(() => {
-    queueMicrotask(() => {
+    const syncState = () => {
       setMemories(loadMemories());
       setMeetings(loadMeetings());
+      setReminders(loadReminders());
+      setRemSettings(loadReminderSettings());
+      if (typeof window !== "undefined" && "Notification" in window) {
+        setNotifPerm(Notification.permission);
+      }
+    };
+    queueMicrotask(() => {
+      syncState();
+      const apk = isAndroidApkRuntime();
+      setIsAndroidApk(apk);
+      if (apk) {
+        const plugin = getUltronAlarmPlugin();
+        plugin
+          ?.checkPermissions()
+          .then((p) => setApkPerms(p))
+          .catch(() => {});
+      }
     });
+    fetch("/api/reminders/schedule")
+      .then((r) => r.json())
+      .then(
+        (d: {
+          twilioConfigured?: boolean;
+          qstashConfigured?: boolean;
+          vapidConfigured?: boolean;
+        }) => {
+          setTwilioConfigured(Boolean(d.twilioConfigured));
+          setVapidConfigured(Boolean(d.vapidConfigured));
+          setCloudPushReady(
+            Boolean(d.qstashConfigured && d.vapidConfigured)
+          );
+        }
+      )
+      .catch(() => {});
+    window.addEventListener("ultron-reminders-updated", syncState);
+    return () => {
+      window.removeEventListener("ultron-reminders-updated", syncState);
+    };
   }, []);
+
+  const requestNotifPermission = async () => {
+    if (typeof window === "undefined" || !("Notification" in window)) return;
+    try {
+      const res = await Notification.requestPermission();
+      setNotifPerm(res);
+      if (res === "granted") {
+        await ensureWebPushSubscription();
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  const toggleSpeakAlerts = () => {
+    const next = { ...remSettings, speakAlerts: !remSettings.speakAlerts };
+    setRemSettings(next);
+    saveReminderSettings(next);
+  };
+
+  const toggleCallAlerts = () => {
+    const next = {
+      ...remSettings,
+      callAlerts: !(remSettings.callAlerts ?? true),
+    };
+    setRemSettings(next);
+    saveReminderSettings(next);
+  };
+
+  const toggleTwilioCalls = () => {
+    const next = {
+      ...remSettings,
+      twilioCallEnabled: !remSettings.twilioCallEnabled,
+    };
+    setRemSettings(next);
+    saveReminderSettings(next);
+  };
+
+  const handlePhoneChange = (phone: string) => {
+    const next = { ...remSettings, phoneNumber: phone };
+    setRemSettings(next);
+    saveReminderSettings(next);
+  };
+
+  const handleTestRealPhoneCall = async () => {
+    setCallingPhone(true);
+    setCallStatus(null);
+    try {
+      const resp = await fetch("/api/reminders/call", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          to: remSettings.phoneNumber?.trim() || undefined,
+          title: "ULTRON Test Meeting / Task Call",
+          voiceGender: loadVoiceGender(),
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        status?: string;
+        to?: string;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || "Phone call failed");
+      }
+      setCallStatus(`Real phone call initiated (${data.status}) to ${data.to}`);
+    } catch (err) {
+      setCallStatus(
+        err instanceof Error ? err.message : "Could not trigger real phone call"
+      );
+    } finally {
+      setCallingPhone(false);
+    }
+  };
+
+  const handleAddReminder = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!remTitle.trim() || !remDue) return;
+    const dueMs = new Date(remDue).getTime();
+    if (Number.isNaN(dueMs)) return;
+    const item: ReminderItem = {
+      id: createMemoryId(),
+      title: remTitle.trim(),
+      dueAtIso: new Date(remDue).toISOString(),
+      leadMinutes: remLead,
+      source: "manual",
+      notified: false,
+      completed: false,
+    };
+    const next = upsertReminder(item);
+    setReminders(next);
+    setRemTitle("");
+    setRemDue("");
+    void syncReminderToCloud(item);
+  };
+
+  const handleToggleReminderDone = (id: string) => {
+    const target = reminders.find((r) => r.id === id);
+    const nextCompleted = !target?.completed;
+    const next = reminders.map((r) =>
+      r.id === id ? { ...r, completed: nextCompleted } : r
+    );
+    setReminders(next);
+    saveReminders(next);
+    if (nextCompleted) {
+      void cancelNativeCallAlarm(id);
+      if (target?.qstashMessageId) {
+        void cancelCloudReminder(target.qstashMessageId);
+      }
+    }
+  };
+
+  const handleDeleteReminder = (id: string) => {
+    const target = reminders.find((r) => r.id === id);
+    const next = reminders.filter((r) => r.id !== id);
+    setReminders(next);
+    saveReminders(next);
+    void cancelNativeCallAlarm(id);
+    if (target?.qstashMessageId) {
+      void cancelCloudReminder(target.qstashMessageId);
+    }
+  };
+
+  const handleGrantApkPerms = async () => {
+    const plugin = getUltronAlarmPlugin();
+    if (!plugin) return;
+    try {
+      const p = await plugin.requestPermissions();
+      setApkPerms(p);
+      setCallStatus(
+        p.exactAlarm && p.notifications
+          ? "Android APK Alarm & Full-Screen Call permissions ready!"
+          : "Please allow Notifications, Microphone, and Alarms & Reminders in Android settings."
+      );
+    } catch (err) {
+      setCallStatus(
+        err instanceof Error ? err.message : "Could not check Android permissions"
+      );
+    }
+  };
+
+  const handleTestNativeApkRing = async () => {
+    const plugin = getUltronAlarmPlugin();
+    if (!plugin) return;
+    setCallStatus(null);
+    try {
+      await plugin.testIncomingCall({
+        title: "ULTRON Wake-Up Test Call",
+        voiceGender: loadVoiceGender(),
+      });
+      setCallStatus(
+        "Native Incoming Call screen + ringtone triggered on Android!"
+      );
+    } catch (err) {
+      setCallStatus(
+        err instanceof Error ? err.message : "Native test call failed"
+      );
+    }
+  };
+
+  const handleTestBackgroundPush = async () => {
+    setTestingPush(true);
+    setCallStatus(null);
+    try {
+      if (
+        typeof window !== "undefined" &&
+        "Notification" in window &&
+        Notification.permission !== "granted"
+      ) {
+        await requestNotifPermission();
+      }
+      const sub = await ensureWebPushSubscription();
+      if (!sub) {
+        throw new Error(
+          "Web Push subscription unavailable — allow notifications & set VAPID keys on server."
+        );
+      }
+      const resp = await fetch("/api/reminders/schedule?test=1", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          pushSubscription: sub,
+          reminder: {
+            id: `push_test_${Date.now()}`,
+            title: "Test Background Phone Push",
+            dueAtIso: new Date().toISOString(),
+            leadMinutes: 0,
+            source: "task",
+          },
+        }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || "Background Push failed");
+      }
+      setCallStatus("Background Web Push sent to this device!");
+    } catch (err) {
+      setCallStatus(
+        err instanceof Error ? err.message : "Could not send Web Push"
+      );
+    } finally {
+      setTestingPush(false);
+    }
+  };
+
+  const handleTestAlert = async () => {
+    if (
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "default"
+    ) {
+      await requestNotifPermission();
+    }
+    await triggerReminderAlert(
+      {
+        id: "test_alert",
+        title: "Test Meeting / Task Reminder",
+        dueAtIso: new Date(Date.now() + 5 * 60_000).toISOString(),
+        leadMinutes: 5,
+        source: "task",
+      },
+      remSettings.speakAlerts
+    );
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -130,17 +440,316 @@ export default function MemoryPage() {
         <div>
           <h1 className="font-display text-xl tracking-[0.18em] uppercase text-white flex items-center gap-2">
             <Brain className="w-5 h-5 text-[#ff3046]" />
-            ULTRON MEMORY VAULT
+            ULTRON MEMORY &amp; REMINDERS
           </h1>
           <p className="text-xs font-mono text-zinc-400 mt-1">
-            Facts saved automatically from chats &amp; meetings. Relevant
-            memories are sent with every request.
+            Facts, upcoming meetings, and task alerts saved automatically from
+            chats &amp; Google Calendar.
           </p>
         </div>
         <span className="px-3 py-1 rounded-full border border-[#00e5ff]/35 bg-[#00e5ff]/10 font-mono text-xs text-cyan-200">
           {memories.length} STORED
         </span>
       </div>
+
+      {/* REMINDERS & PHONE ALERTS SECTION */}
+      <section
+        id="reminders"
+        className="rounded-2xl border border-[#ff3046]/35 bg-zinc-950/95 p-4 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-mono text-xs uppercase tracking-wider text-[#ff3046] flex items-center gap-2">
+              <Bell className="w-4 h-4" />
+              Upcoming Meeting &amp; Task Reminders
+            </h2>
+            <p className="text-[11px] font-mono text-zinc-500 mt-0.5">
+              Fires PWA notification + voice alert automatically while app is
+              open or running in background tab.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <VoiceGenderToggle />
+
+            <button
+              type="button"
+              onClick={toggleCallAlerts}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-mono cursor-pointer ${
+                remSettings.callAlerts !== false
+                  ? "border-[#ff3046]/55 bg-[#ff3046]/15 text-red-200"
+                  : "border-zinc-800 bg-black text-zinc-400"
+              }`}
+            >
+              <Phone className="w-3.5 h-3.5" />
+              Call Screen: {remSettings.callAlerts !== false ? "ON" : "OFF"}
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleSpeakAlerts}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11px] font-mono cursor-pointer ${
+                remSettings.speakAlerts
+                  ? "border-[#00e5ff]/50 bg-[#00e5ff]/15 text-cyan-200"
+                  : "border-zinc-800 bg-black text-zinc-400"
+              }`}
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+              Auto-Speak: {remSettings.speakAlerts ? "ON" : "OFF"}
+            </button>
+
+            {notifPerm !== "granted" ? (
+              <button
+                type="button"
+                onClick={() => void requestNotifPermission()}
+                className="px-3 py-1.5 rounded-full bg-[#ff3046] hover:bg-[#ff3046]/90 text-white text-[11px] font-mono uppercase cursor-pointer"
+              >
+                Enable Phone Notifications
+              </button>
+            ) : (
+              <span className="px-3 py-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 text-emerald-200 text-[11px] font-mono">
+                Notifications: GRANTED
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleTestAlert()}
+              className="px-3 py-1.5 rounded-full border border-zinc-700 hover:border-[#00e5ff]/50 text-zinc-200 text-[11px] font-mono cursor-pointer"
+            >
+              Test Call &amp; Alert
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleTestBackgroundPush()}
+              disabled={testingPush}
+              className="px-3 py-1.5 rounded-full border border-[#00e5ff]/45 bg-[#00e5ff]/10 hover:bg-[#00e5ff]/20 text-cyan-200 text-[11px] font-mono cursor-pointer disabled:opacity-50"
+            >
+              {testingPush ? "Sending Push..." : "Test Background Push"}
+            </button>
+          </div>
+        </div>
+
+        {/* Cloud Background Push + Real Phone Call Status */}
+        <div className="rounded-xl border border-zinc-800/90 bg-black/75 p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+              <Phone className="w-3.5 h-3.5 text-[#00e5ff]" />
+              <span className="text-zinc-200">
+                Closed-App Push &amp; Real Call (QStash + Web Push + Twilio)
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] border ${
+                  cloudPushReady
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : vapidConfigured
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                    : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                }`}
+              >
+                {cloudPushReady
+                  ? "CLOUD PUSH READY"
+                  : vapidConfigured
+                  ? "NEEDS QSTASH_TOKEN"
+                  : "NEEDS VAPID & QSTASH"}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] border ${
+                  twilioConfigured
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                }`}
+              >
+                {twilioConfigured ? "TWILIO READY" : "NEEDS TWILIO KEYS"}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={toggleTwilioCalls}
+              className={`px-2.5 py-1 rounded-full border text-[10px] font-mono cursor-pointer ${
+                remSettings.twilioCallEnabled
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-500"
+              }`}
+            >
+              Auto Real Call: {remSettings.twilioCallEnabled ? "ON" : "OFF"}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="tel"
+              value={remSettings.phoneNumber || ""}
+              onChange={(e) => handlePhoneChange(e.target.value)}
+              placeholder="+9198XXXXXXXX (your phone number with country code)"
+              className="flex-1 min-w-[220px] bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-[#00e5ff]/50"
+            />
+            <button
+              type="button"
+              onClick={() => void handleTestRealPhoneCall()}
+              disabled={callingPhone}
+              className="px-3 py-1.5 rounded-xl border border-[#00e5ff]/45 bg-[#00e5ff]/10 hover:bg-[#00e5ff]/20 text-cyan-200 text-[11px] font-mono cursor-pointer disabled:opacity-50"
+            >
+              {callingPhone ? "Calling..." : "Test Real Phone Call"}
+            </button>
+          </div>
+
+          {callStatus && (
+            <p className="text-[11px] font-mono text-cyan-200/90">{callStatus}</p>
+          )}
+        </div>
+
+        {isAndroidApk && (
+          <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/20 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                <Phone className="w-3.5 h-3.5 text-emerald-300" />
+                <span className="text-emerald-200">
+                  Android APK Native Ringing Call Engine
+                </span>
+                {apkPerms && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] border ${
+                      apkPerms.notifications && apkPerms.exactAlarm
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                        : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                    }`}
+                  >
+                    {apkPerms.notifications && apkPerms.exactAlarm
+                      ? "ALARM + RING READY"
+                      : "PERMISSIONS NEEDED"}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleGrantApkPerms()}
+                  className="px-3 py-1 rounded-full border border-emerald-500/45 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-100 text-[10px] font-mono cursor-pointer"
+                >
+                  Grant Call Permissions
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleTestNativeApkRing()}
+                  className="px-3 py-1 rounded-full border border-[#00e5ff]/50 bg-[#00e5ff]/15 hover:bg-[#00e5ff]/25 text-cyan-100 text-[10px] font-mono cursor-pointer"
+                >
+                  Test Native Ringing Call
+                </button>
+              </div>
+            </div>
+            <p className="text-[11px] font-mono text-zinc-400">
+              Reminders automatically schedule an exact Android AlarmManager call
+              that rings full-screen over lock screen without Twilio.
+            </p>
+          </div>
+        )}
+
+        <form
+          onSubmit={handleAddReminder}
+          className="grid grid-cols-1 sm:grid-cols-4 gap-2"
+        >
+          <input
+            type="text"
+            value={remTitle}
+            onChange={(e) => setRemTitle(e.target.value)}
+            placeholder="Task / meeting reminder..."
+            className="sm:col-span-2 bg-black border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-[#00e5ff]/50"
+          />
+          <input
+            type="datetime-local"
+            value={remDue}
+            onChange={(e) => setRemDue(e.target.value)}
+            className="bg-black border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-[#00e5ff]/50"
+          />
+          <div className="flex items-center gap-2">
+            <select
+              value={remLead}
+              onChange={(e) => setRemLead(Number(e.target.value))}
+              className="flex-1 bg-black border border-zinc-800 rounded-xl px-2.5 py-2 text-xs text-zinc-200"
+            >
+              <option value={0}>At time</option>
+              <option value={5}>5m before</option>
+              <option value={10}>10m before</option>
+              <option value={15}>15m before</option>
+            </select>
+            <button
+              type="submit"
+              className="px-3 py-2 rounded-xl bg-[#00e5ff]/15 hover:bg-[#00e5ff]/25 border border-[#00e5ff]/45 text-cyan-100 text-xs font-mono cursor-pointer"
+            >
+              Add
+            </button>
+          </div>
+        </form>
+
+        {reminders.length === 0 ? (
+          <p className="text-xs font-mono text-zinc-500">
+            No scheduled reminders yet. Say &ldquo;10 min baad yaad dilana&rdquo;
+            or connect Google Calendar for automatic meeting alerts.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {reminders.map((rem) => (
+              <div
+                key={rem.id}
+                className={`rounded-xl border px-3 py-2.5 flex items-center justify-between gap-2 text-xs ${
+                  rem.completed
+                    ? "border-zinc-900 bg-black/40 opacity-55"
+                    : "border-zinc-800 bg-black/80"
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleReminderDone(rem.id)}
+                    aria-label="Toggle reminder done"
+                    className="mt-0.5 text-zinc-400 hover:text-[#00e5ff] cursor-pointer"
+                  >
+                    <CheckCircle2
+                      className={`w-4 h-4 ${
+                        rem.completed ? "text-emerald-400" : ""
+                      }`}
+                    />
+                  </button>
+                  <div>
+                    <div
+                      className={`font-medium ${
+                        rem.completed
+                          ? "line-through text-zinc-500"
+                          : "text-white"
+                      }`}
+                    >
+                      {rem.title}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-400 mt-0.5">
+                      <span className="flex items-center gap-1">
+                        <Clock className="w-3 h-3 text-[#00e5ff]" />
+                        {new Date(rem.dueAtIso).toLocaleString()}
+                      </span>
+                      <span>· {rem.leadMinutes}m lead</span>
+                      <span>· [{rem.source}]</span>
+                      {rem.notified && (
+                        <span className="text-emerald-400">· alerted</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteReminder(rem.id)}
+                  aria-label="Delete reminder"
+                  className="p-1.5 rounded-lg text-zinc-500 hover:text-[#ff3046] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Add Memory Card */}
       <form

@@ -6,18 +6,20 @@ const DEPRECATED_PREFIXES = ["gemini-2.5", "gemini-2.0", "gemini-1.5"];
 const STANDARD_MODELS = [
   "gemini-4-hydrogen",
   "gemini-3.5-flash-lite",
+  "gemma-4-26b-a4b-it",
   "gemini-3.1-flash-lite",
 ];
 
 const FAST_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-4-hydrogen",
+  "gemma-4-26b-a4b-it",
   "gemini-3.1-flash-lite",
 ];
 
 // Short in-memory cooldown so temporary 503/429 models are skipped immediately on subsequent requests
 const modelCooldownUntil = new Map<string, number>();
-const COOLDOWN_MS = 120_000;
+const COOLDOWN_MS = 180_000;
 
 export function getGeminiModel(): string {
   const configured = process.env.GEMINI_MODEL?.trim();
@@ -74,44 +76,64 @@ function buildParamsForModel(
   model: string,
   includeGenConfig = true
 ) {
-  const { fastMode: _fastMode, generation_config, ...base } = params;
-  void _fastMode;
+  const { fastMode, generation_config, tools, ...base } = params;
+  const supportsTools = !model.startsWith("gemma");
+  const effectiveTools = supportsTools && tools ? { tools } : {};
+
   if (!includeGenConfig) {
-    return { ...base, model };
+    return { ...base, ...effectiveTools, model };
   }
 
-  // Only Gemini 4 models support thinking_level: "minimal"; 3.x models default to fast execution without it
   const isGemini4 = model.startsWith("gemini-4");
-  const mergedConfig = isGemini4
-    ? { thinking_level: "minimal" as const, ...generation_config }
-    : generation_config;
+  const isGemini3 = model.startsWith("gemini-3");
+
+  let mergedConfig = generation_config ? { ...generation_config } : undefined;
+  if (isGemini4) {
+    mergedConfig = {
+      thinking_level: "minimal",
+      ...(fastMode ? { max_output_tokens: 1200 } : {}),
+      ...mergedConfig,
+    };
+  } else if (isGemini3) {
+    mergedConfig = {
+      thinking_level: "low",
+      ...(fastMode ? { max_output_tokens: 1200 } : {}),
+      ...mergedConfig,
+    };
+  } else if (fastMode) {
+    mergedConfig = {
+      max_output_tokens: 1200,
+      ...mergedConfig,
+    };
+  }
 
   return mergedConfig
-    ? { ...base, model, generation_config: mergedConfig }
-    : { ...base, model };
+    ? { ...base, ...effectiveTools, model, generation_config: mergedConfig }
+    : { ...base, ...effectiveTools, model };
+}
+
+function getCandidateModels(fastMode?: boolean): string[] {
+  const configuredPrimary = getGeminiModel();
+  const baseOrder = fastMode
+    ? FAST_MODELS
+    : [configuredPrimary, ...STANDARD_MODELS];
+  const allCandidates = Array.from(new Set(baseOrder));
+  const now = Date.now();
+  const activeModels = allCandidates.filter(
+    (m) => (modelCooldownUntil.get(m) ?? 0) <= now
+  );
+  return activeModels.length > 0 ? activeModels : allCandidates;
 }
 
 /**
  * Calls Gemini Interactions API with `{ retries: { strategy: "none" } }` to avoid
- * @google/genai's Node 22 Request.clone() "TypeError: unusable" retry bug,
- * caches temporary 503/429 cooldowns for fast subsequent routing, and uses
- * low-latency model ordering when fastMode is enabled.
+ * @google/genai's Node 22 Request.clone() "TypeError: unusable" retry bug.
  */
 export async function createInteractionWithFallback(
   params: UltronInteractionParams
 ): Promise<InteractionResult> {
   const ai = getGeminiClient();
-  const configuredPrimary = getGeminiModel();
-  const baseOrder = params.fastMode
-    ? FAST_MODELS
-    : [configuredPrimary, ...STANDARD_MODELS];
-  const allCandidates = Array.from(new Set(baseOrder));
-
-  const now = Date.now();
-  const activeModels = allCandidates.filter(
-    (m) => (modelCooldownUntil.get(m) ?? 0) <= now
-  );
-  const models = activeModels.length > 0 ? activeModels : allCandidates;
+  const models = getCandidateModels(params.fastMode);
 
   let lastError: unknown;
 
@@ -126,16 +148,96 @@ export async function createInteractionWithFallback(
       lastError = err;
       const status = getHttpStatusFromError(err);
 
-      // Retry same model without previous_interaction_id or generation_config if 400/404
       if (status === 400 || status === 404) {
         try {
           const rest = { ...params };
           delete rest.previous_interaction_id;
+          delete rest.tools;
           const retryResult = await ai.interactions.create(
             buildParamsForModel(rest, model, false),
             { retries: { strategy: "none" } }
           );
           return retryResult as InteractionResult;
+        } catch (retryErr) {
+          lastError = retryErr;
+        }
+      }
+
+      const retryableStatus = getHttpStatusFromError(lastError);
+      if (
+        retryableStatus === 503 ||
+        retryableStatus === 500 ||
+        retryableStatus === 429 ||
+        retryableStatus === 404
+      ) {
+        modelCooldownUntil.set(model, Date.now() + COOLDOWN_MS);
+        continue;
+      }
+
+      throw lastError;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("All Gemini models are currently unavailable.");
+}
+
+export interface StreamEventLike {
+  event_type?: string;
+  delta?: {
+    type?: string;
+    text?: string;
+    annotations?: Array<{
+      type?: string;
+      url?: string;
+      title?: string;
+    }>;
+  };
+  interaction?: {
+    id?: string;
+    steps?: unknown[];
+  };
+}
+
+/**
+ * Streams Gemini Interactions API text deltas with automatic fallback across models.
+ */
+export async function streamInteractionWithFallback(
+  params: UltronInteractionParams
+): Promise<AsyncIterable<StreamEventLike>> {
+  const ai = getGeminiClient();
+  const models = getCandidateModels(params.fastMode);
+
+  let lastError: unknown;
+
+  for (const model of models) {
+    try {
+      const stream = await ai.interactions.create(
+        {
+          ...buildParamsForModel(params, model, true),
+          stream: true,
+        },
+        { retries: { strategy: "none" } }
+      );
+      return stream as AsyncIterable<StreamEventLike>;
+    } catch (err) {
+      lastError = err;
+      const status = getHttpStatusFromError(err);
+
+      if (status === 400 || status === 404) {
+        try {
+          const rest = { ...params };
+          delete rest.previous_interaction_id;
+          delete rest.tools;
+          const retryStream = await ai.interactions.create(
+            {
+              ...buildParamsForModel(rest, model, false),
+              stream: true,
+            },
+            { retries: { strategy: "none" } }
+          );
+          return retryStream as AsyncIterable<StreamEventLike>;
         } catch (retryErr) {
           lastError = retryErr;
         }

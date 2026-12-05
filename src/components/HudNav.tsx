@@ -3,7 +3,8 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Brain, Cpu, Download, Globe, Sun } from "lucide-react";
+import { Bell, Brain, Cpu, Download, Globe, Sun } from "lucide-react";
+import { loadReminders } from "@/lib/memory";
 
 const NAV_ITEMS = [
   { href: "/", label: "Core", icon: Cpu },
@@ -16,6 +17,8 @@ export function HudNav() {
   const pathname = usePathname();
   const [googleConnected, setGoogleConnected] = useState(false);
   const [canInstall, setCanInstall] = useState(false);
+  const [notifPerm, setNotifPerm] = useState<string>("default");
+  const [activeReminderCount, setActiveReminderCount] = useState(0);
 
   useEffect(() => {
     fetch("/api/auth/google/status")
@@ -25,13 +28,28 @@ export function HudNav() {
       })
       .catch(() => {});
 
-    if (typeof window !== "undefined" && window.__ultronInstallPrompt) {
-      queueMicrotask(() => setCanInstall(true));
-    }
+    const refreshReminders = () => {
+      const list = loadReminders().filter((r) => !r.completed && !r.notified);
+      setActiveReminderCount(list.length);
+      if (typeof window !== "undefined" && "Notification" in window) {
+        setNotifPerm(Notification.permission);
+      }
+    };
+
+    queueMicrotask(() => {
+      if (typeof window !== "undefined" && window.__ultronInstallPrompt) {
+        setCanInstall(true);
+      }
+      refreshReminders();
+    });
 
     const onInstallable = () => setCanInstall(true);
     window.addEventListener("ultron-installable", onInstallable);
-    return () => window.removeEventListener("ultron-installable", onInstallable);
+    window.addEventListener("ultron-reminders-updated", refreshReminders);
+    return () => {
+      window.removeEventListener("ultron-installable", onInstallable);
+      window.removeEventListener("ultron-reminders-updated", refreshReminders);
+    };
   }, [pathname]);
 
   const handleInstall = async () => {
@@ -42,6 +60,21 @@ export function HudNav() {
     if (result.outcome === "accepted") {
       window.__ultronInstallPrompt = null;
       setCanInstall(false);
+    }
+  };
+
+  const handleBellClick = async () => {
+    if (
+      typeof window !== "undefined" &&
+      "Notification" in window &&
+      Notification.permission === "default"
+    ) {
+      try {
+        const res = await Notification.requestPermission();
+        setNotifPerm(res);
+      } catch {
+        // Ignore
+      }
     }
   };
 
@@ -81,8 +114,29 @@ export function HudNav() {
             })}
           </nav>
 
-          {/* Right Status / Install */}
+          {/* Right Status / Alerts / Install */}
           <div className="flex items-center gap-2">
+            <Link
+              href="/memory#reminders"
+              onClick={() => void handleBellClick()}
+              title="Reminders & Phone Notifications"
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-mono border transition ${
+                notifPerm === "granted"
+                  ? "border-[#00e5ff]/35 bg-[#00e5ff]/10 text-cyan-200"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+              }`}
+            >
+              <Bell className="w-3 h-3" />
+              <span className="hidden sm:inline">
+                {notifPerm === "granted" ? "ALERTS" : "ENABLE ALERTS"}
+              </span>
+              {activeReminderCount > 0 && (
+                <span className="px-1.5 rounded-full bg-[#ff3046] text-white text-[10px]">
+                  {activeReminderCount}
+                </span>
+              )}
+            </Link>
+
             {canInstall && (
               <button
                 type="button"

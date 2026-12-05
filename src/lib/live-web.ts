@@ -46,10 +46,18 @@ export function extractUrlsFromText(text: string): string[] {
 }
 
 const LIVE_WEB_INTENT_RE =
-  /\b(news|khabar|headlines?|latest|today|aaj|live|current|recent|trending|update|weather|mausam|temperature|stock|share|nifty|sensex|price|rate|bitcoin|crypto|match|score|cricket|ipl|election|website|web|search|batao|kya\s+chal\s+raha|who\s+won|kisne\s+jeeta)\b/i;
+  /\b(news|khabar|headlines?|latest|today|aaj|live|current|recent|trending|update|weather|mausam|temperature|barish|rain|forecast|stock|share|nifty|sensex|price|rate|bitcoin|crypto|usd|inr|dollar|euro|pound|exchange|match|score|cricket|ipl|election|governor|minister|president|ceo|founder|capital|population|website|web|search|google|find|lookup|explain|define|meaning|compare|difference|who\s+is|what\s+is|when\s+did|where\s+is|why\s+is|how\s+to|how\s+many|how\s+much|kaun|kab|kahan|kaise|kitna|kitni|kitne|kya\s+hota|kya\s+hai|batao|bataye|samjhao|who\s+won|kisne\s+jeeta|2025|2026)\b|\?/i;
+
+const NON_SEARCH_CHAT_RE =
+  /^(?:hi|hello|hey|namaste|kya haal|kaise ho|how are you|good morning|good night|thanks|thank you|shukriya|ok|okay|bye)\b|\b(reminder|remind me|yaad dilana|yaad dila|meeting set|schedule meeting|mera naam|my name is|yaad rakhna)\b/i;
 
 export function needsLiveWebSearch(text: string): boolean {
-  return LIVE_WEB_INTENT_RE.test(text);
+  const clean = text.trim();
+  if (!clean) return false;
+  if (NON_SEARCH_CHAT_RE.test(clean) && !/\b(news|weather|mausam|price|search|google)\b/i.test(clean)) {
+    return false;
+  }
+  return LIVE_WEB_INTENT_RE.test(clean);
 }
 
 function decodeHtmlEntities(input: string): string {
@@ -81,7 +89,7 @@ async function fetchWebsiteSnippet(rawUrl: string): Promise<{
         "User-Agent": "Mozilla/5.0 (compatible; UltronBot/1.0)",
         Accept: "text/html,application/xhtml+xml,text/plain;q=0.9",
       },
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(2200),
     });
     if (!resp.ok) return null;
 
@@ -143,7 +151,7 @@ export async function fetchGoogleNewsRss(
 
     const resp = await fetch(url.toString(), {
       headers: { "User-Agent": "Mozilla/5.0 (compatible; UltronBot/1.0)" },
-      signal: AbortSignal.timeout(2800),
+      signal: AbortSignal.timeout(2000),
     });
     if (!resp.ok) return [];
 
@@ -193,7 +201,7 @@ async function fetchDuckDuckGoInstant(query: string): Promise<{
     url.searchParams.set("skip_disambig", "1");
 
     const resp = await fetch(url.toString(), {
-      signal: AbortSignal.timeout(2000),
+      signal: AbortSignal.timeout(1200),
     });
     if (!resp.ok) return null;
 
@@ -214,6 +222,175 @@ async function fetchDuckDuckGoInstant(query: string): Promise<{
   }
 }
 
+async function fetchWikipediaSummary(query: string): Promise<{
+  title: string;
+  extract: string;
+  url: string;
+} | null> {
+  try {
+    const url = new URL("https://en.wikipedia.org/w/api.php");
+    url.searchParams.set("action", "query");
+    url.searchParams.set("generator", "search");
+    url.searchParams.set("gsrsearch", query);
+    url.searchParams.set("gsrlimit", "2");
+    url.searchParams.set("prop", "extracts");
+    url.searchParams.set("exintro", "1");
+    url.searchParams.set("explaintext", "1");
+    url.searchParams.set("exsentences", "4");
+    url.searchParams.set("format", "json");
+
+    const resp = await fetch(url.toString(), {
+      headers: { "User-Agent": "UltronAssistant/1.0" },
+      signal: AbortSignal.timeout(1800),
+    });
+    if (!resp.ok) return null;
+
+    const data = (await resp.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          { title?: string; extract?: string; index?: number }
+        >;
+      };
+    };
+
+    const pages = Object.values(data.query?.pages || {})
+      .filter((p) => p.title && p.extract && p.extract.trim().length > 40)
+      .sort((a, b) => (a.index ?? 99) - (b.index ?? 99));
+
+    if (pages.length === 0) return null;
+    const top = pages[0];
+    return {
+      title: top.title!,
+      extract: top.extract!.trim().slice(0, 1000),
+      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(
+        top.title!.replace(/\s+/g, "_")
+      )}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const WMO_CODES: Record<number, string> = {
+  0: "Clear sky",
+  1: "Mainly clear",
+  2: "Partly cloudy",
+  3: "Overcast",
+  45: "Foggy",
+  48: "Rime fog",
+  51: "Light drizzle",
+  53: "Moderate drizzle",
+  61: "Slight rain",
+  63: "Moderate rain",
+  65: "Heavy rain",
+  80: "Rain showers",
+  95: "Thunderstorm",
+};
+
+async function fetchLiveWeather(query: string): Promise<string | null> {
+  if (!/\b(weather|mausam|temperature|temp|barish|rain|forecast|garmi|sardi)\b/i.test(query)) {
+    return null;
+  }
+  try {
+    const preMatch = query.match(
+      /\b([a-zA-Z]{3,})\s+(?:ka|ki|ke|mein|me)\s+(?:weather|mausam|temperature|temp|barish|rain|forecast)\b/i
+    )?.[1];
+    const postMatch = query.match(
+      /\b(?:in|at|of)\s+([a-zA-Z]{3,}(?:\s+[a-zA-Z]{3,})?)/i
+    )?.[1];
+    const cityMatch = preMatch || postMatch || "";
+    const city =
+      cityMatch &&
+      !/^(today|aaj|kal|tomorrow|now|abhi|weather|mausam|kya|hai)$/i.test(
+        cityMatch
+      )
+        ? cityMatch
+        : "New Delhi";
+
+    const geoUrl = new URL("https://geocoding-api.open-meteo.com/v1/search");
+    geoUrl.searchParams.set("name", city);
+    geoUrl.searchParams.set("count", "1");
+    geoUrl.searchParams.set("language", "en");
+    geoUrl.searchParams.set("format", "json");
+
+    const geoResp = await fetch(geoUrl.toString(), {
+      signal: AbortSignal.timeout(1400),
+    });
+    if (!geoResp.ok) return null;
+    const geoJson = (await geoResp.json()) as {
+      results?: Array<{
+        name: string;
+        country?: string;
+        latitude: number;
+        longitude: number;
+      }>;
+    };
+    const loc = geoJson.results?.[0];
+    if (!loc) return null;
+
+    const wxUrl = new URL("https://api.open-meteo.com/v1/forecast");
+    wxUrl.searchParams.set("latitude", String(loc.latitude));
+    wxUrl.searchParams.set("longitude", String(loc.longitude));
+    wxUrl.searchParams.set(
+      "current",
+      "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+    );
+
+    const wxResp = await fetch(wxUrl.toString(), {
+      signal: AbortSignal.timeout(1400),
+    });
+    if (!wxResp.ok) return null;
+    const wx = (await wxResp.json()) as {
+      current?: {
+        temperature_2m?: number;
+        relative_humidity_2m?: number;
+        weather_code?: number;
+        wind_speed_10m?: number;
+      };
+    };
+    if (!wx.current) return null;
+    const desc = WMO_CODES[wx.current.weather_code ?? 0] || "Current conditions";
+    return `LIVE WEATHER (${loc.name}${loc.country ? `, ${loc.country}` : ""}): ${wx.current.temperature_2m}°C, ${desc}, Humidity ${wx.current.relative_humidity_2m}%, Wind ${wx.current.wind_speed_10m} km/h.`;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchLiveForexRate(query: string): Promise<string | null> {
+  if (!/\b(usd|eur|gbp|jpy|aud|cad|inr|dollar|euro|pound|rupee|exchange rate|forex|currency)\b/i.test(query)) {
+    return null;
+  }
+  try {
+    const resp = await fetch(
+      "https://api.frankfurter.app/latest?from=USD&to=INR,EUR,GBP,JPY",
+      { signal: AbortSignal.timeout(1200) }
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      date?: string;
+      rates?: Record<string, number>;
+    };
+    if (!data.rates) return null;
+    return `LIVE FOREX RATES (${data.date || "latest"}, Base 1 USD): INR ${data.rates.INR}, EUR ${data.rates.EUR}, GBP ${data.rates.GBP}, JPY ${data.rates.JPY}.`;
+  } catch {
+    return null;
+  }
+}
+
+const QUERY_STOPWORDS_RE =
+  /\b(ultron|boss|please|tell|me|check|search|google|find|lookup|explain|define|short|brief|detail|details|about|what|who|when|where|why|how|which|is|are|was|were|the|in|on|at|of|for|to|batao|bataiye|bata|samjhao|mujhe|aap|tum|yaar|bhai|zara|kya|kaun|kab|kahan|kaise|kitna|kitni|kitne|hota|hoti|hote|hain|hai|ho|tha|thi|the|me|mein|ko|ka|ki|ke|se|par|pe|aaj|abhi|ab|karo|hindi|hinglish)\b/gi;
+
+export function buildSearchQuery(raw: string): string {
+  const cleaned = raw
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(QUERY_STOPWORDS_RE, " ")
+    .replace(/[?!.,;:'"()]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length >= 2 ? cleaned : raw.trim();
+}
+
 export async function gatherLiveWebContext(userMessage: string): Promise<{
   contextText: string;
   sources: GroundingSource[];
@@ -225,21 +402,28 @@ export async function gatherLiveWebContext(userMessage: string): Promise<{
     return { contextText: "", sources: [] };
   }
 
-  const cleanQuery = userMessage
-    .replace(/https?:\/\/\S+/gi, "")
-    .replace(/\b(ultron|boss|batao|kya|hai|please|tell me|check)\b/gi, " ")
-    .replace(/\s+/g, " ")
-    .trim() || userMessage;
+  const cleanQuery = buildSearchQuery(userMessage);
 
-  const [siteResults, newsResults, ddgResult] = await Promise.all([
-    Promise.all(urls.map((u) => fetchWebsiteSnippet(u))),
-    shouldSearch ? fetchGoogleNewsRss(cleanQuery, 6) : Promise.resolve([]),
-    shouldSearch ? fetchDuckDuckGoInstant(cleanQuery) : Promise.resolve(null),
-  ]);
+  const [siteResults, newsResults, ddgResult, wikiResult, weatherResult, forexResult] =
+    await Promise.all([
+      Promise.all(urls.map((u) => fetchWebsiteSnippet(u))),
+      shouldSearch ? fetchGoogleNewsRss(cleanQuery, 5) : Promise.resolve([]),
+      shouldSearch ? fetchDuckDuckGoInstant(cleanQuery) : Promise.resolve(null),
+      shouldSearch ? fetchWikipediaSummary(cleanQuery) : Promise.resolve(null),
+      shouldSearch ? fetchLiveWeather(userMessage) : Promise.resolve(null),
+      shouldSearch ? fetchLiveForexRate(userMessage) : Promise.resolve(null),
+    ]);
 
   const sections: string[] = [];
   const sources: GroundingSource[] = [];
   const seenUrls = new Set<string>();
+
+  if (weatherResult) {
+    sections.push(weatherResult);
+  }
+  if (forexResult) {
+    sections.push(forexResult);
+  }
 
   for (const site of siteResults) {
     if (!site) continue;
@@ -249,6 +433,16 @@ export async function gatherLiveWebContext(userMessage: string): Promise<{
     if (!seenUrls.has(site.url)) {
       seenUrls.add(site.url);
       sources.push({ title: site.title, url: site.url });
+    }
+  }
+
+  if (wikiResult) {
+    sections.push(
+      `WIKIPEDIA SUMMARY (${wikiResult.title}): ${wikiResult.extract}`
+    );
+    if (!seenUrls.has(wikiResult.url)) {
+      seenUrls.add(wikiResult.url);
+      sources.push({ title: `Wikipedia: ${wikiResult.title}`, url: wikiResult.url });
     }
   }
 

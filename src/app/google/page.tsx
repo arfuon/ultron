@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import {
   Calendar,
   CheckCircle2,
@@ -14,6 +15,7 @@ import {
   Sparkles,
   Video,
 } from "lucide-react";
+import { SearchConsolePanel } from "@/components/SearchConsolePanel";
 import type {
   CalendarEventItem,
   GoogleAuthStatus,
@@ -294,8 +296,17 @@ export default function GoogleHubPage() {
                   Connect Google Account (Read-Only First)
                 </div>
                 <p className="text-xs text-zinc-400">
-                  Requests <code>youtube.readonly</code> and{" "}
-                  <code>calendar.readonly</code> initially.
+                  Requests <code>youtube.readonly</code>,{" "}
+                  <code>calendar.readonly</code>, and{" "}
+                  <code>webmasters.readonly</code> initially. See{" "}
+                  <Link href="/privacy" className="text-cyan-300 underline">
+                    Privacy Policy
+                  </Link>{" "}
+                  &amp;{" "}
+                  <Link href="/terms" className="text-cyan-300 underline">
+                    Terms
+                  </Link>
+                  .
                 </p>
               </div>
               <a
@@ -343,6 +354,18 @@ export default function GoogleHubPage() {
               <span className="px-2.5 py-1 rounded-full border border-[#00e5ff]/35 bg-[#00e5ff]/10 text-cyan-200">
                 YouTube Read: {auth.hasYouTubeRead ? "ACTIVE" : "OFF"}
               </span>
+              {auth.hasSearchConsoleRead ? (
+                <span className="px-2.5 py-1 rounded-full border border-[#00e5ff]/35 bg-[#00e5ff]/10 text-cyan-200">
+                  Search Console: ACTIVE
+                </span>
+              ) : (
+                <a
+                  href="/api/auth/google/login?upgrade=searchconsole&returnTo=/google"
+                  className="px-2.5 py-1 rounded-full border border-amber-500/45 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                >
+                  + Grant Search Console Read
+                </a>
+              )}
               {auth.hasCalendarWrite ? (
                 <span className="px-2.5 py-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 text-emerald-200">
                   Calendar Write: GRANTED
@@ -374,6 +397,10 @@ export default function GoogleHubPage() {
 
       {auth?.connected && (
         <>
+          <SearchConsolePanel
+            hasSearchConsoleRead={auth.hasSearchConsoleRead}
+          />
+
           {/* GOOGLE CALENDAR SECTION */}
           <section className="rounded-2xl border border-zinc-800 bg-zinc-950/90 p-5 space-y-4">
             <div className="flex items-center justify-between">

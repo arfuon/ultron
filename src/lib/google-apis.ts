@@ -1,5 +1,11 @@
 import type {
   CalendarEventItem,
+  SearchConsoleDailyPoint,
+  SearchConsoleDashboard,
+  SearchConsolePeriodTotals,
+  SearchConsoleRisingQuery,
+  SearchConsoleRow,
+  SearchConsoleSite,
   YouTubeChannelStats,
   YouTubeCommentItem,
   YouTubeVideoItem,
@@ -345,5 +351,279 @@ export async function postYouTubeCommentReply(
   return {
     id: data.id,
     textOriginal: data.snippet?.textOriginal || textOriginal,
+  };
+}
+
+interface RawGscRow {
+  keys?: string[];
+  clicks?: number;
+  impressions?: number;
+  ctr?: number;
+  position?: number;
+}
+
+function formatGscDate(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function shiftUtcDays(base: Date, deltaDays: number): Date {
+  const d = new Date(base.getTime());
+  d.setUTCDate(d.getUTCDate() + deltaDays);
+  return d;
+}
+
+export async function fetchSearchConsoleSites(
+  accessToken: string
+): Promise<SearchConsoleSite[]> {
+  const resp = await fetch(
+    "https://searchconsole.googleapis.com/webmasters/v3/sites",
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`Search Console sites error (${resp.status}): ${errText}`);
+  }
+
+  const data = (await resp.json()) as {
+    siteEntry?: Array<{ siteUrl?: string; permissionLevel?: string }>;
+  };
+
+  return (data.siteEntry || [])
+    .filter(
+      (s): s is { siteUrl: string; permissionLevel?: string } =>
+        Boolean(s.siteUrl && s.permissionLevel !== "siteUnverifiedUser")
+    )
+    .map((s) => ({
+      siteUrl: s.siteUrl,
+      permissionLevel: s.permissionLevel || "siteRestrictedUser",
+    }))
+    .sort((a, b) => a.siteUrl.localeCompare(b.siteUrl));
+}
+
+async function queryGscAnalytics(
+  accessToken: string,
+  siteUrl: string,
+  body: {
+    startDate: string;
+    endDate: string;
+    dimensions: Array<"date" | "query" | "page">;
+    rowLimit: number;
+  }
+): Promise<RawGscRow[]> {
+  const url = `https://searchconsole.googleapis.com/webmasters/v3/sites/${encodeURIComponent(
+    siteUrl
+  )}/searchAnalytics/query`;
+
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`Search Console query error (${resp.status}): ${errText}`);
+  }
+
+  const data = (await resp.json()) as { rows?: RawGscRow[] };
+  return data.rows || [];
+}
+
+function summarizeDailyTotals(
+  rows: RawGscRow[],
+  startDate: string,
+  endDate: string
+): SearchConsolePeriodTotals {
+  let clicks = 0;
+  let impressions = 0;
+  let weightedPos = 0;
+
+  for (const r of rows) {
+    const imp = r.impressions || 0;
+    clicks += r.clicks || 0;
+    impressions += imp;
+    weightedPos += (r.position || 0) * imp;
+  }
+
+  return {
+    clicks,
+    impressions,
+    ctr: impressions > 0 ? clicks / impressions : 0,
+    position: impressions > 0 ? weightedPos / impressions : 0,
+    startDate,
+    endDate,
+  };
+}
+
+function mapGscRows(rows: RawGscRow[]): SearchConsoleRow[] {
+  return rows.map((r) => ({
+    key: r.keys?.[0] || "(unknown)",
+    clicks: r.clicks || 0,
+    impressions: r.impressions || 0,
+    ctr: r.ctr || 0,
+    position: r.position || 0,
+  }));
+}
+
+export async function fetchSearchConsoleDashboard(
+  accessToken: string,
+  requestedSiteUrl?: string,
+  rawDays = 7
+): Promise<SearchConsoleDashboard> {
+  const days = Math.min(90, Math.max(3, Math.round(rawDays)));
+  const sites = await fetchSearchConsoleSites(accessToken);
+
+  const selectedSiteUrl =
+    (requestedSiteUrl &&
+      sites.find((s) => s.siteUrl === requestedSiteUrl)?.siteUrl) ||
+    sites[0]?.siteUrl ||
+    "";
+
+  const now = new Date();
+  // GSC has a ~1-2 day processing lag, so anchor current window up to yesterday
+  const currentEnd = formatGscDate(shiftUtcDays(now, -1));
+  const currentStart = formatGscDate(shiftUtcDays(now, -days));
+  const prevEnd = formatGscDate(shiftUtcDays(now, -days - 1));
+  const prevStart = formatGscDate(shiftUtcDays(now, -days * 2));
+
+  if (!selectedSiteUrl) {
+    const emptyCurrent: SearchConsolePeriodTotals = {
+      clicks: 0,
+      impressions: 0,
+      ctr: 0,
+      position: 0,
+      startDate: currentStart,
+      endDate: currentEnd,
+    };
+    return {
+      sites: [],
+      selectedSiteUrl: "",
+      days,
+      current: emptyCurrent,
+      previous: { ...emptyCurrent, startDate: prevStart, endDate: prevEnd },
+      clicksDelta: 0,
+      clicksDeltaPct: null,
+      impressionsDelta: 0,
+      daily: [],
+      topQueries: [],
+      topPages: [],
+      quickWinQueries: [],
+      risingQueries: [],
+    };
+  }
+
+  const [currDailyRaw, prevDailyRaw, currQueriesRaw, prevQueriesRaw, currPagesRaw] =
+    await Promise.all([
+      queryGscAnalytics(accessToken, selectedSiteUrl, {
+        startDate: currentStart,
+        endDate: currentEnd,
+        dimensions: ["date"],
+        rowLimit: days + 2,
+      }),
+      queryGscAnalytics(accessToken, selectedSiteUrl, {
+        startDate: prevStart,
+        endDate: prevEnd,
+        dimensions: ["date"],
+        rowLimit: days + 2,
+      }),
+      queryGscAnalytics(accessToken, selectedSiteUrl, {
+        startDate: currentStart,
+        endDate: currentEnd,
+        dimensions: ["query"],
+        rowLimit: 50,
+      }),
+      queryGscAnalytics(accessToken, selectedSiteUrl, {
+        startDate: prevStart,
+        endDate: prevEnd,
+        dimensions: ["query"],
+        rowLimit: 100,
+      }),
+      queryGscAnalytics(accessToken, selectedSiteUrl, {
+        startDate: currentStart,
+        endDate: currentEnd,
+        dimensions: ["page"],
+        rowLimit: 25,
+      }),
+    ]);
+
+  const current = summarizeDailyTotals(currDailyRaw, currentStart, currentEnd);
+  const previous = summarizeDailyTotals(prevDailyRaw, prevStart, prevEnd);
+  const clicksDelta = current.clicks - previous.clicks;
+  const clicksDeltaPct =
+    previous.clicks > 0
+      ? Math.round((clicksDelta / previous.clicks) * 1000) / 10
+      : null;
+
+  const daily: SearchConsoleDailyPoint[] = currDailyRaw
+    .map((r) => ({
+      date: r.keys?.[0] || "",
+      clicks: r.clicks || 0,
+      impressions: r.impressions || 0,
+      ctr: r.ctr || 0,
+      position: r.position || 0,
+    }))
+    .filter((d) => d.date)
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const allQueries = mapGscRows(currQueriesRaw);
+  const topQueries = [...allQueries]
+    .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions)
+    .slice(0, 12);
+
+  const topPages = mapGscRows(currPagesRaw)
+    .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions)
+    .slice(0, 10);
+
+  const quickWinQueries = allQueries
+    .filter(
+      (q) =>
+        q.impressions >= 15 &&
+        (q.ctr < 0.045 || (q.position >= 5 && q.position <= 28))
+    )
+    .sort(
+      (a, b) =>
+        b.impressions * (1 - b.ctr) - a.impressions * (1 - a.ctr)
+    )
+    .slice(0, 8);
+
+  const prevClicksByQuery = new Map<string, number>(
+    prevQueriesRaw.map((r) => [r.keys?.[0] || "", r.clicks || 0])
+  );
+  const risingQueries: SearchConsoleRisingQuery[] = allQueries
+    .map((q) => {
+      const prevClicks = prevClicksByQuery.get(q.key) || 0;
+      return {
+        query: q.key,
+        recentClicks: q.clicks,
+        prevClicks,
+        gain: q.clicks - prevClicks,
+        impressions: q.impressions,
+        position: q.position,
+      };
+    })
+    .filter((r) => r.recentClicks > 0 && r.gain > 0)
+    .sort((a, b) => b.gain - a.gain || b.recentClicks - a.recentClicks)
+    .slice(0, 8);
+
+  return {
+    sites,
+    selectedSiteUrl,
+    days,
+    current,
+    previous,
+    clicksDelta,
+    clicksDeltaPct,
+    impressionsDelta: current.impressions - previous.impressions,
+    daily,
+    topQueries,
+    topPages,
+    quickWinQueries,
+    risingQueries,
   };
 }

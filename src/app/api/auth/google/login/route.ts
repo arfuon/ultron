@@ -5,6 +5,7 @@ import {
   CALENDAR_WRITE_SCOPE,
   GOOGLE_STATE_COOKIE,
   READONLY_SCOPES,
+  SEARCH_CONSOLE_READ_SCOPE,
   YOUTUBE_WRITE_SCOPE,
   getRedirectUri,
   isGoogleOAuthConfigured,
@@ -30,6 +31,8 @@ export async function GET(req: NextRequest) {
     scopes.push(CALENDAR_WRITE_SCOPE);
   } else if (upgrade === "youtube") {
     scopes.push(YOUTUBE_WRITE_SCOPE);
+  } else if (upgrade === "searchconsole") {
+    scopes.push(SEARCH_CONSOLE_READ_SCOPE);
   }
 
   const state = crypto.randomBytes(24).toString("hex");

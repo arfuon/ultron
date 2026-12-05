@@ -18,6 +18,7 @@ import type {
   CalendarEventItem,
   GroundingSource,
   MemoryItem,
+  VoiceGender,
   YouTubeChannelStats,
 } from "@/lib/types";
 
@@ -36,8 +37,11 @@ export async function POST(req: NextRequest) {
       watchlist?: string[];
       memories?: MemoryItem[];
       timeZone?: string;
+      voiceGender?: VoiceGender;
     };
 
+    const voiceGender: VoiceGender =
+      body.voiceGender === "female" ? "female" : "male";
     const timeZone = body.timeZone || "Asia/Kolkata";
     const watchlist =
       Array.isArray(body.watchlist) && body.watchlist.length > 0
@@ -124,7 +128,12 @@ Return ONLY valid JSON matching this exact structure (no markdown fences):
   "fullSpokenBrief": "A rich 5-7 sentence spoken Morning Brief addressing Boss directly in Ultron's voice, covering calendar, YouTube numbers, watchlist headlines, and ending with: General info, not investment advice."
 }`;
 
-    const sysInstruction = `You are ULTRON delivering Boss's pre-market Morning Brief. Be sharp, engaging, accurate with live news facts, and ALWAYS include the exact phrase "${DISCLAIMER}" in both marketBrief and fullSpokenBrief.`;
+    const genderNote =
+      voiceGender === "female"
+        ? "You are speaking as a female AI voice persona; if using any Hindi/Hinglish phrases, use feminine verbs (e.g. bata rahi hoon, kar dungi)."
+        : "You are speaking as a male AI voice persona; if using any Hindi/Hinglish phrases, use masculine verbs (e.g. bata raha hoon, kar dunga).";
+
+    const sysInstruction = `You are ULTRON delivering Boss's pre-market Morning Brief. Be sharp, engaging, accurate with live news facts, ${genderNote} ALWAYS include the exact phrase "${DISCLAIMER}" in both marketBrief and fullSpokenBrief.`;
 
     let interaction;
     let searchFallbackNote = "";

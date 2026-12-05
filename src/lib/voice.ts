@@ -1,5 +1,8 @@
 "use client";
 
+import { loadVoiceGender } from "./memory";
+import type { VoiceGender } from "./types";
+
 export interface SpeechRecognitionEventLike {
   resultIndex: number;
   results: {
@@ -25,7 +28,7 @@ export interface SpeechRecognitionInstance {
   interimResults: boolean;
   lang: string;
   maxAlternatives: number;
-  start: () => void;
+  start: (audioTrack?: MediaStreamTrack) => void;
   stop: () => void;
   abort: () => void;
   onstart: (() => void) | null;
@@ -46,20 +49,367 @@ export function getSpeechRecognitionCtor():
 }
 
 const WAKE_REGEX =
-  /(?:\b(?:hey|he|ok|hi|hello|yo|a)?\s*(?:ultron|ultran|altron|altran|eltron|electron|alltron|all\s*tron|old\s*tron|ultra\s*on|ultra)\b|(?:हे|ओके)?\s*(?:अल्ट्रॉन|अल्ट्रोन|इलेक्ट्रॉन))[:,]?\s*(.*)$/i;
+  /(?:\b(?:hey|he|hi|hello|ok|okay|yo|suno|oye|a|ae)?\s*(?:ultron|ultran|ultrom|ultram|altron|altran|altram|eltron|oltron|oltran|alltron|all\s*tron|old\s*tron|alt\s*ron|alt\s*run|utron|otron|atron|altrone|ultorn)\b|\b(?:hey|he|hi|hello|ok|okay|yo|suno|oye|a|ae)\s+(?:ultra|ulta|ultra\s*on|ultra\s*one|elton|alton|electron|patron|all\s*done|al\s*turn|i'll\s*turn|tron)\b|(?:हे|ओके|सुनो|अरे|ए|है)?\s*(?:अल्ट्रॉन|अल्ट्रोन|अल्ट्रान|अल्टरन|अल्टरॉन|ओल्ट्रॉन|ओल्ट्रान|ऑल्ट्रॉन|इलेक्ट्रॉन|इलैक्ट्रॉन|अल्ट्रा))[:,.!?\s]*(.*)$/i;
+
+const LEADING_WAKE_REGEX = new RegExp(`^${WAKE_REGEX.source}`, "i");
+const WAKE_PREFIX_WORDS = new Set([
+  "hey",
+  "he",
+  "hi",
+  "hello",
+  "ok",
+  "okay",
+  "yo",
+  "suno",
+  "oye",
+  "a",
+  "ae",
+  "हे",
+  "ओके",
+  "सुनो",
+  "अरे",
+]);
+
+function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] =
+        a[i - 1] === b[j - 1]
+          ? prev
+          : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+
+function isPhoneticUltronWord(word: string, hasPrefix: boolean): boolean {
+  const clean = word.toLowerCase().replace(/[^a-z\u0900-\u097f]/g, "");
+  if (!clean) return false;
+  if (/(अल्ट्र|ओल्ट्र|अल्टर|ऑल्ट्र)/.test(clean)) return true;
+  if (clean.length < 4 || clean.length > 9) return false;
+
+  const dist = Math.min(
+    editDistance(clean, "ultron"),
+    editDistance(clean, "altron"),
+    editDistance(clean, "oltron")
+  );
+  if (dist <= 1 && clean.length >= 5) return true;
+  if (hasPrefix && dist <= 2 && /^[aeiou]/.test(clean)) return true;
+  return false;
+}
 
 export function parseWakePhrase(transcript: string): {
   detected: boolean;
   command: string;
 } {
-  const match = transcript.trim().match(WAKE_REGEX);
-  if (!match) {
+  const trimmed = transcript.trim();
+  if (!trimmed) {
     return { detected: false, command: "" };
+  }
+
+  const match = trimmed.match(WAKE_REGEX);
+  let command = "";
+  let matched = false;
+
+  if (match) {
+    matched = true;
+    command = (match[1] || "").trim();
+  } else {
+    const tokens = trimmed.split(/\s+/);
+    for (let i = 0; i < tokens.length; i++) {
+      const prevClean =
+        i > 0
+          ? tokens[i - 1].toLowerCase().replace(/[^a-z\u0900-\u097f]/g, "")
+          : "";
+      const hasPrefix = WAKE_PREFIX_WORDS.has(prevClean);
+      if (isPhoneticUltronWord(tokens[i], hasPrefix)) {
+        matched = true;
+        command = tokens.slice(i + 1).join(" ").trim();
+        break;
+      }
+    }
+  }
+
+  if (!matched) {
+    return { detected: false, command: "" };
+  }
+
+  while (command && LEADING_WAKE_REGEX.test(command)) {
+    const inner = command.match(LEADING_WAKE_REGEX);
+    if (!inner || inner[1] === command) break;
+    command = (inner[1] || "").trim();
   }
   return {
     detected: true,
-    command: (match[1] || "").trim(),
+    command,
   };
+}
+
+let boostDisabled = false;
+let sharedBoostPipeline: {
+  stream: MediaStream;
+  ctx: AudioContext;
+  track: MediaStreamTrack;
+} | null = null;
+
+export function markMicBoostUnsupported(): void {
+  boostDisabled = true;
+  releaseSharedMicBoost();
+}
+
+export function releaseSharedMicBoost(): void {
+  if (!sharedBoostPipeline) return;
+  try {
+    sharedBoostPipeline.stream.getTracks().forEach((t) => t.stop());
+  } catch {
+    // Ignore stop error
+  }
+  sharedBoostPipeline.ctx.close().catch(() => {});
+  sharedBoostPipeline = null;
+}
+
+async function resumeWithTimeout(ctx: AudioContext, ms: number): Promise<boolean> {
+  if (ctx.state === "running") return true;
+  try {
+    await Promise.race([
+      ctx.resume(),
+      new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    ]);
+  } catch {
+    return false;
+  }
+  return (ctx.state as string) === "running";
+}
+
+async function getOrCreateBoostedTrack(): Promise<MediaStreamTrack | null> {
+  if (boostDisabled || typeof window === "undefined") return null;
+
+  if (sharedBoostPipeline) {
+    const { track, ctx } = sharedBoostPipeline;
+    if (track.readyState === "live" && (await resumeWithTimeout(ctx, 100))) {
+      return track;
+    }
+    releaseSharedMicBoost();
+  }
+
+  if (!navigator.mediaDevices?.getUserMedia) return null;
+
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioCtx) return null;
+
+  const ctx = new AudioCtx();
+  // Important: if browser blocks AudioContext before user gesture, do NOT hang or capture mic yet!
+  const running = await resumeWithTimeout(ctx, 120);
+  if (!running) {
+    ctx.close().catch(() => {});
+    return null;
+  }
+
+  let stream: MediaStream | null = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: false,
+        autoGainControl: true,
+      },
+    });
+
+    const source = ctx.createMediaStreamSource(stream);
+    const highpass = ctx.createBiquadFilter();
+    highpass.type = "highpass";
+    highpass.frequency.value = 85;
+
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -38;
+    compressor.knee.value = 24;
+    compressor.ratio.value = 10;
+    compressor.attack.value = 0.003;
+    compressor.release.value = 0.2;
+
+    const gain = ctx.createGain();
+    gain.gain.value = 2.6;
+
+    const dest = ctx.createMediaStreamDestination();
+    source.connect(highpass);
+    highpass.connect(compressor);
+    compressor.connect(gain);
+    gain.connect(dest);
+
+    const track = dest.stream.getAudioTracks()[0];
+    if (!track || track.readyState !== "live") {
+      stream.getTracks().forEach((t) => t.stop());
+      ctx.close().catch(() => {});
+      return null;
+    }
+
+    sharedBoostPipeline = { stream, ctx, track };
+    return track;
+  } catch {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    ctx.close().catch(() => {});
+    return null;
+  }
+}
+
+export function isMobileBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+}
+
+/**
+ * Attaches a persistent far-field boosted microphone track (highpass + autoGain +
+ * compression + 2.6x gain) ONLY on supporting desktop browsers where track-based
+ * SpeechRecognition works reliably; mobile browsers always use native rec.start()
+ * so OS SpeechRecognizer never conflicts with getUserMedia / WebAudio routing.
+ */
+export async function startRecognitionWithBoost(
+  rec: SpeechRecognitionInstance,
+  isCancelled?: () => boolean
+): Promise<{ cleanup: () => void; boosted: boolean }> {
+  const supportsTrackStart = !isMobileBrowser() && "processLocally" in rec;
+  if (!boostDisabled && supportsTrackStart) {
+    const boostedTrack = await getOrCreateBoostedTrack();
+    if (isCancelled?.()) {
+      return { cleanup: () => {}, boosted: false };
+    }
+    if (boostedTrack && boostedTrack.readyState === "live") {
+      try {
+        rec.start(boostedTrack);
+        return { cleanup: () => {}, boosted: true };
+      } catch {
+        markMicBoostUnsupported();
+      }
+    }
+  }
+
+  if (!isCancelled?.()) {
+    rec.start();
+  }
+  return { cleanup: () => {}, boosted: false };
+}
+
+let keepAliveState: {
+  ctx: AudioContext;
+  osc: OscillatorNode;
+  audio: HTMLAudioElement;
+} | null = null;
+
+/**
+ * Keeps Desktop PWA audio session active during background tabs.
+ * Skipped on mobile phones where active audio playback steals Android audio
+ * focus and prevents native SpeechRecognition from capturing the microphone.
+ */
+export async function startBackgroundKeepAlive(
+  onResumeRequest?: () => void
+): Promise<boolean> {
+  if (typeof window === "undefined" || isMobileBrowser()) return false;
+  if (keepAliveState) {
+    const running = await resumeWithTimeout(keepAliveState.ctx, 120);
+    if (running) return true;
+    stopBackgroundKeepAlive();
+  }
+
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioCtx) return false;
+
+  const ctx = new AudioCtx();
+  const running = await resumeWithTimeout(ctx, 120);
+  if (!running) {
+    ctx.close().catch(() => {});
+    return false;
+  }
+
+  try {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.frequency.value = 30;
+    gain.gain.value = 0.0001;
+    const dest = ctx.createMediaStreamDestination();
+    osc.connect(gain);
+    gain.connect(dest);
+    osc.start();
+
+    const audio = new Audio();
+    audio.srcObject = dest.stream;
+    audio.volume = 0.01;
+    await audio.play().catch(() => {});
+
+    keepAliveState = { ctx, osc, audio };
+
+    if ("mediaSession" in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: "ULTRON Voice Core",
+        artist: "Standing by — Say 'Hey Ultron'",
+        album: "ULTRON MK-IV",
+      });
+      navigator.mediaSession.playbackState = "playing";
+      navigator.mediaSession.setActionHandler("play", () => {
+        audio.play().catch(() => {});
+        onResumeRequest?.();
+      });
+      navigator.mediaSession.setActionHandler("pause", () => {
+        stopBackgroundKeepAlive();
+      });
+    }
+
+    return true;
+  } catch {
+    ctx.close().catch(() => {});
+    return false;
+  }
+}
+
+export function stopBackgroundKeepAlive(): void {
+  if (!keepAliveState) return;
+  try {
+    keepAliveState.osc.stop();
+  } catch {
+    // Ignore stop race
+  }
+  try {
+    keepAliveState.audio.pause();
+    keepAliveState.audio.srcObject = null;
+  } catch {
+    // Ignore cleanup error
+  }
+  keepAliveState.ctx.close().catch(() => {});
+  keepAliveState = null;
+
+  if (typeof navigator !== "undefined" && "mediaSession" in navigator) {
+    try {
+      navigator.mediaSession.playbackState = "none";
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+export async function isMicPermissionDenied(): Promise<boolean> {
+  if (typeof navigator === "undefined" || !navigator.permissions?.query) {
+    return false;
+  }
+  try {
+    const status = await navigator.permissions.query({
+      name: "microphone" as PermissionName,
+    });
+    return status.state === "denied";
+  } catch {
+    return false;
+  }
 }
 
 export function playHudChime(type: "wake" | "send" | "ready"): void {
@@ -115,6 +465,7 @@ let activeAudio: HTMLAudioElement | null = null;
 let activeAbort: AbortController | null = null;
 let activeObjectUrl: string | null = null;
 let activeRaf: number | null = null;
+let activePcmCtx: AudioContext | null = null;
 
 export function stopSpeaking(): void {
   if (activeAbort) {
@@ -134,9 +485,129 @@ export function stopSpeaking(): void {
     URL.revokeObjectURL(activeObjectUrl);
     activeObjectUrl = null;
   }
+  if (activePcmCtx) {
+    activePcmCtx.close().catch(() => {});
+    activePcmCtx = null;
+  }
+}
+
+async function playPcmStream(
+  body: ReadableStream<Uint8Array>,
+  sampleRate: number,
+  options: SpeakOptions,
+  signal: AbortSignal
+): Promise<void> {
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error("Web Audio API unavailable");
+  }
+
+  const ctx = new AudioCtx({ sampleRate });
+  activePcmCtx = ctx;
+  if (ctx.state === "suspended") {
+    await ctx.resume().catch(() => {});
+  }
+
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 64;
+  analyser.connect(ctx.destination);
+  const freqData = new Uint8Array(analyser.frequencyBinCount);
+
+  let started = false;
+  let nextPlayTime = ctx.currentTime + 0.04;
+  let lastEndTime = nextPlayTime;
+  let pendingByte: number | null = null;
+
+  const startMeter = () => {
+    const tick = () => {
+      if (!activePcmCtx || activePcmCtx !== ctx) return;
+      analyser.getByteFrequencyData(freqData);
+      let sum = 0;
+      for (let i = 0; i < freqData.length; i++) sum += freqData[i];
+      const level = Math.min(1, sum / (freqData.length * 130));
+      options.onLevel?.(level);
+      activeRaf = requestAnimationFrame(tick);
+    };
+    activeRaf = requestAnimationFrame(tick);
+  };
+
+  const reader = body.getReader();
+  try {
+    while (true) {
+      if (signal.aborted) break;
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.length === 0) continue;
+
+      let bytes: Uint8Array;
+      if (pendingByte !== null) {
+        bytes = new Uint8Array(value.length + 1);
+        bytes[0] = pendingByte;
+        bytes.set(value, 1);
+        pendingByte = null;
+      } else {
+        bytes = value;
+      }
+
+      if (bytes.length % 2 === 1) {
+        pendingByte = bytes[bytes.length - 1];
+        bytes = bytes.subarray(0, bytes.length - 1);
+      }
+      if (bytes.length < 2) continue;
+
+      const sampleCount = bytes.length / 2;
+      const audioBuffer = ctx.createBuffer(1, sampleCount, sampleRate);
+      const channel = audioBuffer.getChannelData(0);
+      const view = new DataView(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength
+      );
+      for (let i = 0; i < sampleCount; i++) {
+        channel[i] = view.getInt16(i * 2, true) / 32768;
+      }
+
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(analyser);
+
+      const startAt = Math.max(ctx.currentTime + 0.02, nextPlayTime);
+      source.start(startAt);
+      nextPlayTime = startAt + audioBuffer.duration;
+      lastEndTime = nextPlayTime;
+
+      if (!started) {
+        started = true;
+        options.onStart?.();
+        startMeter();
+      }
+    }
+
+    if (!signal.aborted && started) {
+      const remainingMs = Math.max(0, (lastEndTime - ctx.currentTime) * 1000);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, remainingMs + 60);
+      });
+    }
+  } finally {
+    if (activeRaf !== null) {
+      cancelAnimationFrame(activeRaf);
+      activeRaf = null;
+    }
+    if (activePcmCtx === ctx) {
+      ctx.close().catch(() => {});
+      activePcmCtx = null;
+    }
+    options.onLevel?.(0);
+  }
 }
 
 export interface SpeakOptions {
+  ttsText?: string;
+  voiceGender?: VoiceGender;
   onStart?: () => void;
   onLevel?: (level: number) => void;
   onEnd?: () => void;
@@ -144,8 +615,8 @@ export interface SpeakOptions {
 }
 
 /**
- * Streams ElevenLabs TTS from /api/tts with MediaSource for ultra-fast start
- * on Chrome/Edge/Android and seamless Blob fallback on Safari/iOS.
+ * Streams neural TTS audio from /api/tts using MediaSource (for MP3 streams)
+ * or Web Audio PCM playback (for Gemini fallback) with Blob fallback on iOS Safari.
  */
 export async function speakWithElevenLabs(
   text: string,
@@ -162,10 +633,15 @@ export async function speakWithElevenLabs(
   activeAbort = controller;
 
   try {
+    const voiceGender = options.voiceGender || loadVoiceGender();
     const resp = await fetch("/api/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: cleanText }),
+      body: JSON.stringify({
+        text: cleanText,
+        voiceGender,
+        ...(options.ttsText ? { ttsText: options.ttsText } : {}),
+      }),
       signal: controller.signal,
     });
 
@@ -174,6 +650,18 @@ export async function speakWithElevenLabs(
         error?: string;
       };
       throw new Error(errData.error || `TTS HTTP ${resp.status}`);
+    }
+
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+
+    if (contentType.includes("audio/l16")) {
+      const rateMatch = contentType.match(/rate=(\d+)/);
+      const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+      await playPcmStream(resp.body, sampleRate, options, controller.signal);
+      if (!controller.signal.aborted) {
+        options.onEnd?.();
+      }
+      return;
     }
 
     const audio = new Audio();
@@ -213,7 +701,6 @@ export async function speakWithElevenLabs(
           level = Math.min(1, sum / (freqData.length * 140));
         }
         if (level < 0.04 && !audio.paused) {
-          // Subtle synthetic modulation fallback if MediaElementSource yields silence
           level = 0.25 + 0.35 * Math.abs(Math.sin(performance.now() * 0.014));
         }
         options.onLevel?.(level);
@@ -239,6 +726,7 @@ export async function speakWithElevenLabs(
     };
 
     const canUseMse =
+      contentType.includes("audio/mpeg") &&
       typeof window !== "undefined" &&
       "MediaSource" in window &&
       MediaSource.isTypeSupported("audio/mpeg");
