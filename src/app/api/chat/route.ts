@@ -6,7 +6,7 @@ import {
 } from "@/lib/gemini";
 import {
   createCalendarEvent,
-  fetchSearchConsoleDashboard,
+  fetchSearchConsoleChatSummary,
   fetchTodayCalendarEvents,
 } from "@/lib/google-apis";
 import {
@@ -251,13 +251,30 @@ export async function POST(req: NextRequest) {
         userMessage
       );
 
-    const needsSearchConsoleLookup =
-      /\b(search console|gsc|site traffic|web traffic|website traffic|website clicks|new clicks|naye clicks|impressions|ctr|seo|organic traffic|google search|ranking|keywords?)\b/i.test(
+    const hasGscMetricTerms =
+      /\b(search console|gsc|seo|ctr|impressions?|keywords?|ranking|organic traffic|site traffic|web traffic|website traffic|clicks?|visitors?|analytics|property|properties|indexing|indexed)\b/i.test(
+        userMessage
+      );
+    const hasSiteTerms =
+      /\b(websites?|web ?sites?|sites?|domains?|propert(?:y|ies)|pages?|blog|google search)\b/i.test(
+        userMessage
+      );
+    const hasClickOrTrafficTerms =
+      /\b(clicks?|traffic|views?|visitors?|reach|performance|stats?|report|24 ?h|24 hours|last 24|kal|aaj|week|days?|kitne|kitna|kitni)\b/i.test(
         userMessage
       );
 
-    const [liveWeb, calendarResult, gscResult] = await Promise.all([
-      needsSearchConsoleLookup && !/https?:\/\/|\b(news|headline|latest|khabar)\b/i.test(userMessage)
+    const needsSearchConsoleLookup =
+      /\b(search console|gsc|seo|ctr|impressions?|organic traffic|site traffic|web traffic|website traffic|ranking)\b/i.test(
+        userMessage
+      ) ||
+      /\b(kitn[aei]\s+clicks?|naye\s+clicks?|new\s+clicks?)\b/i.test(
+        userMessage
+      ) ||
+      (hasSiteTerms && (hasGscMetricTerms || hasClickOrTrafficTerms));
+
+    const [liveWeb, calendarResult, gscSummary] = await Promise.all([
+      needsSearchConsoleLookup && !/https?:\/\/|\b(news|headline|latest news|khabar)\b/i.test(userMessage)
         ? Promise.resolve({ contextText: "", sources: [] })
         : gatherLiveWebContext(userMessage),
       session && authStatus.hasCalendarRead && needsCalendarLookup
@@ -266,11 +283,13 @@ export async function POST(req: NextRequest) {
           )
         : Promise.resolve(null),
       session && authStatus.hasSearchConsoleRead && needsSearchConsoleLookup
-        ? fetchSearchConsoleDashboard(session.access_token, undefined, 7).catch(
-            (err) => ({
-              error: err instanceof Error ? err.message : "GSC fetch failed",
-            })
-          )
+        ? fetchSearchConsoleChatSummary(
+            session.access_token,
+            userMessage,
+            7
+          ).catch((err) => ({
+            error: err instanceof Error ? err.message : "GSC fetch failed",
+          }))
         : Promise.resolve(null),
     ]);
 
@@ -317,20 +336,42 @@ export async function POST(req: NextRequest) {
       } else if (!authStatus.hasSearchConsoleRead) {
         searchConsoleContext =
           "GOOGLE SEARCH CONSOLE: Google account is linked, but Search Console permission is not granted yet. Tell Boss to tap '+ Grant Search Console Read' on the Google page (/google).";
-      } else if (gscResult && "error" in gscResult) {
-        searchConsoleContext = `GOOGLE SEARCH CONSOLE ERROR: ${gscResult.error}`;
-      } else if (gscResult && !gscResult.selectedSiteUrl) {
+      } else if (gscSummary && "error" in gscSummary) {
+        searchConsoleContext = `GOOGLE SEARCH CONSOLE ERROR: ${gscSummary.error}`;
+      } else if (gscSummary && gscSummary.sitesCount === 0) {
         searchConsoleContext =
           "GOOGLE SEARCH CONSOLE: Connected, but no verified website properties were found on this Google account.";
-      } else if (gscResult) {
+      } else if (gscSummary) {
+        const d = gscSummary.primaryDashboard;
+        const recentDailyLines = [...d.daily]
+          .sort((a, b) => b.date.localeCompare(a.date))
+          .slice(0, 5)
+          .map(
+            (day) =>
+              `  * ${day.date}: ${day.clicks} clicks, ${day.impressions} impressions, CTR ${(day.ctr * 100).toFixed(2)}%`
+          )
+          .join("\n");
+
+        const allSitesLines = gscSummary.overviews
+          .map(
+            (s) =>
+              `  * ${s.siteUrl} -> Last ${d.days}d: ${s.clicks} clicks / ${s.impressions} impr | Latest GSC date (${s.latestDate || "N/A"}): ${s.latestClicks} clicks / ${s.latestImpressions} impr`
+          )
+          .join("\n");
+
         searchConsoleContext = [
-          `GOOGLE SEARCH CONSOLE LIVE TELEMETRY (${gscResult.selectedSiteUrl}, last ${gscResult.days} days: ${gscResult.current.startDate} to ${gscResult.current.endDate}):`,
-          `- Clicks: ${gscResult.current.clicks} (${gscResult.clicksDelta >= 0 ? "+" : ""}${gscResult.clicksDelta} vs prev ${gscResult.days} days${gscResult.clicksDeltaPct !== null ? `, ${gscResult.clicksDeltaPct}%` : ""})`,
-          `- Impressions: ${gscResult.current.impressions} (${gscResult.impressionsDelta >= 0 ? "+" : ""}${gscResult.impressionsDelta} delta)`,
-          `- Avg CTR: ${(gscResult.current.ctr * 100).toFixed(2)}% | Avg Position: #${gscResult.current.position.toFixed(1)}`,
-          `- New/Rising Click Queries: ${JSON.stringify(gscResult.risingQueries.slice(0, 5))}`,
-          `- High-Impression Quick-Win Queries (improve title/content): ${JSON.stringify(gscResult.quickWinQueries.slice(0, 5))}`,
-          `- Top Pages: ${JSON.stringify(gscResult.topPages.slice(0, 5))}`,
+          `ALL VERIFIED SEARCH CONSOLE PROPERTIES (${gscSummary.sitesCount} total):`,
+          allSitesLines,
+          `PRIMARY PROPERTY DEEP TELEMETRY (${d.selectedSiteUrl}, window ${d.current.startDate} to ${d.current.endDate}):`,
+          `- ${d.days}-Day Total Clicks: ${d.current.clicks} (${d.clicksDelta >= 0 ? "+" : ""}${d.clicksDelta} vs previous ${d.days} days${d.clicksDeltaPct !== null ? `, ${d.clicksDeltaPct}%` : ""})`,
+          `- ${d.days}-Day Total Impressions: ${d.current.impressions} (${d.impressionsDelta >= 0 ? "+" : ""}${d.impressionsDelta} delta)`,
+          `- Avg CTR: ${(d.current.ctr * 100).toFixed(2)}% | Avg Position: #${d.current.position.toFixed(1)}`,
+          recentDailyLines
+            ? `- Latest Day-by-Day Breakdown (Note: Google Search Console has a standard 24-48h lag before latest day finalizes):\n${recentDailyLines}`
+            : `- Latest Day-by-Day Breakdown: No daily rows returned yet for ${d.current.startDate} to ${d.current.endDate}.`,
+          `- New/Rising Click Queries: ${JSON.stringify(d.risingQueries.slice(0, 5))}`,
+          `- High-Impression Quick-Win Queries (improve title/content): ${JSON.stringify(d.quickWinQueries.slice(0, 5))}`,
+          `- Top Pages: ${JSON.stringify(d.topPages.slice(0, 5))}`,
         ].join("\n");
       }
     }
@@ -357,7 +398,7 @@ PERSONALITY:
 - LANGUAGE MIRRORING: If Boss writes or speaks in Hinglish (Hindi+English mix in Latin script like "kal 4 baje meeting set karo", "kya haal hai", "bhai", "batao"), reply naturally in confident Hinglish! Otherwise reply in crisp English.
 ${genderInstruction}
 - LIVE WEB & NEWS: When LIVE WEBSITE CONTENT or LIVE NEWS HEADLINES are provided below, ground your answer strictly in those real-time facts and highlight the key details cleanly.
-- GOOGLE SEARCH CONSOLE & SEO: When GOOGLE SEARCH CONSOLE LIVE TELEMETRY is provided, report actual clicks, new click gain/drop vs the previous period, impressions, top/rising keywords, and give 2-3 specific SEO changes (meta titles, quick-win keywords, internal links) to boost Boss's website traffic!
+- GOOGLE SEARCH CONSOLE & SEO: When SEARCH CONSOLE telemetry is provided below, you HAVE direct live access to Boss's Google Search Console properties. Report the exact clicks for the latest available day (noting GSC's 24-48h reporting lag when asked about "last 24 hours"), mention multiple properties if Boss has more than one site, share 7-day gain/drop + top/rising keywords, and give 2-3 specific SEO changes to boost traffic! Never claim you lack permission when telemetry is present.
 
 CONTEXT:
 - Current local date & time (${timeZone}): ${nowFormatted}
@@ -365,7 +406,9 @@ CONTEXT:
       authStatus.connected
         ? `Connected as ${authStatus.email || "user"} (Calendar read: ${
             authStatus.hasCalendarRead
-          }, Calendar write: ${authStatus.hasCalendarWrite})`
+          }, Calendar write: ${authStatus.hasCalendarWrite}, Search Console read: ${
+            authStatus.hasSearchConsoleRead
+          })`
         : "Not connected"
     }
 - ${todayCalendarContext}

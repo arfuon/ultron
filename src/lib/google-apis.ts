@@ -486,11 +486,11 @@ export async function fetchSearchConsoleDashboard(
     "";
 
   const now = new Date();
-  // GSC has a ~1-2 day processing lag, so anchor current window up to yesterday
-  const currentEnd = formatGscDate(shiftUtcDays(now, -1));
+  // Include up to today UTC so freshest finalized/recent GSC rows appear
+  const currentEnd = formatGscDate(now);
   const currentStart = formatGscDate(shiftUtcDays(now, -days));
   const prevEnd = formatGscDate(shiftUtcDays(now, -days - 1));
-  const prevStart = formatGscDate(shiftUtcDays(now, -days * 2));
+  const prevStart = formatGscDate(shiftUtcDays(now, -days * 2 - 1));
 
   if (!selectedSiteUrl) {
     const emptyCurrent: SearchConsolePeriodTotals = {
@@ -625,5 +625,116 @@ export async function fetchSearchConsoleDashboard(
     topPages,
     quickWinQueries,
     risingQueries,
+  };
+}
+
+export interface SearchConsoleChatSiteOverview {
+  siteUrl: string;
+  clicks: number;
+  impressions: number;
+  latestDate: string | null;
+  latestClicks: number;
+  latestImpressions: number;
+}
+
+export interface SearchConsoleChatSummary {
+  sitesCount: number;
+  overviews: SearchConsoleChatSiteOverview[];
+  primaryDashboard: SearchConsoleDashboard;
+}
+
+function normalizeSiteMatchToken(siteUrl: string): string {
+  return siteUrl
+    .toLowerCase()
+    .replace(/^sc-domain:/, "")
+    .replace(/^https?:\/\//, "")
+    .replace(/^www\./, "")
+    .replace(/\/+$/, "");
+}
+
+export async function fetchSearchConsoleChatSummary(
+  accessToken: string,
+  userMessage: string,
+  rawDays = 7
+): Promise<SearchConsoleChatSummary> {
+  const days = Math.min(90, Math.max(3, Math.round(rawDays)));
+  const sites = await fetchSearchConsoleSites(accessToken);
+  if (sites.length === 0) {
+    const empty = await fetchSearchConsoleDashboard(accessToken, undefined, days);
+    return {
+      sitesCount: 0,
+      overviews: [],
+      primaryDashboard: empty,
+    };
+  }
+
+  const now = new Date();
+  const startDate = formatGscDate(shiftUtcDays(now, -days));
+  const endDate = formatGscDate(now);
+
+  const inspectedSites = sites.slice(0, 6);
+  const overviews = await Promise.all(
+    inspectedSites.map(async (site): Promise<SearchConsoleChatSiteOverview> => {
+      try {
+        const dailyRows = await queryGscAnalytics(accessToken, site.siteUrl, {
+          startDate,
+          endDate,
+          dimensions: ["date"],
+          rowLimit: days + 3,
+        });
+        const sorted = [...dailyRows].sort((a, b) =>
+          (b.keys?.[0] || "").localeCompare(a.keys?.[0] || "")
+        );
+        const latest = sorted[0];
+        let clicks = 0;
+        let impressions = 0;
+        for (const r of dailyRows) {
+          clicks += r.clicks || 0;
+          impressions += r.impressions || 0;
+        }
+        return {
+          siteUrl: site.siteUrl,
+          clicks,
+          impressions,
+          latestDate: latest?.keys?.[0] || null,
+          latestClicks: latest?.clicks || 0,
+          latestImpressions: latest?.impressions || 0,
+        };
+      } catch {
+        return {
+          siteUrl: site.siteUrl,
+          clicks: 0,
+          impressions: 0,
+          latestDate: null,
+          latestClicks: 0,
+          latestImpressions: 0,
+        };
+      }
+    })
+  );
+
+  const msgLower = userMessage.toLowerCase();
+  const explicitlyNamed = inspectedSites.find((s) => {
+    const tok = normalizeSiteMatchToken(s.siteUrl);
+    return tok.length >= 3 && msgLower.includes(tok);
+  });
+
+  const bestByTraffic = [...overviews].sort(
+    (a, b) => b.clicks - a.clicks || b.impressions - a.impressions
+  )[0];
+
+  const chosenSiteUrl =
+    explicitlyNamed?.siteUrl || bestByTraffic?.siteUrl || sites[0].siteUrl;
+
+  const primaryDashboard = await fetchSearchConsoleDashboard(
+    accessToken,
+    chosenSiteUrl,
+    days
+  );
+
+  return {
+    sitesCount: sites.length,
+    overviews,
+    primaryDashboard,
   };
 }
