@@ -84,6 +84,21 @@ export function InstagramCreatorPanel() {
 
   useEffect(() => {
     queueMicrotask(() => {
+      try {
+        const url = new URL(window.location.href);
+        const igErr = url.searchParams.get("ig_error");
+        if (igErr) {
+          setError(igErr);
+          url.searchParams.delete("ig_error");
+          window.history.replaceState(
+            {},
+            "",
+            url.pathname + url.search + url.hash
+          );
+        }
+      } catch {
+        // Ignore URL cleanup error
+      }
       void refreshStatus();
     });
   }, [refreshStatus]);
@@ -253,11 +268,10 @@ export function InstagramCreatorPanel() {
                 Connect Instagram Professional Account (Creator / Business)
               </div>
               <p className="text-xs text-zinc-400 leading-relaxed">
-                Uses Meta&apos;s official Instagram Graph API (
-                <code>instagram_business_basic</code> +{" "}
-                <code>instagram_business_manage_insights</code>) to analyze real
-                Reels/Post views, reach, engagement rate, viral captions &amp;
-                trending hashtags.
+                Uses Meta&apos;s official Graph API (<code>instagram_basic</code>{" "}
+                + <code>instagram_manage_insights</code> via Facebook Login or
+                direct Graph Token) to analyze real Reels/Post views, reach,
+                engagement rate, viral captions &amp; trending hashtags.
               </p>
             </div>
 

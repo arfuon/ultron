@@ -6,14 +6,19 @@ import type { InstagramAuthStatus } from "./types";
 export const INSTAGRAM_SESSION_COOKIE = "ultron_instagram_session";
 export const INSTAGRAM_STATE_COOKIE = "ultron_instagram_oauth_state";
 
-export const INSTAGRAM_SCOPES = [
-  "instagram_business_basic",
-  "instagram_business_manage_insights",
+export const FB_INSTAGRAM_SCOPES = [
+  "instagram_basic",
+  "instagram_manage_insights",
+  "pages_show_list",
+  "pages_read_engagement",
 ];
+
+export type InstagramApiHostMode = "facebook_graph" | "instagram_graph";
 
 export interface InstagramTokenSession {
   access_token: string;
   user_id: string;
+  api_mode?: InstagramApiHostMode;
   username?: string;
   name?: string;
   account_type?: string;
@@ -83,6 +88,59 @@ export async function readInstagramSession(): Promise<InstagramTokenSession | nu
   return decryptJson<InstagramTokenSession>(raw);
 }
 
+export async function resolveFacebookInstagramAccount(accessToken: string): Promise<{
+  userId: string;
+  username?: string;
+  name?: string;
+  accountType?: string;
+}> {
+  const accountsUrl = new URL("https://graph.facebook.com/v22.0/me/accounts");
+  accountsUrl.searchParams.set(
+    "fields",
+    "id,name,instagram_business_account{id,username,name,followers_count},connected_instagram_account{id,username,name,followers_count}"
+  );
+  accountsUrl.searchParams.set("access_token", accessToken);
+
+  const accResp = await fetch(accountsUrl.toString());
+  if (!accResp.ok) {
+    const errText = await accResp.text();
+    throw new Error(`Facebook Pages lookup failed (${accResp.status}): ${errText}`);
+  }
+
+  const accData = (await accResp.json()) as {
+    data?: Array<{
+      id?: string;
+      name?: string;
+      instagram_business_account?: {
+        id?: string;
+        username?: string;
+        name?: string;
+      };
+      connected_instagram_account?: {
+        id?: string;
+        username?: string;
+        name?: string;
+      };
+    }>;
+  };
+
+  for (const page of accData.data || []) {
+    const ig = page.instagram_business_account || page.connected_instagram_account;
+    if (ig?.id) {
+      return {
+        userId: ig.id,
+        username: ig.username,
+        name: ig.name || page.name,
+        accountType: "PROFESSIONAL",
+      };
+    }
+  }
+
+  throw new Error(
+    "No Instagram Business/Creator account linked to your Facebook Pages. In Instagram App -> Edit Profile -> Page, link a Facebook Page and retry."
+  );
+}
+
 export async function getValidInstagramSession(): Promise<{
   session: InstagramTokenSession | null;
   refreshed: boolean;
@@ -92,10 +150,16 @@ export async function getValidInstagramSession(): Promise<{
     return { session: null, refreshed: false };
   }
 
-  // Refresh long-lived Instagram token if within 7 days of expiry
   const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
   if (session.expires_at > Date.now() + sevenDaysMs) {
     return { session, refreshed: false };
+  }
+
+  // Only Instagram-host IGAA tokens support ig_refresh_token directly; Facebook EAA long-lived tokens last ~60 days
+  if (session.api_mode === "facebook_graph" || session.access_token.startsWith("EAA")) {
+    return session.expires_at > Date.now()
+      ? { session, refreshed: false }
+      : { session: null, refreshed: false };
   }
 
   try {

@@ -1,3 +1,4 @@
+import type { InstagramApiHostMode } from "./instagram-oauth";
 import type {
   InstagramDashboard,
   InstagramGrowthAudit,
@@ -32,11 +33,12 @@ interface MediaInsightsValues {
 
 async function fetchMediaInsightsSafe(
   mediaId: string,
-  accessToken: string
+  accessToken: string,
+  graphHost: string
 ): Promise<MediaInsightsValues> {
   const tryMetrics = async (metrics: string) => {
     const url = new URL(
-      `https://graph.instagram.com/v22.0/${encodeURIComponent(mediaId)}/insights`
+      `${graphHost}/${encodeURIComponent(mediaId)}/insights`
     );
     url.searchParams.set("metric", metrics);
     url.searchParams.set("access_token", accessToken);
@@ -55,12 +57,15 @@ async function fetchMediaInsightsSafe(
 
   let metricsMap = await tryMetrics("views,reach,saved,shares");
   if (!metricsMap) {
+    metricsMap = await tryMetrics("plays,reach,saved,shares");
+  }
+  if (!metricsMap) {
     metricsMap = await tryMetrics("reach,saved,shares");
   }
   if (!metricsMap) return {};
 
   return {
-    views: metricsMap.views,
+    views: metricsMap.views ?? metricsMap.plays,
     reach: metricsMap.reach,
     saved: metricsMap.saved,
     shares: metricsMap.shares,
@@ -228,12 +233,26 @@ export function computeInstagramGrowthAudit(
 }
 
 export async function fetchInstagramDashboard(
-  accessToken: string
+  accessToken: string,
+  options?: { userId?: string; apiMode?: InstagramApiHostMode }
 ): Promise<InstagramDashboard> {
-  const meUrl = new URL("https://graph.instagram.com/v22.0/me");
+  const isFacebookGraph =
+    options?.apiMode === "facebook_graph" ||
+    (!options?.apiMode && !accessToken.startsWith("IGAA"));
+  const graphHost = isFacebookGraph
+    ? "https://graph.facebook.com/v22.0"
+    : "https://graph.instagram.com/v22.0";
+  const accountNode =
+    isFacebookGraph && options?.userId
+      ? encodeURIComponent(options.userId)
+      : "me";
+
+  const meUrl = new URL(`${graphHost}/${accountNode}`);
   meUrl.searchParams.set(
     "fields",
-    "user_id,id,username,name,account_type,biography,profile_picture_url,followers_count,follows_count,media_count"
+    isFacebookGraph
+      ? "id,username,name,biography,profile_picture_url,followers_count,follows_count,media_count"
+      : "user_id,id,username,name,account_type,biography,profile_picture_url,followers_count,follows_count,media_count"
   );
   meUrl.searchParams.set("access_token", accessToken);
 
@@ -257,10 +276,10 @@ export async function fetchInstagramDashboard(
   };
 
   const profile: InstagramProfileStats = {
-    userId: String(meData.user_id || meData.id || ""),
+    userId: String(meData.user_id || meData.id || options?.userId || ""),
     username: meData.username || "creator",
     name: meData.name,
-    accountType: meData.account_type,
+    accountType: meData.account_type || (isFacebookGraph ? "PROFESSIONAL" : undefined),
     biography: meData.biography,
     profilePictureUrl: meData.profile_picture_url,
     followersCount: Number(meData.followers_count || 0),
@@ -268,7 +287,7 @@ export async function fetchInstagramDashboard(
     mediaCount: Number(meData.media_count || 0),
   };
 
-  const mediaUrl = new URL("https://graph.instagram.com/v22.0/me/media");
+  const mediaUrl = new URL(`${graphHost}/${accountNode}/media`);
   mediaUrl.searchParams.set(
     "fields",
     "id,caption,media_type,media_product_type,permalink,thumbnail_url,media_url,timestamp,like_count,comments_count"
@@ -290,7 +309,7 @@ export async function fetchInstagramDashboard(
     rawList.slice(0, 15).map(async (item, idx) => {
       const insights: MediaInsightsValues =
         idx < 12
-          ? await fetchMediaInsightsSafe(item.id, accessToken).catch(
+          ? await fetchMediaInsightsSafe(item.id, accessToken, graphHost).catch(
               (): MediaInsightsValues => ({})
             )
           : {};

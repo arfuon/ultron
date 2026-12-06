@@ -25,7 +25,10 @@ export async function GET() {
   }
 
   try {
-    const dashboard = await fetchInstagramDashboard(session.access_token);
+    const dashboard = await fetchInstagramDashboard(session.access_token, {
+      userId: session.user_id,
+      apiMode: session.api_mode,
+    });
     const res = NextResponse.json(dashboard);
     if (refreshed) {
       setInstagramSessionCookie(res, session);

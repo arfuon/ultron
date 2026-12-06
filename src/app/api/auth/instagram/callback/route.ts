@@ -4,18 +4,23 @@ import {
   INSTAGRAM_STATE_COOKIE,
   getInstagramRedirectUri,
   isInstagramOAuthConfigured,
+  resolveFacebookInstagramAccount,
   setInstagramSessionCookie,
   type InstagramTokenSession,
 } from "@/lib/instagram-oauth";
 
 export async function GET(req: NextRequest) {
   const error = req.nextUrl.searchParams.get("error");
+  const errorDesc = req.nextUrl.searchParams.get("error_description");
   const code = req.nextUrl.searchParams.get("code");
   const state = req.nextUrl.searchParams.get("state");
 
   if (error) {
     return NextResponse.redirect(
-      new URL(`/google?ig_error=${encodeURIComponent(error)}`, req.url)
+      new URL(
+        `/google?ig_error=${encodeURIComponent(errorDesc || error)}`,
+        req.url
+      )
     );
   }
 
@@ -38,32 +43,32 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  const appId = process.env.INSTAGRAM_APP_ID!.trim();
+  const appSecret = process.env.INSTAGRAM_APP_SECRET!.trim();
   const redirectUri = getInstagramRedirectUri(req);
-  const cleanCode = code.replace(/#_$/, "");
 
-  const tokenBody = new URLSearchParams({
-    client_id: process.env.INSTAGRAM_APP_ID!.trim(),
-    client_secret: process.env.INSTAGRAM_APP_SECRET!.trim(),
-    grant_type: "authorization_code",
-    redirect_uri: redirectUri,
-    code: cleanCode,
-  });
+  const tokenUrl = new URL("https://graph.facebook.com/v22.0/oauth/access_token");
+  tokenUrl.searchParams.set("client_id", appId);
+  tokenUrl.searchParams.set("client_secret", appSecret);
+  tokenUrl.searchParams.set("redirect_uri", redirectUri);
+  tokenUrl.searchParams.set("code", code);
 
-  const shortResp = await fetch("https://api.instagram.com/oauth/access_token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: tokenBody.toString(),
-  });
-
+  const shortResp = await fetch(tokenUrl.toString());
   if (!shortResp.ok) {
+    const errText = await shortResp.text().catch(() => "");
     return NextResponse.redirect(
-      new URL("/google?ig_error=token_exchange_failed", req.url)
+      new URL(
+        `/google?ig_error=${encodeURIComponent(
+          `token_exchange_failed: ${errText.slice(0, 120)}`
+        )}`,
+        req.url
+      )
     );
   }
 
   const shortData = (await shortResp.json()) as {
     access_token?: string;
-    user_id?: string | number;
+    expires_in?: number;
   };
 
   if (!shortData.access_token) {
@@ -73,17 +78,15 @@ export async function GET(req: NextRequest) {
   }
 
   let finalToken = shortData.access_token;
-  let expiresInSec = 3600;
+  let expiresInSec = shortData.expires_in ?? 3600;
 
-  // Upgrade short-lived token to 60-day long-lived token
+  // Upgrade short-lived Facebook token to 60-day long-lived token
   try {
-    const exchangeUrl = new URL("https://graph.instagram.com/access_token");
-    exchangeUrl.searchParams.set("grant_type", "ig_exchange_token");
-    exchangeUrl.searchParams.set(
-      "client_secret",
-      process.env.INSTAGRAM_APP_SECRET!.trim()
-    );
-    exchangeUrl.searchParams.set("access_token", shortData.access_token);
+    const exchangeUrl = new URL("https://graph.facebook.com/v22.0/oauth/access_token");
+    exchangeUrl.searchParams.set("grant_type", "fb_exchange_token");
+    exchangeUrl.searchParams.set("client_id", appId);
+    exchangeUrl.searchParams.set("client_secret", appSecret);
+    exchangeUrl.searchParams.set("fb_exchange_token", shortData.access_token);
     const longResp = await fetch(exchangeUrl.toString());
     if (longResp.ok) {
       const longData = (await longResp.json()) as {
@@ -96,43 +99,28 @@ export async function GET(req: NextRequest) {
       }
     }
   } catch {
-    // Fallback to short-lived token
+    // Keep short-lived token if long-lived exchange isn't needed (e.g. SUAT)
   }
 
-  let userId = String(shortData.user_id || "");
-  let username: string | undefined;
-  let name: string | undefined;
-  let accountType: string | undefined;
-
+  let resolvedAccount;
   try {
-    const meUrl = new URL("https://graph.instagram.com/v22.0/me");
-    meUrl.searchParams.set("fields", "user_id,id,username,name,account_type");
-    meUrl.searchParams.set("access_token", finalToken);
-    const meResp = await fetch(meUrl.toString());
-    if (meResp.ok) {
-      const me = (await meResp.json()) as {
-        user_id?: string;
-        id?: string;
-        username?: string;
-        name?: string;
-        account_type?: string;
-      };
-      userId = String(me.user_id || me.id || userId);
-      username = me.username;
-      name = me.name;
-      accountType = me.account_type;
-    }
-  } catch {
-    // Non-fatal
+    resolvedAccount = await resolveFacebookInstagramAccount(finalToken);
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : "Could not find linked Instagram account";
+    return NextResponse.redirect(
+      new URL(`/google?ig_error=${encodeURIComponent(msg)}`, req.url)
+    );
   }
 
   const targetPath = parsedState.returnTo || "/google";
   const nextSession: InstagramTokenSession = {
     access_token: finalToken,
-    user_id: userId,
-    username,
-    name,
-    account_type: accountType,
+    user_id: resolvedAccount.userId,
+    api_mode: "facebook_graph",
+    username: resolvedAccount.username,
+    name: resolvedAccount.name,
+    account_type: resolvedAccount.accountType,
     expires_at: Date.now() + expiresInSec * 1000,
   };
 

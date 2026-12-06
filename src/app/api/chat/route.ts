@@ -324,7 +324,10 @@ export async function POST(req: NextRequest) {
             }))
           : Promise.resolve(null),
         igSession && needsInstagramLookup
-          ? fetchInstagramDashboard(igSession.access_token).catch((err) => ({
+          ? fetchInstagramDashboard(igSession.access_token, {
+              userId: igSession.user_id,
+              apiMode: igSession.api_mode,
+            }).catch((err) => ({
               error:
                 err instanceof Error ? err.message : "Instagram fetch failed",
             }))
