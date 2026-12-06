@@ -63,6 +63,45 @@ export interface ReminderSettings {
   defaultLeadMinutes: number;
 }
 
+export type AttachmentKind = "image" | "document" | "audio" | "video" | "text";
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: AttachmentKind;
+  dataBase64?: string;
+  textContent?: string;
+  previewUrl?: string;
+}
+
+export type DocumentFormat = "pdf" | "docx" | "pptx";
+
+export interface DocumentSectionSpec {
+  heading?: string;
+  body?: string;
+  bullets?: string[];
+  callout?: string;
+}
+
+export interface DocumentDraftSpec {
+  format: DocumentFormat;
+  filename: string;
+  title: string;
+  subtitle?: string;
+  author?: string;
+  sections: DocumentSectionSpec[];
+  downloadToken?: string;
+}
+
+export interface UiDesignSpec {
+  title: string;
+  summary: string;
+  viewport: "mobile" | "desktop";
+  htmlCode: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -71,6 +110,15 @@ export interface ChatMessage {
   sources?: GroundingSource[];
   calendarAction?: CalendarDraft | null;
   reminderAction?: ReminderItem | null;
+  documentAction?: DocumentDraftSpec | null;
+  uiDesignAction?: UiDesignSpec | null;
+  attachments?: Array<{
+    id: string;
+    name: string;
+    mimeType: string;
+    kind: AttachmentKind;
+    previewUrl?: string;
+  }>;
   savedMemoriesCount?: number;
 }
 
@@ -340,9 +388,19 @@ export interface InstagramContentIdea {
   angle: string;
 }
 
+export interface CreatorReelScript {
+  title: string;
+  targetAudience: string;
+  hook0to3s: string;
+  bodyOutline: string;
+  ctaToClient: string;
+  captionHint: string;
+}
+
 export interface InstagramStrategyAdvice {
   performanceDiagnosis: string;
   viewsImprovementFixes: string[];
+  reelScripts?: CreatorReelScript[];
   contentIdeas: InstagramContentIdea[];
   captions: CreatorCaptionSuggestion[];
   trendingHashtags: string[];

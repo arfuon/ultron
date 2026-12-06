@@ -4,30 +4,30 @@ import type { GroundingSource } from "./types";
 const DEPRECATED_PREFIXES = ["gemini-2.5", "gemini-2.0", "gemini-1.5"];
 
 const STANDARD_MODELS = [
-  "gemini-4-hydrogen",
   "gemini-3.5-flash-lite",
-  "gemma-4-26b-a4b-it",
   "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
+  "gemma-4-26b-a4b-it",
 ];
 
 const FAST_MODELS = [
   "gemini-3.5-flash-lite",
-  "gemini-4-hydrogen",
-  "gemma-4-26b-a4b-it",
   "gemini-3.1-flash-lite",
+  "gemma-4-26b-a4b-it",
+  "gemini-4-hydrogen",
 ];
 
-// Short in-memory cooldown so temporary 503/429 models are skipped immediately on subsequent requests
+// Cooldown so exhausted/429 models (like 20-RPD preview quotas) are skipped on subsequent requests
 const modelCooldownUntil = new Map<string, number>();
-const COOLDOWN_MS = 180_000;
+const COOLDOWN_MS = 600_000;
 
 export function getGeminiModel(): string {
   const configured = process.env.GEMINI_MODEL?.trim();
-  if (!configured) return "gemini-4-hydrogen";
+  if (!configured) return "gemini-3.5-flash-lite";
   const isDeprecated = DEPRECATED_PREFIXES.some((prefix) =>
     configured.toLowerCase().startsWith(prefix)
   );
-  return isDeprecated ? "gemini-4-hydrogen" : configured;
+  return isDeprecated ? "gemini-3.5-flash-lite" : configured;
 }
 
 export function getGeminiClient(): GoogleGenAI {
@@ -46,8 +46,15 @@ export interface InteractionResult {
   steps?: unknown[];
 }
 
+export type UltronContentPart =
+  | { type: "text"; text: string }
+  | { type: "image"; data?: string; mime_type?: string; uri?: string }
+  | { type: "document"; data?: string; mime_type?: string; uri?: string }
+  | { type: "video"; data?: string; mime_type?: string; uri?: string }
+  | { type: "audio"; data?: string; mime_type?: string; uri?: string };
+
 export interface UltronInteractionParams {
-  input: string;
+  input: string | UltronContentPart[];
   system_instruction?: string;
   previous_interaction_id?: string;
   tools?: Array<{ type: "google_search" | "url_context" }>;
@@ -112,12 +119,23 @@ function buildParamsForModel(
     : { ...base, ...effectiveTools, model };
 }
 
-function getCandidateModels(fastMode?: boolean): string[] {
+function hasRichMediaInput(input: UltronInteractionParams["input"]): boolean {
+  return Array.isArray(input) && input.some((p) => p.type !== "text");
+}
+
+function getCandidateModels(
+  fastMode?: boolean,
+  input?: UltronInteractionParams["input"]
+): string[] {
   const configuredPrimary = getGeminiModel();
   const baseOrder = fastMode
     ? FAST_MODELS
     : [configuredPrimary, ...STANDARD_MODELS];
-  const allCandidates = Array.from(new Set(baseOrder));
+  let allCandidates = Array.from(new Set(baseOrder));
+  if (input && hasRichMediaInput(input)) {
+    const geminiOnly = allCandidates.filter((m) => !m.startsWith("gemma"));
+    if (geminiOnly.length > 0) allCandidates = geminiOnly;
+  }
   const now = Date.now();
   const activeModels = allCandidates.filter(
     (m) => (modelCooldownUntil.get(m) ?? 0) <= now
@@ -133,14 +151,15 @@ export async function createInteractionWithFallback(
   params: UltronInteractionParams
 ): Promise<InteractionResult> {
   const ai = getGeminiClient();
-  const models = getCandidateModels(params.fastMode);
+  const models = getCandidateModels(params.fastMode, params.input);
 
   let lastError: unknown;
 
   for (const model of models) {
     try {
+      const payload = buildParamsForModel(params, model, true);
       const result = await ai.interactions.create(
-        buildParamsForModel(params, model, true),
+        payload as unknown as Parameters<typeof ai.interactions.create>[0],
         { retries: { strategy: "none" } }
       );
       return result as InteractionResult;
@@ -153,8 +172,9 @@ export async function createInteractionWithFallback(
           const rest = { ...params };
           delete rest.previous_interaction_id;
           delete rest.tools;
+          const retryPayload = buildParamsForModel(rest, model, false);
           const retryResult = await ai.interactions.create(
-            buildParamsForModel(rest, model, false),
+            retryPayload as unknown as Parameters<typeof ai.interactions.create>[0],
             { retries: { strategy: "none" } }
           );
           return retryResult as InteractionResult;
@@ -207,17 +227,18 @@ export async function streamInteractionWithFallback(
   params: UltronInteractionParams
 ): Promise<AsyncIterable<StreamEventLike>> {
   const ai = getGeminiClient();
-  const models = getCandidateModels(params.fastMode);
+  const models = getCandidateModels(params.fastMode, params.input);
 
   let lastError: unknown;
 
   for (const model of models) {
     try {
+      const payload = {
+        ...buildParamsForModel(params, model, true),
+        stream: true,
+      };
       const stream = await ai.interactions.create(
-        {
-          ...buildParamsForModel(params, model, true),
-          stream: true,
-        },
+        payload as unknown as Parameters<typeof ai.interactions.create>[0],
         { retries: { strategy: "none" } }
       );
       return stream as AsyncIterable<StreamEventLike>;
@@ -230,11 +251,12 @@ export async function streamInteractionWithFallback(
           const rest = { ...params };
           delete rest.previous_interaction_id;
           delete rest.tools;
+          const retryPayload = {
+            ...buildParamsForModel(rest, model, false),
+            stream: true,
+          };
           const retryStream = await ai.interactions.create(
-            {
-              ...buildParamsForModel(rest, model, false),
-              stream: true,
-            },
+            retryPayload as unknown as Parameters<typeof ai.interactions.create>[0],
             { retries: { strategy: "none" } }
           );
           return retryStream as AsyncIterable<StreamEventLike>;

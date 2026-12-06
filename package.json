@@ -12,9 +12,12 @@
     "@capacitor/android": "^9.1.0",
     "@capacitor/core": "^9.1.0",
     "@google/genai": "^3.7.0",
+    "docx": "^9.16.2",
     "lucide-react": "^1.87.0",
     "msedge-tts": "^2.1.1",
     "next": "16.5.0",
+    "pdf-lib": "^1.17.1",
+    "pptxgenjs": "^4.0.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "web-push": "^4.0.0"

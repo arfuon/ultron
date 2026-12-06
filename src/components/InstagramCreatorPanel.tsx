@@ -447,6 +447,69 @@ export function InstagramCreatorPanel() {
                 </div>
               </div>
 
+              {/* TechnoWiz Client-Acquisition Reel Scripts */}
+              {Array.isArray(strategy.reelScripts) &&
+                strategy.reelScripts.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="font-mono text-[10px] uppercase tracking-wider text-emerald-300">
+                      TechnoWiz Client-Acquisition Reel Scripts
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                      {strategy.reelScripts.map((script, idx) => {
+                        const scriptKey = `ig_script_${idx}`;
+                        const fullScriptText = `${script.title}\nHook (0-3s): ${script.hook0to3s}\nBody: ${script.bodyOutline}\nClient CTA: ${script.ctaToClient}\nCaption: ${script.captionHint}`;
+                        return (
+                          <div
+                            key={idx}
+                            className="rounded-xl border border-emerald-500/30 bg-zinc-950 p-3 space-y-1.5 text-xs flex flex-col justify-between"
+                          >
+                            <div className="space-y-1.5">
+                              <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-200 border border-emerald-500/35">
+                                {script.targetAudience}
+                              </span>
+                              <div className="font-semibold text-white">
+                                {script.title}
+                              </div>
+                              <p className="text-amber-200/90 text-[11px]">
+                                <span className="font-mono text-amber-300">
+                                  0-3s Hook:
+                                </span>{" "}
+                                {script.hook0to3s}
+                              </p>
+                              <p className="text-zinc-300 text-[11px] leading-relaxed">
+                                {script.bodyOutline}
+                              </p>
+                              <p className="text-cyan-200 text-[11px]">
+                                <span className="font-mono text-cyan-300">
+                                  Client CTA:
+                                </span>{" "}
+                                {script.ctaToClient}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => copyText(scriptKey, fullScriptText)}
+                              className="self-end flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-700 hover:border-emerald-400/50 text-[10px] font-mono text-zinc-200 cursor-pointer"
+                            >
+                              {copiedKey === scriptKey ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                  Script Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  Copy Script
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
               {/* Copyable Viral Captions */}
               <div className="space-y-2">
                 <div className="font-mono text-[10px] uppercase tracking-wider text-[#00e5ff]">

@@ -358,6 +358,70 @@ public class UltronAlarmPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void startBackgroundListen(PluginCall call) {
+        Context ctx = getContext();
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            if (getActivity() != null) {
+                List<String> perms = new ArrayList<>();
+                perms.add(Manifest.permission.RECORD_AUDIO);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    perms.add(Manifest.permission.POST_NOTIFICATIONS);
+                }
+                ActivityCompat.requestPermissions(getActivity(), perms.toArray(new String[0]), REQ_CODE_PERMS);
+            }
+            JSObject ret = new JSObject();
+            ret.put("active", false);
+            ret.put("error", "Allow Microphone permission first, then tap BG MIC ON again.");
+            call.resolve(ret);
+            return;
+        }
+
+        String gender = call.getString("voiceGender", "male");
+        String lang = call.getString("speechLang", "en-IN");
+        Intent serviceIntent = new Intent(ctx, BackgroundListenService.class);
+        serviceIntent.setAction(BackgroundListenService.ACTION_START_LISTEN);
+        serviceIntent.putExtra(BackgroundListenService.EXTRA_VOICE_GENDER, gender);
+        serviceIntent.putExtra(BackgroundListenService.EXTRA_SPEECH_LANG, lang);
+        ContextCompat.startForegroundService(ctx, serviceIntent);
+        AlarmStore.setBgListenActive(ctx, true);
+
+        JSObject ret = new JSObject();
+        ret.put("active", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void stopBackgroundListen(PluginCall call) {
+        Context ctx = getContext();
+        try {
+            ctx.stopService(new Intent(ctx, BackgroundListenService.class));
+        } catch (Exception ignored) {}
+        AlarmStore.setBgListenActive(ctx, false);
+
+        JSObject ret = new JSObject();
+        ret.put("active", false);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getBackgroundListenStatus(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("active", AlarmStore.isBgListenActive(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void consumePendingBgCommand(PluginCall call) {
+        String cmd = AlarmStore.consumePendingBgCommand(getContext());
+        JSObject ret = new JSObject();
+        ret.put("command", cmd);
+        call.resolve(ret);
+    }
+
     private JSObject buildPermissionStatus() {
         Context ctx = getContext();
         boolean mic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)

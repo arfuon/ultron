@@ -9,9 +9,13 @@ import {
   CalendarPlus,
   CheckCircle2,
   ExternalLink,
+  FileText,
+  Film,
+  Image as ImageIcon,
   Loader2,
   Mic,
   MicOff,
+  Paperclip,
   Radio,
   Send,
   Square,
@@ -19,8 +23,11 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  X,
   Zap,
 } from "lucide-react";
+import { DocumentDownloadCard } from "@/components/DocumentDownloadCard";
+import { UiDesignPreviewCard } from "@/components/UiDesignPreviewCard";
 import { UltronCore, type CoreState } from "@/components/UltronCore";
 import { VoiceGenderToggle } from "@/components/VoiceGenderToggle";
 import {
@@ -36,16 +43,27 @@ import {
   selectRelevantMemories,
   upsertReminder,
 } from "@/lib/memory";
-import { startGoogleOAuthLogin } from "@/lib/native-bridge";
+import {
+  consumePendingNativeBgCommand,
+  getNativeBackgroundListenActive,
+  isAndroidApkRuntime,
+  startGoogleOAuthLogin,
+  startNativeBackgroundListen,
+  stopNativeBackgroundListen,
+} from "@/lib/native-bridge";
 import { syncReminderToCloud } from "@/lib/push-client";
 import type {
+  AttachmentKind,
   CalendarDraft,
+  ChatAttachment,
   ChatMessage,
+  DocumentDraftSpec,
   GroundingSource,
   MeetingSummary,
   MemoryCategory,
   MemoryItem,
   ReminderItem,
+  UiDesignSpec,
 } from "@/lib/types";
 import {
   getSpeechRecognitionCtor,
@@ -78,11 +96,18 @@ export default function UltronHomePage() {
   const [followUpEnabled, setFollowUpEnabled] = useState(true);
   const [callModalOpen, setCallModalOpen] = useState(false);
   const [keepAwake, setKeepAwake] = useState(false);
+  const [androidRuntime, setAndroidRuntime] = useState(false);
+  const [bgListenActive, setBgListenActive] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState<
+    ChatAttachment[]
+  >([]);
   const [speechLang, setSpeechLang] = useState<SpeechLang>("en-IN");
   const [speechSupported, setSpeechSupported] = useState(true);
   const [secureContextOk, setSecureContextOk] = useState(true);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [interactionId, setInteractionId] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Meeting mode state
   const [meetingActive, setMeetingActive] = useState(false);
@@ -125,7 +150,37 @@ export default function UltronHomePage() {
       if (!isSecure) {
         setWakeWordEnabled(false);
       }
+      const isApk = isAndroidApkRuntime();
+      setAndroidRuntime(isApk);
+      if (isApk) {
+        void getNativeBackgroundListenActive().then((active) => {
+          setBgListenActive(active);
+        });
+        void consumePendingNativeBgCommand().then((cmd) => {
+          if (cmd === null) return;
+          if (cmd.trim()) {
+            setTimeout(() => {
+              void sendMessageRef.current(cmd.trim(), true);
+            }, 350);
+          } else {
+            setTimeout(() => {
+              startActiveMicRef.current();
+            }, 350);
+          }
+        });
+      }
     });
+    const onBgVoiceCommand = (ev: Event) => {
+      const custom = ev as CustomEvent<{ command?: string }>;
+      if (!custom.detail) return;
+      const cmd = custom.detail.command?.trim() || "";
+      if (cmd) {
+        void sendMessageRef.current(cmd, true);
+      } else if (!busyRef.current) {
+        startActiveMicRef.current();
+      }
+    };
+    window.addEventListener("ultron-bg-voice-command", onBgVoiceCommand);
     const onReminderFired = (ev: Event) => {
       const custom = ev as CustomEvent<{
         item: ReminderItem;
@@ -160,6 +215,7 @@ export default function UltronHomePage() {
     window.addEventListener("ultron-reminder-fired", onReminderFired);
     window.addEventListener("ultron-call-active", onCallActive);
     return () => {
+      window.removeEventListener("ultron-bg-voice-command", onBgVoiceCommand);
       window.removeEventListener("ultron-reminder-fired", onReminderFired);
       window.removeEventListener("ultron-call-active", onCallActive);
       stopSpeaking();
@@ -283,9 +339,18 @@ export default function UltronHomePage() {
   );
 
   const sendMessage = useCallback(
-    async (rawText: string, fromVoice = false) => {
+    async (
+      rawText: string,
+      fromVoice = false,
+      attachmentsOverride?: ChatAttachment[]
+    ) => {
       const clean = rawText.trim();
-      if (!clean || busyRef.current) return;
+      const attachmentsToSend = attachmentsOverride ?? pendingAttachments;
+      if ((!clean && attachmentsToSend.length === 0) || busyRef.current) return;
+
+      const displayText =
+        clean ||
+        `[Attached ${attachmentsToSend.length} file${attachmentsToSend.length > 1 ? "s" : ""}]`;
 
       lastInputWasVoiceRef.current = fromVoice;
       busyRef.current = true;
@@ -294,12 +359,24 @@ export default function UltronHomePage() {
       stopWakeListener();
       setCoreState("thinking");
       setLiveTranscript("");
+      if (!attachmentsOverride && attachmentsToSend.length > 0) {
+        setPendingAttachments([]);
+      }
 
       const userMsg: ChatMessage = {
         id: createMemoryId(),
         role: "user",
-        text: clean,
+        text: displayText,
         timestamp: new Date().toISOString(),
+        attachments:
+          attachmentsToSend.length > 0
+            ? attachmentsToSend.map((a) => ({
+                id: a.id,
+                name: a.name,
+                mimeType: a.mimeType,
+                kind: a.kind,
+              }))
+            : undefined,
       };
 
       const assistantId = createMemoryId();
@@ -316,7 +393,10 @@ export default function UltronHomePage() {
 
       try {
         const currentMemories = loadMemories();
-        const relevantMemories = selectRelevantMemories(currentMemories, clean);
+        const relevantMemories = selectRelevantMemories(
+          currentMemories,
+          displayText
+        );
         const timeZone =
           Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
 
@@ -325,6 +405,17 @@ export default function UltronHomePage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             message: clean,
+            attachments: attachmentsToSend.map(
+              ({ id, name, mimeType, sizeBytes, kind, dataBase64, textContent }) => ({
+                id,
+                name,
+                mimeType,
+                sizeBytes,
+                kind,
+                dataBase64,
+                textContent,
+              })
+            ),
             history: historyWithUser.slice(-8).map((m) => ({
               role: m.role,
               text: m.text,
@@ -354,6 +445,8 @@ export default function UltronHomePage() {
           }>;
           calendarAction?: CalendarDraft | null;
           reminderAction?: ReminderItem | null;
+          documentAction?: DocumentDraftSpec | null;
+          uiDesignAction?: UiDesignSpec | null;
           sources?: GroundingSource[];
         };
 
@@ -438,6 +531,8 @@ export default function UltronHomePage() {
           sources: donePayload?.sources || [],
           calendarAction: donePayload?.calendarAction || null,
           reminderAction: donePayload?.reminderAction || null,
+          documentAction: donePayload?.documentAction || null,
+          uiDesignAction: donePayload?.uiDesignAction || null,
           savedMemoriesCount: savedCount,
         };
 
@@ -468,7 +563,14 @@ export default function UltronHomePage() {
         setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
       }
     },
-    [interactionId, messages, speakReply, stopWakeListener, voiceEnabled]
+    [
+      interactionId,
+      messages,
+      pendingAttachments,
+      speakReply,
+      stopWakeListener,
+      voiceEnabled,
+    ]
   );
 
   useEffect(() => {
@@ -1252,12 +1354,120 @@ export default function UltronHomePage() {
     }
   };
 
+  const handleFilesSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (files.length === 0) return;
+
+    const existingBytes = pendingAttachments.reduce(
+      (sum, f) => sum + f.sizeBytes,
+      0
+    );
+    let runningBytes = existingBytes;
+    const added: ChatAttachment[] = [];
+
+    for (const file of files.slice(0, 4 - pendingAttachments.length)) {
+      if (file.size > 3_500_000 || runningBytes + file.size > 3_800_000) {
+        setStatusError(
+          `File "${file.name}" skipped: keep total attachments under 3.5 MB so uploads stay instant.`
+        );
+        continue;
+      }
+
+      const ext = file.name.split(".").pop()?.toLowerCase() || "";
+      const mime =
+        file.type ||
+        (ext === "pdf"
+          ? "application/pdf"
+          : ext === "docx"
+            ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            : ext === "pptx"
+              ? "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+              : ext === "csv"
+                ? "text/csv"
+                : "application/octet-stream");
+
+      let kind: AttachmentKind = "document";
+      if (mime.startsWith("image/")) kind = "image";
+      else if (mime.startsWith("video/")) kind = "video";
+      else if (mime.startsWith("audio/")) kind = "audio";
+      else if (
+        mime.startsWith("text/") ||
+        ["txt", "md", "csv", "json", "ts", "tsx", "js", "py", "html", "css"].includes(
+          ext
+        )
+      ) {
+        kind = "text";
+      }
+
+      try {
+        if (kind === "text") {
+          const textContent = await file.text();
+          added.push({
+            id: createMemoryId(),
+            name: file.name,
+            mimeType: mime,
+            sizeBytes: file.size,
+            kind: "text",
+            textContent: textContent.slice(0, 24000),
+          });
+        } else {
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () => reject(new Error("File read failed"));
+            reader.readAsDataURL(file);
+          });
+          added.push({
+            id: createMemoryId(),
+            name: file.name,
+            mimeType: mime,
+            sizeBytes: file.size,
+            kind,
+            dataBase64: dataUrl,
+            previewUrl: kind === "image" ? dataUrl : undefined,
+          });
+        }
+        runningBytes += file.size;
+      } catch {
+        setStatusError(`Could not read "${file.name}".`);
+      }
+    }
+
+    if (added.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...added].slice(0, 4));
+    }
+  };
+
+  const handleToggleBgListen = async () => {
+    setStatusError(null);
+    if (bgListenActive) {
+      const stillOn = await stopNativeBackgroundListen();
+      setBgListenActive(stillOn);
+      return;
+    }
+    const res = await startNativeBackgroundListen(loadVoiceGender(), speechLang);
+    if (res.error) {
+      setStatusError(res.error);
+    }
+    const nowOn = Boolean(res.active);
+    setBgListenActive(nowOn);
+    if (nowOn) {
+      // Avoid dual-recognizer mic contention inside WebView while native service owns the ear
+      setWakeWordEnabled(false);
+    }
+  };
+
   const handleTextSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!textInput.trim()) return;
+    if (!textInput.trim() && pendingAttachments.length === 0) return;
     const msg = textInput;
+    const attached = pendingAttachments;
     setTextInput("");
-    void sendMessage(msg);
+    setPendingAttachments([]);
+    void sendMessage(msg, false, attached);
   };
 
   const handleClearChat = () => {
@@ -1328,6 +1538,22 @@ export default function UltronHomePage() {
             <Zap className="w-3 h-3" />
             {keepAwake ? "AWAKE: ON" : "KEEP AWAKE"}
           </button>
+
+          {androidRuntime && (
+            <button
+              type="button"
+              onClick={() => void handleToggleBgListen()}
+              title="Background Phone Wake-Word Service (keeps listening for 'Hey Ultron' even outside the app)"
+              className={`px-2.5 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1 ${
+                bgListenActive
+                  ? "border-purple-400/70 bg-purple-500/20 text-purple-100 shadow-[0_0_12px_rgba(168,85,247,0.3)]"
+                  : "border-zinc-800 bg-zinc-950/90 text-zinc-400 hover:border-purple-400/40"
+              }`}
+            >
+              <Mic className="w-3 h-3" />
+              BG MIC: {bgListenActive ? "ON" : "OFF"}
+            </button>
+          )}
 
           <select
             aria-label="Speech recognition language"
@@ -1590,31 +1816,93 @@ export default function UltronHomePage() {
         </section>
       )}
 
-      {/* TEXT INPUT COMMAND BAR */}
-      <form
-        onSubmit={handleTextSubmit}
-        className="w-full flex items-center gap-2 rounded-2xl border border-[#00e5ff]/25 bg-zinc-950/90 px-3 py-2 focus-within:border-[#00e5ff]/60 transition"
-      >
-        <input
-          type="text"
-          value={textInput}
-          onChange={(e) => setTextInput(e.target.value)}
-          placeholder='Command Ultron (e.g. "Meeting kal 4 baje set karo" or "Mera naam Arjun hai")...'
-          className="flex-1 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none px-1"
-        />
-        <button
-          type="submit"
-          disabled={!textInput.trim() || coreState === "thinking"}
-          aria-label="Send command"
-          className="p-2 rounded-xl bg-[#ff3046] hover:bg-[#ff3046]/90 text-white disabled:opacity-40 transition cursor-pointer"
+      {/* TEXT INPUT COMMAND BAR + MULTIMODAL ATTACHMENTS */}
+      <div className="w-full space-y-2">
+        {pendingAttachments.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {pendingAttachments.map((att) => (
+              <div
+                key={att.id}
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-[#00e5ff]/35 bg-zinc-950/90 text-[11px] font-mono text-cyan-100 max-w-[240px]"
+              >
+                {att.previewUrl ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={att.previewUrl}
+                    alt={att.name}
+                    className="w-6 h-6 rounded object-cover shrink-0 border border-zinc-700"
+                  />
+                ) : att.kind === "video" ? (
+                  <Film className="w-3.5 h-3.5 text-pink-300 shrink-0" />
+                ) : att.kind === "image" ? (
+                  <ImageIcon className="w-3.5 h-3.5 text-[#00e5ff] shrink-0" />
+                ) : (
+                  <FileText className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                )}
+                <span className="truncate">{att.name}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPendingAttachments((prev) =>
+                      prev.filter((x) => x.id !== att.id)
+                    )
+                  }
+                  aria-label="Remove attachment"
+                  className="text-zinc-500 hover:text-[#ff3046] cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <form
+          onSubmit={handleTextSubmit}
+          className="w-full flex items-center gap-2 rounded-2xl border border-[#00e5ff]/25 bg-zinc-950/90 px-3 py-2 focus-within:border-[#00e5ff]/60 transition"
         >
-          {coreState === "thinking" ? (
-            <Loader2 className="w-4 h-4 animate-spin" />
-          ) : (
-            <Send className="w-4 h-4" />
-          )}
-        </button>
-      </form>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept="image/*,video/mp4,video/webm,video/quicktime,audio/*,.pdf,.docx,.pptx,.csv,.txt,.md,.json,.html,.css,.js,.ts,.tsx,.py"
+            onChange={(e) => void handleFilesSelected(e)}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={coreState === "thinking" || pendingAttachments.length >= 4}
+            title="Attach image, video reel, PDF, Word, PPT, audio or code file"
+            aria-label="Attach files or media"
+            className="p-2 rounded-xl border border-zinc-800 bg-black/70 hover:border-[#00e5ff]/50 text-zinc-300 hover:text-[#00e5ff] disabled:opacity-40 transition cursor-pointer shrink-0"
+          >
+            <Paperclip className="w-4 h-4" />
+          </button>
+          <input
+            type="text"
+            value={textInput}
+            onChange={(e) => setTextInput(e.target.value)}
+            placeholder='Command Ultron, ask TechnoWiz growth ideas, design UI, or upload media...'
+            className="flex-1 min-w-0 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none px-1"
+          />
+          <button
+            type="submit"
+            disabled={
+              (!textInput.trim() && pendingAttachments.length === 0) ||
+              coreState === "thinking"
+            }
+            aria-label="Send command"
+            className="p-2 rounded-xl bg-[#ff3046] hover:bg-[#ff3046]/90 text-white disabled:opacity-40 transition cursor-pointer shrink-0"
+          >
+            {coreState === "thinking" ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Send className="w-4 h-4" />
+            )}
+          </button>
+        </form>
+      </div>
 
       {/* CHAT HISTORY BELOW */}
       <section className="w-full space-y-3">
@@ -1643,9 +1931,10 @@ export default function UltronHomePage() {
             </p>
             <div className="flex flex-wrap justify-center gap-2 pt-2">
               {[
-                "Aaj kya meetings hain?",
-                "Meeting kal 4 baje set karo",
-                "Remember my goal is 100k YouTube subs",
+                "TechnoWiz ke liye client-getting Reel ideas do",
+                "Mere client ke liye modern SaaS UI/UX design karo",
+                "TechnoWiz agency proposal PDF banao",
+                "Aaj thoda mood off hai yaar, baat karo",
               ].map((sample) => (
                 <button
                   key={sample}
@@ -1705,6 +1994,28 @@ export default function UltronHomePage() {
                 <p className="text-sm text-zinc-100 leading-relaxed whitespace-pre-wrap">
                   {msg.text}
                 </p>
+
+                {msg.attachments && msg.attachments.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {msg.attachments.map((att) => (
+                      <span
+                        key={att.id}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-zinc-700 bg-black/80 text-[10px] font-mono text-cyan-200"
+                      >
+                        <Paperclip className="w-2.5 h-2.5" />
+                        {att.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {msg.documentAction && (
+                  <DocumentDownloadCard doc={msg.documentAction} />
+                )}
+
+                {msg.uiDesignAction && (
+                  <UiDesignPreviewCard design={msg.uiDesignAction} />
+                )}
 
                 {msg.reminderAction && (
                   <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-amber-500/35 bg-amber-500/10 text-[10px] font-mono text-amber-200">

@@ -48,6 +48,24 @@ public class MainActivity extends BridgeActivity {
             return;
         }
 
+        // 3. Handle Background Wake-Word Command from BackgroundListenService
+        if (intent.hasExtra(BackgroundListenService.EXTRA_BG_COMMAND)) {
+            String bgCmd = intent.getStringExtra(BackgroundListenService.EXTRA_BG_COMMAND);
+            if (isWarmNewIntent && getBridge() != null && getBridge().getWebView() != null) {
+                AlarmStore.consumePendingBgCommand(this);
+                final String quotedCmd = JSONObject.quote(bgCmd != null ? bgCmd : "");
+                getBridge().getWebView().post(() ->
+                    getBridge().getWebView().evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('ultron-bg-voice-command', { detail: { command: " + quotedCmd + " } }));",
+                        null
+                    )
+                );
+            } else {
+                AlarmStore.setPendingBgCommand(this, bgCmd);
+            }
+            return;
+        }
+
         // 2. Handle Answered Call deep payload from IncomingCallActivity
         String reminderJson = intent.getStringExtra(IncomingCallActivity.EXTRA_ANSWERED_REMINDER_JSON);
         if (reminderJson == null || reminderJson.isEmpty()) return;

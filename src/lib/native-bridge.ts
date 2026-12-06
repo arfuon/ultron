@@ -52,6 +52,13 @@ interface UltronAlarmPlugin {
   openExternalUrl(options: { url: string }): Promise<{ opened: boolean }>;
   consumePendingAnswer(): Promise<{ reminderJson?: string | null }>;
   consumePendingAuthHandoff(): Promise<{ url?: string | null }>;
+  startBackgroundListen(options?: {
+    voiceGender?: VoiceGender;
+    speechLang?: string;
+  }): Promise<{ active: boolean; error?: string }>;
+  stopBackgroundListen(): Promise<{ active: boolean }>;
+  getBackgroundListenStatus(): Promise<{ active: boolean }>;
+  consumePendingBgCommand(): Promise<{ command?: string | null }>;
 }
 
 interface CapacitorWindow extends Window {
@@ -150,6 +157,74 @@ export async function cancelNativeCallAlarm(id: string): Promise<void> {
     await plugin.cancelCallAlarm({ id });
   } catch {
     // Ignore native cleanup failure
+  }
+}
+
+export async function openExternalFileUrl(relativePath: string): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  const plugin = getUltronAlarmPlugin();
+  if (plugin && isAndroidApkRuntime() && plugin.openExternalUrl) {
+    const fullUrl = relativePath.startsWith("http")
+      ? relativePath
+      : `${window.location.origin}${relativePath}`;
+    try {
+      const res = await plugin.openExternalUrl({ url: fullUrl });
+      return Boolean(res?.opened);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function startNativeBackgroundListen(
+  voiceGender: VoiceGender,
+  speechLang = "en-IN"
+): Promise<{ active: boolean; error?: string }> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.startBackgroundListen) {
+    return { active: false, error: "Only available in Android APK." };
+  }
+  try {
+    return await plugin.startBackgroundListen({ voiceGender, speechLang });
+  } catch (err) {
+    return {
+      active: false,
+      error: err instanceof Error ? err.message : "Failed to start BG mic",
+    };
+  }
+}
+
+export async function stopNativeBackgroundListen(): Promise<boolean> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.stopBackgroundListen) return false;
+  try {
+    const res = await plugin.stopBackgroundListen();
+    return Boolean(res?.active);
+  } catch {
+    return false;
+  }
+}
+
+export async function getNativeBackgroundListenActive(): Promise<boolean> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.getBackgroundListenStatus) return false;
+  try {
+    const res = await plugin.getBackgroundListenStatus();
+    return Boolean(res?.active);
+  } catch {
+    return false;
+  }
+}
+
+export async function consumePendingNativeBgCommand(): Promise<string | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.consumePendingBgCommand) return null;
+  try {
+    const res = await plugin.consumePendingBgCommand();
+    return typeof res?.command === "string" ? res.command : null;
+  } catch {
+    return null;
   }
 }
 

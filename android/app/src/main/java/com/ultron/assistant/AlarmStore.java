@@ -16,6 +16,8 @@ public final class AlarmStore {
     private static final String KEY_RINGTONE_MODE = "ringtone_mode";
     private static final String KEY_CUSTOM_URI = "custom_ringtone_uri";
     private static final String KEY_CUSTOM_NAME = "custom_ringtone_name";
+    private static final String KEY_BG_LISTEN_ACTIVE = "bg_listen_active";
+    private static final String KEY_PENDING_BG_COMMAND = "pending_bg_command";
 
     public static final String RINGTONE_MODE_PHONE = "phone";
     public static final String RINGTONE_MODE_ULTRON = "ultron";
@@ -143,5 +145,25 @@ public final class AlarmStore {
 
     public static synchronized String getCustomRingtoneName(Context context) {
         return prefs(context).getString(KEY_CUSTOM_NAME, "");
+    }
+
+    public static synchronized void setBgListenActive(Context context, boolean active) {
+        prefs(context).edit().putBoolean(KEY_BG_LISTEN_ACTIVE, active).apply();
+    }
+
+    public static synchronized boolean isBgListenActive(Context context) {
+        return prefs(context).getBoolean(KEY_BG_LISTEN_ACTIVE, false);
+    }
+
+    public static synchronized void setPendingBgCommand(Context context, String cmd) {
+        prefs(context).edit().putString(KEY_PENDING_BG_COMMAND, cmd != null ? cmd : "").apply();
+    }
+
+    public static synchronized String consumePendingBgCommand(Context context) {
+        SharedPreferences p = prefs(context);
+        if (!p.contains(KEY_PENDING_BG_COMMAND)) return null;
+        String val = p.getString(KEY_PENDING_BG_COMMAND, "");
+        p.edit().remove(KEY_PENDING_BG_COMMAND).apply();
+        return val;
     }
 }

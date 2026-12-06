@@ -46,7 +46,7 @@ export function extractUrlsFromText(text: string): string[] {
 }
 
 const LIVE_WEB_INTENT_RE =
-  /\b(news|khabar|headlines?|latest|today|aaj|live|current|recent|trending|update|weather|mausam|temperature|barish|rain|forecast|stock|share|nifty|sensex|price|rate|bitcoin|crypto|usd|inr|dollar|euro|pound|exchange|match|score|cricket|ipl|election|governor|minister|president|ceo|founder|capital|population|website|web|search|google|find|lookup|explain|define|meaning|compare|difference|who\s+is|what\s+is|when\s+did|where\s+is|why\s+is|how\s+to|how\s+many|how\s+much|kaun|kab|kahan|kaise|kitna|kitni|kitne|kya\s+hota|kya\s+hai|batao|bataye|samjhao|who\s+won|kisne\s+jeeta|2025|2026)\b|\?/i;
+  /\b(news|khabar|headlines?|latest|today|aaj|live|current|recent|trending|trend|trends|research|competitor|market|viral|update|weather|mausam|temperature|barish|rain|forecast|stock|share|nifty|sensex|price|rate|bitcoin|crypto|usd|inr|dollar|euro|pound|exchange|match|score|cricket|ipl|election|governor|minister|president|ceo|founder|capital|population|website|web|search|google|find|lookup|explain|define|meaning|compare|difference|who\s+is|what\s+is|when\s+did|where\s+is|why\s+is|how\s+to|how\s+many|how\s+much|kaun|kab|kahan|kaise|kitna|kitni|kitne|kya\s+hota|kya\s+hai|batao|bataye|samjhao|who\s+won|kisne\s+jeeta|2025|2026|2027)\b|\?/i;
 
 const NON_SEARCH_CHAT_RE =
   /^(?:hi|hello|hey|namaste|kya haal|kaise ho|how are you|good morning|good night|thanks|thank you|shukriya|ok|okay|bye)\b|\b(reminder|remind me|yaad dilana|yaad dila|meeting set|schedule meeting|mera naam|my name is|yaad rakhna)\b/i;
@@ -75,7 +75,7 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&nbsp;/g, " ");
 }
 
-async function fetchWebsiteSnippet(rawUrl: string): Promise<{
+export async function fetchWebsiteSnippet(rawUrl: string): Promise<{
   url: string;
   title: string;
   excerpt: string;
