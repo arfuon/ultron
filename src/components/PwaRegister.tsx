@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { isAndroidApkRuntime } from "@/lib/native-bridge";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -15,6 +16,10 @@ declare global {
 
 export function PwaRegister() {
   useEffect(() => {
+    if (isAndroidApkRuntime()) {
+      return;
+    }
+
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {
         // Non-fatal in environments restricting SW

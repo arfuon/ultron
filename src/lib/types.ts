@@ -270,13 +270,11 @@ export interface MorningBriefResponse {
 }
 
 export interface InstagramAuthStatus {
-  configured: boolean;
   connected: boolean;
   userId?: string;
   username?: string;
   name?: string;
   accountType?: string;
-  redirectUri?: string;
 }
 
 export interface InstagramProfileStats {

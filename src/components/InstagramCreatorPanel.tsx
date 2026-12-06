@@ -5,6 +5,7 @@ import {
   Camera,
   Check,
   Copy,
+  ExternalLink,
   Hash,
   KeyRound,
   Loader2,
@@ -16,7 +17,6 @@ import {
   VolumeX,
 } from "lucide-react";
 import { loadVoiceGender } from "@/lib/memory";
-import { startGoogleOAuthLogin } from "@/lib/native-bridge";
 import type {
   InstagramAuthStatus,
   InstagramDashboard,
@@ -37,8 +37,7 @@ export function InstagramCreatorPanel() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [speaking, setSpeaking] = useState(false);
 
-  // Optional direct Meta Graph Token input
-  const [showTokenBox, setShowTokenBox] = useState(false);
+  // Direct Graph Token input
   const [manualToken, setManualToken] = useState("");
   const [savingToken, setSavingToken] = useState(false);
 
@@ -84,21 +83,6 @@ export function InstagramCreatorPanel() {
 
   useEffect(() => {
     queueMicrotask(() => {
-      try {
-        const url = new URL(window.location.href);
-        const igErr = url.searchParams.get("ig_error");
-        if (igErr) {
-          setError(igErr);
-          url.searchParams.delete("ig_error");
-          window.history.replaceState(
-            {},
-            "",
-            url.pathname + url.search + url.hash
-          );
-        }
-      } catch {
-        // Ignore URL cleanup error
-      }
       void refreshStatus();
     });
   }, [refreshStatus]);
@@ -151,7 +135,6 @@ export function InstagramCreatorPanel() {
         throw new Error(data.error || "Invalid Instagram Graph token");
       }
       setManualToken("");
-      setShowTokenBox(false);
       await refreshStatus();
     } catch (err) {
       setError(
@@ -261,78 +244,49 @@ export function InstagramCreatorPanel() {
           Checking Instagram Creator uplink...
         </div>
       ) : !auth?.connected ? (
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-black/80 p-4">
-            <div className="space-y-1 max-w-xl">
-              <div className="text-sm font-semibold text-white">
-                Connect Instagram Professional Account (Creator / Business)
-              </div>
-              <p className="text-xs text-zinc-400 leading-relaxed">
-                Uses Meta&apos;s official Graph API (<code>instagram_basic</code>{" "}
-                + <code>instagram_manage_insights</code> via Facebook Login or
-                direct Graph Token) to analyze real Reels/Post views, reach,
-                engagement rate, viral captions &amp; trending hashtags.
-              </p>
+        <div className="rounded-xl border border-zinc-800 bg-black/80 p-4 space-y-3">
+          <div className="space-y-1">
+            <div className="text-sm font-semibold text-white flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-pink-400" />
+              Connect Instagram via Meta Graph Token
             </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {auth?.configured ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void startGoogleOAuthLogin(
-                      "/api/auth/instagram/login?returnTo=/google"
-                    )
-                  }
-                  className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-pink-600 to-[#ff3046] text-white text-xs font-mono uppercase tracking-wider cursor-pointer shadow-[0_0_24px_rgba(236,72,153,0.3)]"
-                >
-                  Connect Instagram
-                </button>
-              ) : (
-                <span className="px-3 py-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-200 text-[11px] font-mono">
-                  Needs INSTAGRAM_APP_ID &amp; SECRET
-                </span>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setShowTokenBox((v) => !v)}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-700 hover:border-pink-400/50 text-zinc-200 text-xs font-mono cursor-pointer"
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              Meta{" "}
+              <a
+                href="https://developers.facebook.com/tools/explorer/"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-pink-300 underline"
               >
-                <KeyRound className="w-3.5 h-3.5 text-pink-400" />
-                {showTokenBox ? "Hide Token" : "Use Graph Token"}
-              </button>
-            </div>
+                Graph API Explorer
+                <ExternalLink className="w-3 h-3" />
+              </a>{" "}
+              se token generate karein (permissions:{" "}
+              <code>pages_show_list</code>, <code>instagram_basic</code>,{" "}
+              <code>instagram_manage_insights</code>) aur yahan paste karein.
+              Direct <code>IGAA...</code> token bhi chalega.
+            </p>
           </div>
 
-          {auth?.redirectUri && (
-            <div className="rounded-xl border border-zinc-800/80 bg-black/70 px-3 py-2 text-[11px] font-mono text-zinc-400 break-all">
-              Meta Instagram OAuth Redirect URI:{" "}
-              <span className="text-pink-300">{auth.redirectUri}</span>
-            </div>
-          )}
-
-          {showTokenBox && (
-            <form
-              onSubmit={handleConnectManualToken}
-              className="rounded-xl border border-pink-500/30 bg-black/80 p-3 flex flex-col sm:flex-row gap-2"
+          <form
+            onSubmit={handleConnectManualToken}
+            className="flex flex-col sm:flex-row gap-2"
+          >
+            <input
+              type="password"
+              value={manualToken}
+              onChange={(e) => setManualToken(e.target.value)}
+              placeholder="Paste Meta Graph Token (EAA... or IGAA...)"
+              className="flex-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:border-pink-400/60"
+            />
+            <button
+              type="submit"
+              disabled={savingToken || !manualToken.trim()}
+              className="px-4 py-2 rounded-xl bg-gradient-to-r from-pink-600 to-[#ff3046] hover:opacity-95 text-white text-xs font-mono uppercase cursor-pointer disabled:opacity-50"
             >
-              <input
-                type="password"
-                value={manualToken}
-                onChange={(e) => setManualToken(e.target.value)}
-                placeholder="Paste Instagram Graph User Access Token (IGAA...)"
-                className="flex-1 bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:border-pink-400/60"
-              />
-              <button
-                type="submit"
-                disabled={savingToken || !manualToken.trim()}
-                className="px-4 py-2 rounded-xl bg-pink-600 hover:bg-pink-500 text-white text-xs font-mono uppercase cursor-pointer disabled:opacity-50"
-              >
-                {savingToken ? "Verifying..." : "Verify & Connect"}
-              </button>
-            </form>
-          )}
+              {savingToken ? "Verifying..." : "Connect Instagram"}
+            </button>
+          </form>
         </div>
       ) : loadingData && !dashboard ? (
         <div className="flex items-center gap-2 text-xs font-mono text-zinc-400">

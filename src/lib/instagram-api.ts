@@ -1,4 +1,7 @@
-import type { InstagramApiHostMode } from "./instagram-oauth";
+import {
+  resolveFacebookInstagramAccount,
+  type InstagramApiHostMode,
+} from "./instagram-oauth";
 import type {
   InstagramDashboard,
   InstagramGrowthAudit,
@@ -242,9 +245,14 @@ export async function fetchInstagramDashboard(
   const graphHost = isFacebookGraph
     ? "https://graph.facebook.com/v22.0"
     : "https://graph.instagram.com/v22.0";
+  let resolvedUserId = options?.userId || "";
+  if (isFacebookGraph && !resolvedUserId) {
+    const resolved = await resolveFacebookInstagramAccount(accessToken);
+    resolvedUserId = resolved.userId;
+  }
   const accountNode =
-    isFacebookGraph && options?.userId
-      ? encodeURIComponent(options.userId)
+    isFacebookGraph && resolvedUserId
+      ? encodeURIComponent(resolvedUserId)
       : "me";
 
   const meUrl = new URL(`${graphHost}/${accountNode}`);

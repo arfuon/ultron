@@ -4,14 +4,9 @@ import {
   setSessionCookie,
   type GoogleTokenSession,
 } from "@/lib/google-oauth";
-import {
-  setInstagramSessionCookie,
-  type InstagramTokenSession,
-} from "@/lib/instagram-oauth";
 
 interface HandoffPayload {
   session?: GoogleTokenSession;
-  instagramSession?: InstagramTokenSession;
   exp: number;
 }
 
@@ -27,12 +22,8 @@ export async function GET(req: NextRequest) {
   }
 
   const parsed = decryptJson<HandoffPayload>(token);
-  const hasValidGoogle = Boolean(parsed?.session?.access_token);
-  const hasValidInstagram = Boolean(parsed?.instagramSession?.access_token);
-
   if (
-    !parsed ||
-    (!hasValidGoogle && !hasValidInstagram) ||
+    !parsed?.session?.access_token ||
     typeof parsed.exp !== "number" ||
     Date.now() > parsed.exp
   ) {
@@ -42,11 +33,6 @@ export async function GET(req: NextRequest) {
   }
 
   const res = NextResponse.redirect(new URL(safeReturnTo, req.url));
-  if (parsed.session?.access_token) {
-    setSessionCookie(res, parsed.session);
-  }
-  if (parsed.instagramSession?.access_token) {
-    setInstagramSessionCookie(res, parsed.instagramSession);
-  }
+  setSessionCookie(res, parsed.session);
   return res;
 }

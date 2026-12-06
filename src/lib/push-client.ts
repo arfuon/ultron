@@ -6,6 +6,7 @@ import {
   loadVoiceGender,
   saveReminders,
 } from "./memory";
+import { isAndroidApkRuntime } from "./native-bridge";
 import type { ReminderItem, WebPushSubscriptionPayload } from "./types";
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
@@ -84,8 +85,13 @@ export async function syncReminderToCloud(
   try {
     const settings = loadReminderSettings();
     if (!settings.enabled) return { scheduled: false };
+    if (isAndroidApkRuntime() && !settings.twilioCallEnabled) {
+      return { scheduled: false };
+    }
 
-    const pushSubscription = await ensureWebPushSubscription();
+    const pushSubscription = isAndroidApkRuntime()
+      ? null
+      : await ensureWebPushSubscription();
     const timeZone =
       Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
 

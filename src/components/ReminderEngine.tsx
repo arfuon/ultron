@@ -14,6 +14,7 @@ import {
 } from "@/lib/push-client";
 import {
   getUltronAlarmPlugin,
+  isAndroidApkRuntime,
   syncRemindersToNativeAndroid,
 } from "@/lib/native-bridge";
 import type { CalendarEventItem, ReminderItem } from "@/lib/types";
@@ -221,7 +222,9 @@ export function ReminderEngine() {
       // Ignore malformed deep link
     }
 
-    void ensureWebPushSubscription();
+    if (!isAndroidApkRuntime()) {
+      void ensureWebPushSubscription();
+    }
 
     const settingsAtBoot = loadReminderSettings();
     void syncRemindersToNativeAndroid(

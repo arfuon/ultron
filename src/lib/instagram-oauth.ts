@@ -1,17 +1,9 @@
 import { cookies } from "next/headers";
-import type { NextRequest, NextResponse } from "next/server";
+import type { NextResponse } from "next/server";
 import { decryptJson, encryptJson } from "./crypto";
 import type { InstagramAuthStatus } from "./types";
 
 export const INSTAGRAM_SESSION_COOKIE = "ultron_instagram_session";
-export const INSTAGRAM_STATE_COOKIE = "ultron_instagram_oauth_state";
-
-export const FB_INSTAGRAM_SCOPES = [
-  "instagram_basic",
-  "instagram_manage_insights",
-  "pages_show_list",
-  "pages_read_engagement",
-];
 
 export type InstagramApiHostMode = "facebook_graph" | "instagram_graph";
 
@@ -25,38 +17,6 @@ export interface InstagramTokenSession {
   expires_at: number;
 }
 
-export function isInstagramOAuthConfigured(): boolean {
-  return Boolean(
-    process.env.INSTAGRAM_APP_ID?.trim() &&
-      process.env.INSTAGRAM_APP_SECRET?.trim()
-  );
-}
-
-export function getInstagramRedirectUri(req: NextRequest): string {
-  const forwardedHost = req.headers.get("x-forwarded-host");
-  const host = forwardedHost || req.headers.get("host");
-  const forwardedProto = req.headers.get("x-forwarded-proto");
-
-  if (host) {
-    const isLocalHost =
-      host.includes("localhost") ||
-      host.startsWith("127.0.0.1") ||
-      host.startsWith("[::1]");
-    const proto = forwardedProto || (isLocalHost ? "http" : "https");
-    return `${proto}://${host}/api/auth/instagram/callback`;
-  }
-
-  if (req.nextUrl?.origin) {
-    return `${req.nextUrl.origin}/api/auth/instagram/callback`;
-  }
-
-  const base = (process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000").replace(
-    /\/+$/,
-    ""
-  );
-  return `${base}/api/auth/instagram/callback`;
-}
-
 export function setInstagramSessionCookie(
   res: NextResponse,
   session: InstagramTokenSession
@@ -67,7 +27,7 @@ export function setInstagramSessionCookie(
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production",
     path: "/",
-    maxAge: 60 * 60 * 24 * 45,
+    maxAge: 60 * 60 * 24 * 60,
   });
 }
 
@@ -84,8 +44,24 @@ export function clearInstagramSessionCookie(res: NextResponse): void {
 export async function readInstagramSession(): Promise<InstagramTokenSession | null> {
   const cookieStore = await cookies();
   const raw = cookieStore.get(INSTAGRAM_SESSION_COOKIE)?.value;
-  if (!raw) return null;
-  return decryptJson<InstagramTokenSession>(raw);
+  if (raw) {
+    const parsed = decryptJson<InstagramTokenSession>(raw);
+    if (parsed?.access_token) return parsed;
+  }
+
+  const envToken = process.env.INSTAGRAM_ACCESS_TOKEN?.trim();
+  if (envToken) {
+    return {
+      access_token: envToken,
+      user_id: process.env.INSTAGRAM_IG_USER_ID?.trim() || "",
+      api_mode: envToken.startsWith("IGAA")
+        ? "instagram_graph"
+        : "facebook_graph",
+      expires_at: Date.now() + 60 * 24 * 3600 * 1000,
+    };
+  }
+
+  return null;
 }
 
 export async function resolveFacebookInstagramAccount(accessToken: string): Promise<{
@@ -94,6 +70,33 @@ export async function resolveFacebookInstagramAccount(accessToken: string): Prom
   name?: string;
   accountType?: string;
 }> {
+  // 1. Unified Login / System User Access Token endpoint (no Facebook Page required)
+  try {
+    const assignedUrl = new URL(
+      "https://graph.facebook.com/v22.0/me/assigned_instagram_accounts"
+    );
+    assignedUrl.searchParams.set("fields", "id,username,name");
+    assignedUrl.searchParams.set("access_token", accessToken);
+    const assignedResp = await fetch(assignedUrl.toString());
+    if (assignedResp.ok) {
+      const assignedJson = (await assignedResp.json()) as {
+        data?: Array<{ id?: string; username?: string; name?: string }>;
+      };
+      const firstIg = (assignedJson.data || []).find((a) => Boolean(a.id));
+      if (firstIg?.id) {
+        return {
+          userId: firstIg.id,
+          username: firstIg.username,
+          name: firstIg.name,
+          accountType: "PROFESSIONAL",
+        };
+      }
+    }
+  } catch {
+    // Fall back to Facebook Page lookup below
+  }
+
+  // 2. Classic Page-linked Instagram lookup
   const accountsUrl = new URL("https://graph.facebook.com/v22.0/me/accounts");
   accountsUrl.searchParams.set(
     "fields",
@@ -104,7 +107,7 @@ export async function resolveFacebookInstagramAccount(accessToken: string): Prom
   const accResp = await fetch(accountsUrl.toString());
   if (!accResp.ok) {
     const errText = await accResp.text();
-    throw new Error(`Facebook Pages lookup failed (${accResp.status}): ${errText}`);
+    throw new Error(`Graph token lookup failed (${accResp.status}): ${errText}`);
   }
 
   const accData = (await accResp.json()) as {
@@ -137,8 +140,58 @@ export async function resolveFacebookInstagramAccount(accessToken: string): Prom
   }
 
   throw new Error(
-    "No Instagram Business/Creator account linked to your Facebook Pages. In Instagram App -> Edit Profile -> Page, link a Facebook Page and retry."
+    "No Instagram account assigned/linked to this token. Assign your Instagram asset in Meta Business Settings -> System Users (or link a Facebook Page)."
   );
+}
+
+export async function resolveInstagramSessionFromToken(
+  token: string
+): Promise<InstagramTokenSession> {
+  if (token.startsWith("IGAA")) {
+    const meUrl = new URL("https://graph.instagram.com/v22.0/me");
+    meUrl.searchParams.set("fields", "user_id,id,username,name,account_type");
+    meUrl.searchParams.set("access_token", token);
+
+    const meResp = await fetch(meUrl.toString());
+    if (!meResp.ok) {
+      const errText = await meResp.text().catch(() => "");
+      throw new Error(
+        `Instagram token verification failed (${meResp.status}). ${errText.slice(
+          0,
+          140
+        )}`
+      );
+    }
+
+    const me = (await meResp.json()) as {
+      user_id?: string;
+      id?: string;
+      username?: string;
+      name?: string;
+      account_type?: string;
+    };
+
+    return {
+      access_token: token,
+      user_id: String(me.user_id || me.id || ""),
+      api_mode: "instagram_graph",
+      username: me.username,
+      name: me.name,
+      account_type: me.account_type,
+      expires_at: Date.now() + 60 * 24 * 3600 * 1000,
+    };
+  }
+
+  const resolved = await resolveFacebookInstagramAccount(token);
+  return {
+    access_token: token,
+    user_id: resolved.userId,
+    api_mode: "facebook_graph",
+    username: resolved.username,
+    name: resolved.name,
+    account_type: resolved.accountType,
+    expires_at: Date.now() + 60 * 24 * 3600 * 1000,
+  };
 }
 
 export async function getValidInstagramSession(): Promise<{
@@ -155,8 +208,10 @@ export async function getValidInstagramSession(): Promise<{
     return { session, refreshed: false };
   }
 
-  // Only Instagram-host IGAA tokens support ig_refresh_token directly; Facebook EAA long-lived tokens last ~60 days
-  if (session.api_mode === "facebook_graph" || session.access_token.startsWith("EAA")) {
+  if (
+    session.api_mode === "facebook_graph" ||
+    session.access_token.startsWith("EAA")
+  ) {
     return session.expires_at > Date.now()
       ? { session, refreshed: false }
       : { session: null, refreshed: false };
@@ -193,16 +248,13 @@ export async function getValidInstagramSession(): Promise<{
 }
 
 export function getInstagramAuthStatus(
-  session: InstagramTokenSession | null,
-  req?: NextRequest
+  session: InstagramTokenSession | null
 ): InstagramAuthStatus {
   return {
-    configured: isInstagramOAuthConfigured(),
     connected: Boolean(session?.access_token),
     userId: session?.user_id,
     username: session?.username,
     name: session?.name,
     accountType: session?.account_type,
-    redirectUri: req ? getInstagramRedirectUri(req) : undefined,
   };
 }
