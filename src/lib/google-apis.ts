@@ -8,6 +8,7 @@ import type {
   SearchConsoleSite,
   YouTubeChannelStats,
   YouTubeCommentItem,
+  YouTubeGrowthAudit,
   YouTubeVideoItem,
 } from "./types";
 
@@ -142,10 +143,80 @@ export async function createCalendarEvent(
   };
 }
 
+function parseIsoDurationSeconds(iso?: string): number | undefined {
+  if (!iso) return undefined;
+  const m = iso.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
+  if (!m) return undefined;
+  const h = Number(m[1] || 0);
+  const min = Number(m[2] || 0);
+  const sec = Number(m[3] || 0);
+  return h * 3600 + min * 60 + sec;
+}
+
+export function computeYouTubeGrowthAudit(
+  videos: YouTubeVideoItem[]
+): YouTubeGrowthAudit {
+  if (videos.length === 0) {
+    return {
+      analyzedVideos: 0,
+      avgViewsRecent: 0,
+      avgEngagementPct: 0,
+      shortsCount: 0,
+      longFormCount: 0,
+      shortsAvgViews: 0,
+      longAvgViews: 0,
+      topVideoTitle: "",
+      topVideoViews: 0,
+      weakVideoTitle: "",
+      weakVideoViews: 0,
+    };
+  }
+
+  let totalViews = 0;
+  let engSum = 0;
+  let shortsViews = 0;
+  let shortsCount = 0;
+  let longViews = 0;
+  let longFormCount = 0;
+  let top = videos[0];
+  let weak = videos[0];
+
+  for (const v of videos) {
+    const views = Number(v.viewCount || 0);
+    const eng = v.engagementRatePct ?? 0;
+    totalViews += views;
+    engSum += eng;
+    if (v.isShort) {
+      shortsCount++;
+      shortsViews += views;
+    } else {
+      longFormCount++;
+      longViews += views;
+    }
+    if (views > Number(top.viewCount || 0)) top = v;
+    if (views < Number(weak.viewCount || 0)) weak = v;
+  }
+
+  return {
+    analyzedVideos: videos.length,
+    avgViewsRecent: Math.round(totalViews / videos.length),
+    avgEngagementPct: Math.round((engSum / videos.length) * 100) / 100,
+    shortsCount,
+    longFormCount,
+    shortsAvgViews: shortsCount > 0 ? Math.round(shortsViews / shortsCount) : 0,
+    longAvgViews: longFormCount > 0 ? Math.round(longViews / longFormCount) : 0,
+    topVideoTitle: top.title,
+    topVideoViews: Number(top.viewCount || 0),
+    weakVideoTitle: weak.title,
+    weakVideoViews: Number(weak.viewCount || 0),
+  };
+}
+
 export async function fetchYouTubeDashboard(accessToken: string): Promise<{
   channel: YouTubeChannelStats | null;
   videos: YouTubeVideoItem[];
   comments: YouTubeCommentItem[];
+  audit: YouTubeGrowthAudit;
 }> {
   const channelResp = await fetch(
     "https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true",
@@ -178,7 +249,12 @@ export async function fetchYouTubeDashboard(accessToken: string): Promise<{
 
   const ch = channelJson.items?.[0];
   if (!ch) {
-    return { channel: null, videos: [], comments: [] };
+    return {
+      channel: null,
+      videos: [],
+      comments: [],
+      audit: computeYouTubeGrowthAudit([]),
+    };
   }
 
   const channel: YouTubeChannelStats = {
@@ -201,7 +277,7 @@ export async function fetchYouTubeDashboard(accessToken: string): Promise<{
     );
     plUrl.searchParams.set("part", "snippet,contentDetails");
     plUrl.searchParams.set("playlistId", uploadsPlaylistId);
-    plUrl.searchParams.set("maxResults", "6");
+    plUrl.searchParams.set("maxResults", "15");
 
     const plResp = await fetch(plUrl.toString(), {
       headers: { Authorization: `Bearer ${accessToken}` },
@@ -219,7 +295,7 @@ export async function fetchYouTubeDashboard(accessToken: string): Promise<{
 
       if (videoIds.length > 0) {
         const vUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
-        vUrl.searchParams.set("part", "snippet,statistics");
+        vUrl.searchParams.set("part", "snippet,statistics,contentDetails");
         vUrl.searchParams.set("id", videoIds.join(","));
 
         const vResp = await fetch(vUrl.toString(), {
@@ -231,8 +307,13 @@ export async function fetchYouTubeDashboard(accessToken: string): Promise<{
               id: string;
               snippet?: {
                 title?: string;
+                description?: string;
+                tags?: string[];
                 publishedAt?: string;
                 thumbnails?: { medium?: { url?: string } };
+              };
+              contentDetails?: {
+                duration?: string;
               };
               statistics?: {
                 viewCount?: string;
@@ -243,14 +324,35 @@ export async function fetchYouTubeDashboard(accessToken: string): Promise<{
           };
 
           for (const v of vData.items || []) {
+            const title = v.snippet?.title || "Untitled Video";
+            const viewsNum = Number(v.statistics?.viewCount || 0);
+            const likesNum = Number(v.statistics?.likeCount || 0);
+            const commentsNum = Number(v.statistics?.commentCount || 0);
+            const durationSec = parseIsoDurationSeconds(
+              v.contentDetails?.duration
+            );
+            const isShort =
+              (typeof durationSec === "number" && durationSec <= 62) ||
+              /#shorts\b/i.test(title) ||
+              /#shorts\b/i.test(v.snippet?.description || "");
+            const engagementRatePct =
+              viewsNum > 0
+                ? Math.round(((likesNum + commentsNum) / viewsNum) * 10000) / 100
+                : 0;
+
             videos.push({
               videoId: v.id,
-              title: v.snippet?.title || "Untitled Video",
+              title,
               publishedAt: v.snippet?.publishedAt || "",
               thumbnailUrl: v.snippet?.thumbnails?.medium?.url,
               viewCount: v.statistics?.viewCount || "0",
               likeCount: v.statistics?.likeCount || "0",
               commentCount: v.statistics?.commentCount || "0",
+              durationSec,
+              isShort,
+              tags: (v.snippet?.tags || []).slice(0, 10),
+              descriptionSnippet: (v.snippet?.description || "").slice(0, 220),
+              engagementRatePct,
             });
           }
         }
@@ -313,7 +415,12 @@ export async function fetchYouTubeDashboard(accessToken: string): Promise<{
     }
   }
 
-  return { channel, videos, comments };
+  return {
+    channel,
+    videos,
+    comments,
+    audit: computeYouTubeGrowthAudit(videos),
+  };
 }
 
 export async function postYouTubeCommentReply(

@@ -3,15 +3,23 @@ import {
   createInteractionWithFallback,
   safeParseJsonFromText,
 } from "@/lib/gemini";
-import { fetchYouTubeDashboard } from "@/lib/google-apis";
+import {
+  computeYouTubeGrowthAudit,
+  fetchYouTubeDashboard,
+} from "@/lib/google-apis";
 import {
   getAuthStatusFromSession,
   getValidGoogleSession,
   setSessionCookie,
 } from "@/lib/google-oauth";
+import { gatherLiveWebContext } from "@/lib/live-web";
 import type {
+  CreatorCaptionSuggestion,
+  VoiceGender,
   YouTubeChannelStats,
   YouTubeCommentItem,
+  YouTubeGrowthAudit,
+  YouTubeStrategyAdvice,
   YouTubeVideoIdea,
   YouTubeVideoItem,
 } from "@/lib/types";
@@ -39,8 +47,7 @@ export async function GET() {
   }
 }
 
-interface YouTubeAiSuggestions {
-  ideas: YouTubeVideoIdea[];
+interface YouTubeAiSuggestions extends YouTubeStrategyAdvice {
   commentDrafts: Array<{
     commentId: string;
     suggestedReply: string;
@@ -50,6 +57,11 @@ interface YouTubeAiSuggestions {
 const YT_SUGGESTIONS_SCHEMA = {
   type: "object",
   properties: {
+    performanceDiagnosis: { type: "string" },
+    viewsImprovementFixes: {
+      type: "array",
+      items: { type: "string" },
+    },
     ideas: {
       type: "array",
       items: {
@@ -58,10 +70,31 @@ const YT_SUGGESTIONS_SCHEMA = {
           title: { type: "string" },
           hook: { type: "string" },
           angle: { type: "string" },
+          format: { type: "string", enum: ["Short", "Long"] },
         },
-        required: ["title", "hook", "angle"],
+        required: ["title", "hook", "angle", "format"],
       },
     },
+    captions: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          label: { type: "string" },
+          text: { type: "string" },
+        },
+        required: ["label", "text"],
+      },
+    },
+    trendingHashtags: {
+      type: "array",
+      items: { type: "string" },
+    },
+    nicheHashtags: {
+      type: "array",
+      items: { type: "string" },
+    },
+    spokenSummary: { type: "string" },
     commentDrafts: {
       type: "array",
       items: {
@@ -74,7 +107,16 @@ const YT_SUGGESTIONS_SCHEMA = {
       },
     },
   },
-  required: ["ideas", "commentDrafts"],
+  required: [
+    "performanceDiagnosis",
+    "viewsImprovementFixes",
+    "ideas",
+    "captions",
+    "trendingHashtags",
+    "nicheHashtags",
+    "spokenSummary",
+    "commentDrafts",
+  ],
 };
 
 export async function POST(req: NextRequest) {
@@ -83,27 +125,63 @@ export async function POST(req: NextRequest) {
       channel: YouTubeChannelStats | null;
       videos: YouTubeVideoItem[];
       comments: YouTubeCommentItem[];
+      audit?: YouTubeGrowthAudit | null;
+      voiceGender?: VoiceGender;
     };
 
-    const prompt = `Analyze Boss's YouTube channel data and generate:
-1. 3 high-CTR next video ideas & clickable titles tailored to their recent videos.
-2. Concise, authentic, creator-friendly draft replies for each of the top comments below (match the commenter's English/Hinglish vibe).
+    const videos = Array.isArray(body.videos) ? body.videos : [];
+    const comments = Array.isArray(body.comments) ? body.comments : [];
+    const audit = body.audit || computeYouTubeGrowthAudit(videos);
+    const gender: VoiceGender =
+      body.voiceGender === "female" ? "female" : "male";
+
+    const topicSeed =
+      audit.topVideoTitle || body.channel?.title || "YouTube creator growth";
+    const liveTrends = await gatherLiveWebContext(
+      `latest trending news ${topicSeed.slice(0, 80)}`
+    ).catch(() => ({ contextText: "", sources: [] }));
+
+    const sortedByViews = [...videos].sort(
+      (a, b) => Number(b.viewCount || 0) - Number(a.viewCount || 0)
+    );
+
+    const prompt = `Analyze Boss's YouTube channel data accurately and return a growth blueprint.
+STRICT ACCURACY RULE:
+- Use ONLY the exact subscriber, view, like, comment, engagement %, and Shorts vs Long-form metrics provided below. NEVER invent fake analytics numbers or miscalculate totals.
+- Language: Crisp Hinglish (Roman script) for performanceDiagnosis, fixes, captions, and spokenSummary (${
+      gender === "female"
+        ? "use female Hindi verbs: main bata rahi hoon, karungi"
+        : "use male Hindi verbs: main bata raha hoon, karunga"
+    }).
 
 Channel: ${JSON.stringify(body.channel)}
-Latest Videos: ${JSON.stringify(body.videos.slice(0, 6))}
-Top Comments: ${JSON.stringify(
-      body.comments.slice(0, 8).map((c) => ({
+Verified Statistical Audit (recent ${audit.analyzedVideos} videos): ${JSON.stringify(audit)}
+Top Performing Videos: ${JSON.stringify(sortedByViews.slice(0, 5))}
+Underperforming Videos: ${JSON.stringify(sortedByViews.slice(-4))}
+Latest Comments: ${JSON.stringify(
+      comments.slice(0, 8).map((c) => ({
         commentId: c.commentId,
         author: c.authorDisplayName,
         videoTitle: c.videoTitle,
         text: c.textDisplay,
       }))
-    )}`;
+    )}
+${liveTrends.contextText ? `Current Live Trend Context:\n${liveTrends.contextText}` : ""}
+
+Generate:
+1. performanceDiagnosis: Exact analysis of Shorts vs Long-form performance, top video vs weak video contrast, and why views/engagement are at current levels.
+2. viewsImprovementFixes: 3 concrete changes (CTR/thumbnail/title/first-15s retention/upload cadence) to immediately improve views.
+3. ideas: 3 high-CTR next video/Short ideas (with format "Short" or "Long", 3-sec hook, and angle).
+4. captions: 3 ready-to-copy YouTube descriptions/hook captions tailored to Boss's niche.
+5. trendingHashtags: 6-8 high-discovery YouTube trending hashtags (starting with #).
+6. nicheHashtags: 6-8 targeted topic hashtags for Boss's channel niche (starting with #).
+7. spokenSummary: 2-3 sentence spoken Hinglish briefing for Boss citing real top views & #1 growth fix.
+8. commentDrafts: Concise creator-friendly reply drafts for each comment.`;
 
     const interaction = await createInteractionWithFallback({
       input: prompt,
       system_instruction:
-        "You are ULTRON acting as Boss's YouTube strategist. Return crisp, high-impact titles and natural reply drafts.",
+        "You are ULTRON acting as Boss's precision YouTube growth strategist. Always cite exact verified metrics and avoid exaggerations or invented numbers.",
       response_format: {
         type: "text",
         mime_type: "application/json",
@@ -115,14 +193,27 @@ Top Comments: ${JSON.stringify(
       interaction.output_text
     );
 
+    const strategy: YouTubeStrategyAdvice | null = parsed
+      ? {
+          performanceDiagnosis: parsed.performanceDiagnosis || "",
+          viewsImprovementFixes: parsed.viewsImprovementFixes || [],
+          ideas: (parsed.ideas || []) as YouTubeVideoIdea[],
+          captions: (parsed.captions || []) as CreatorCaptionSuggestion[],
+          trendingHashtags: parsed.trendingHashtags || [],
+          nicheHashtags: parsed.nicheHashtags || [],
+          spokenSummary: parsed.spokenSummary || "",
+        }
+      : null;
+
     return NextResponse.json({
+      audit,
+      strategy,
       ideas: parsed?.ideas || [],
       commentDrafts: parsed?.commentDrafts || [],
     });
   } catch (err) {
     const message =
       err instanceof Error ? err.message : "Failed to generate YouTube drafts";
-    const status = message.includes("GEMINI_API_KEY") ? 503 : 500;
-    return NextResponse.json({ error: message }, { status });
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

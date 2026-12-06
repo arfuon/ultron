@@ -4,24 +4,35 @@ import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
   Calendar,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   Globe,
+  Hash,
   Loader2,
   LogOut,
   MessageSquare,
   Plus,
   ShieldCheck,
   Sparkles,
+  TrendingUp,
   Video,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
+import { InstagramCreatorPanel } from "@/components/InstagramCreatorPanel";
 import { SearchConsolePanel } from "@/components/SearchConsolePanel";
+import { loadVoiceGender } from "@/lib/memory";
 import { startGoogleOAuthLogin } from "@/lib/native-bridge";
+import { speakWithElevenLabs, stopSpeaking } from "@/lib/voice";
 import type {
   CalendarEventItem,
   GoogleAuthStatus,
   YouTubeChannelStats,
   YouTubeCommentItem,
+  YouTubeGrowthAudit,
+  YouTubeStrategyAdvice,
   YouTubeVideoIdea,
   YouTubeVideoItem,
 } from "@/lib/types";
@@ -48,11 +59,17 @@ export default function GoogleHubPage() {
   const [channel, setChannel] = useState<YouTubeChannelStats | null>(null);
   const [videos, setVideos] = useState<YouTubeVideoItem[]>([]);
   const [comments, setComments] = useState<YouTubeCommentItem[]>([]);
+  const [ytAudit, setYtAudit] = useState<YouTubeGrowthAudit | null>(null);
   const [loadingYt, setLoadingYt] = useState(false);
 
-  // AI YouTube Ideas & Comment Drafts
+  // AI YouTube Ideas, Growth Blueprint & Comment Drafts
   const [generatingAi, setGeneratingAi] = useState(false);
   const [ideas, setIdeas] = useState<YouTubeVideoIdea[]>([]);
+  const [ytStrategy, setYtStrategy] = useState<YouTubeStrategyAdvice | null>(
+    null
+  );
+  const [ytCopiedKey, setYtCopiedKey] = useState<string | null>(null);
+  const [speakingYt, setSpeakingYt] = useState(false);
   const [draftReplies, setDraftReplies] = useState<Record<string, string>>({});
   const [postingReplyId, setPostingReplyId] = useState<string | null>(null);
   const [postedReplyIds, setPostedReplyIds] = useState<Record<string, boolean>>(
@@ -83,10 +100,12 @@ export default function GoogleHubPage() {
             channel?: YouTubeChannelStats | null;
             videos?: YouTubeVideoItem[];
             comments?: YouTubeCommentItem[];
+            audit?: YouTubeGrowthAudit | null;
           }) => {
             setChannel(d.channel || null);
             setVideos(d.videos || []);
             setComments(d.comments || []);
+            setYtAudit(d.audit || null);
           }
         )
         .catch(() => {})
@@ -138,6 +157,8 @@ export default function GoogleHubPage() {
     setChannel(null);
     setVideos([]);
     setComments([]);
+    setYtAudit(null);
+    setYtStrategy(null);
     setIdeas([]);
     await fetchAuthStatus();
   };
@@ -190,14 +211,24 @@ export default function GoogleHubPage() {
       const resp = await fetch("/api/google/youtube", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ channel, videos, comments }),
+        body: JSON.stringify({
+          channel,
+          videos,
+          comments,
+          audit: ytAudit,
+          voiceGender: loadVoiceGender(),
+        }),
       });
       const data = (await resp.json()) as {
+        audit?: YouTubeGrowthAudit | null;
+        strategy?: YouTubeStrategyAdvice | null;
         ideas?: YouTubeVideoIdea[];
         commentDrafts?: Array<{ commentId: string; suggestedReply: string }>;
         error?: string;
       };
       if (!resp.ok) throw new Error(data.error || "AI draft generation failed");
+      if (data.audit) setYtAudit(data.audit);
+      setYtStrategy(data.strategy || null);
       setIdeas(data.ideas || []);
       const map: Record<string, string> = { ...draftReplies };
       for (const d of data.commentDrafts || []) {
@@ -211,6 +242,29 @@ export default function GoogleHubPage() {
     } finally {
       setGeneratingAi(false);
     }
+  };
+
+  const copyYtText = (key: string, text: string) => {
+    void navigator.clipboard?.writeText(text);
+    setYtCopiedKey(key);
+    setTimeout(() => {
+      setYtCopiedKey((prev) => (prev === key ? null : prev));
+    }, 1800);
+  };
+
+  const toggleSpeakYt = () => {
+    if (!ytStrategy?.spokenSummary) return;
+    if (speakingYt) {
+      stopSpeaking();
+      setSpeakingYt(false);
+      return;
+    }
+    setSpeakingYt(true);
+    void speakWithElevenLabs(ytStrategy.spokenSummary, {
+      voiceGender: loadVoiceGender(),
+      onEnd: () => setSpeakingYt(false),
+      onError: () => setSpeakingYt(false),
+    });
   };
 
   const handleApproveAndPostReply = async (commentId: string) => {
@@ -416,6 +470,8 @@ export default function GoogleHubPage() {
         )}
       </section>
 
+      <InstagramCreatorPanel />
+
       {auth?.connected && (
         <>
           <SearchConsolePanel
@@ -530,7 +586,7 @@ export default function GoogleHubPage() {
                 ) : (
                   <>
                     <Sparkles className="w-3.5 h-3.5" />
-                    Suggest Ideas &amp; Draft Replies
+                    Analyze Views, Captions, Tags &amp; Drafts
                   </>
                 )}
               </button>
@@ -582,11 +638,190 @@ export default function GoogleHubPage() {
                   </div>
                 </div>
 
+                {ytAudit && ytAudit.analyzedVideos > 0 && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+                    <div className="rounded-xl border border-zinc-800/80 bg-black/70 px-3 py-2 text-zinc-300">
+                      Recent Avg ({ytAudit.analyzedVideos} vids):{" "}
+                      <span className="text-[#00e5ff]">
+                        {ytAudit.avgViewsRecent.toLocaleString()} views
+                      </span>
+                    </div>
+                    <div className="rounded-xl border border-zinc-800/80 bg-black/70 px-3 py-2 text-zinc-300">
+                      Engagement:{" "}
+                      <span className="text-emerald-300">
+                        {ytAudit.avgEngagementPct}%
+                      </span>
+                    </div>
+                    <div className="rounded-xl border border-zinc-800/80 bg-black/70 px-3 py-2 text-zinc-300">
+                      Shorts Avg ({ytAudit.shortsCount}):{" "}
+                      <span className="text-[#ff3046]">
+                        {ytAudit.shortsAvgViews.toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="rounded-xl border border-zinc-800/80 bg-black/70 px-3 py-2 text-zinc-300">
+                      Long-Form Avg ({ytAudit.longFormCount}):{" "}
+                      <span className="text-amber-300">
+                        {ytAudit.longAvgViews.toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {ytStrategy && (
+                  <div className="rounded-2xl border border-[#ff3046]/35 bg-black/85 p-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-mono text-xs uppercase text-[#00e5ff] flex items-center gap-1.5">
+                        <TrendingUp className="w-4 h-4" />
+                        ULTRON YouTube Deep Growth Blueprint
+                      </div>
+                      <button
+                        type="button"
+                        onClick={toggleSpeakYt}
+                        className="flex items-center gap-1.5 px-3 py-1 rounded-full border border-[#00e5ff]/45 bg-[#00e5ff]/10 text-cyan-200 text-[11px] font-mono cursor-pointer"
+                      >
+                        {speakingYt ? (
+                          <>
+                            <VolumeX className="w-3.5 h-3.5 text-[#ff3046]" />
+                            Stop Voice
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3.5 h-3.5" />
+                            Speak Analysis
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    <p className="text-xs text-zinc-200 leading-relaxed">
+                      {ytStrategy.performanceDiagnosis}
+                    </p>
+
+                    {ytStrategy.viewsImprovementFixes.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="font-mono text-[10px] uppercase tracking-wider text-emerald-300">
+                          Views &amp; CTR Improvement Plan
+                        </div>
+                        <ul className="space-y-1.5 text-xs text-zinc-300">
+                          {ytStrategy.viewsImprovementFixes.map((fix, idx) => (
+                            <li
+                              key={idx}
+                              className="rounded-xl border border-emerald-500/20 bg-emerald-950/15 px-3 py-2"
+                            >
+                              {fix}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {ytStrategy.captions.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="font-mono text-[10px] uppercase tracking-wider text-[#00e5ff]">
+                          Ready-to-Copy Descriptions &amp; Hook Captions
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                          {ytStrategy.captions.map((cap, idx) => {
+                            const key = `yt_cap_${idx}`;
+                            return (
+                              <div
+                                key={idx}
+                                className="rounded-xl border border-[#00e5ff]/25 bg-zinc-950 p-3 space-y-2 text-xs flex flex-col justify-between"
+                              >
+                                <div className="space-y-1">
+                                  <div className="font-mono text-[10px] uppercase text-cyan-300">
+                                    {cap.label}
+                                  </div>
+                                  <p className="text-zinc-200 whitespace-pre-wrap leading-relaxed">
+                                    {cap.text}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => copyYtText(key, cap.text)}
+                                  className="self-end flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-700 hover:border-[#00e5ff]/50 text-[10px] font-mono text-zinc-200 cursor-pointer"
+                                >
+                                  {ytCopiedKey === key ? (
+                                    <>
+                                      <Check className="w-3 h-3 text-emerald-400" />
+                                      Copied
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3 h-3" />
+                                      Copy Caption
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {(ytStrategy.trendingHashtags.length > 0 ||
+                      ytStrategy.nicheHashtags.length > 0) && (
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-mono text-[10px] uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                            <Hash className="w-3.5 h-3.5" />
+                            YouTube Trending &amp; Niche Hashtags
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyYtText(
+                                "yt_all_tags",
+                                [
+                                  ...ytStrategy.trendingHashtags,
+                                  ...ytStrategy.nicheHashtags,
+                                ].join(" ")
+                              )
+                            }
+                            className="flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 text-[10px] font-mono text-amber-200 cursor-pointer"
+                          >
+                            {ytCopiedKey === "yt_all_tags" ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-400" />
+                                All Tags Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                Copy All Hashtags
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {ytStrategy.trendingHashtags.map((tag, i) => (
+                            <span
+                              key={`tr_${i}`}
+                              className="px-2 py-0.5 rounded-full border border-[#ff3046]/35 bg-[#ff3046]/10 text-red-200 text-[11px] font-mono"
+                            >
+                              {tag.startsWith("#") ? tag : `#${tag}`}
+                            </span>
+                          ))}
+                          {ytStrategy.nicheHashtags.map((tag, i) => (
+                            <span
+                              key={`ni_${i}`}
+                              className="px-2 py-0.5 rounded-full border border-[#00e5ff]/30 bg-[#00e5ff]/10 text-cyan-200 text-[11px] font-mono"
+                            >
+                              {tag.startsWith("#") ? tag : `#${tag}`}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* AI Video Ideas */}
                 {ideas.length > 0 && (
                   <div className="space-y-2">
                     <div className="font-mono text-[11px] uppercase text-[#00e5ff]">
-                      Ultron Video Ideas &amp; Titles
+                      Ultron Video &amp; Shorts Ideas
                     </div>
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                       {ideas.map((idea, idx) => (
@@ -594,6 +829,11 @@ export default function GoogleHubPage() {
                           key={idx}
                           className="rounded-xl border border-[#00e5ff]/25 bg-black/80 p-3 space-y-1.5 text-xs"
                         >
+                          {idea.format && (
+                            <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-mono border border-[#ff3046]/40 bg-[#ff3046]/10 text-red-200">
+                              {idea.format}
+                            </span>
+                          )}
                           <div className="font-semibold text-white">
                             {idea.title}
                           </div>
@@ -613,21 +853,31 @@ export default function GoogleHubPage() {
                 {videos.length > 0 && (
                   <div className="space-y-2">
                     <div className="font-mono text-[11px] uppercase text-zinc-400">
-                      Latest Videos
+                      Latest Videos ({videos.length})
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {videos.map((v) => (
+                      {videos.slice(0, 8).map((v) => (
                         <div
                           key={v.videoId}
                           className="rounded-xl border border-zinc-800 bg-black/80 p-3 text-xs space-y-1"
                         >
-                          <div className="font-medium text-white line-clamp-1">
-                            {v.title}
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-white line-clamp-1">
+                              {v.title}
+                            </span>
+                            {v.isShort && (
+                              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono border border-[#ff3046]/40 bg-[#ff3046]/10 text-red-200 shrink-0">
+                                SHORT
+                              </span>
+                            )}
                           </div>
                           <div className="font-mono text-[11px] text-zinc-400">
                             {Number(v.viewCount).toLocaleString()} views ·{" "}
                             {Number(v.likeCount).toLocaleString()} likes ·{" "}
                             {Number(v.commentCount).toLocaleString()} comments
+                            {typeof v.engagementRatePct === "number"
+                              ? ` · ${v.engagementRatePct}% eng`
+                              : ""}
                           </div>
                         </div>
                       ))}

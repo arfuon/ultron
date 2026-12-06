@@ -8,12 +8,18 @@ import {
   createCalendarEvent,
   fetchSearchConsoleChatSummary,
   fetchTodayCalendarEvents,
+  fetchYouTubeDashboard,
 } from "@/lib/google-apis";
 import {
   getAuthStatusFromSession,
   getValidGoogleSession,
   setSessionCookie,
 } from "@/lib/google-oauth";
+import { fetchInstagramDashboard } from "@/lib/instagram-api";
+import {
+  getValidInstagramSession,
+  setInstagramSessionCookie,
+} from "@/lib/instagram-oauth";
 import { gatherLiveWebContext } from "@/lib/live-web";
 import type {
   CalendarDraft,
@@ -243,13 +249,27 @@ export async function POST(req: NextRequest) {
     const memories = Array.isArray(body.memories) ? body.memories : [];
     const history = Array.isArray(body.history) ? body.history.slice(-8) : [];
 
-    const { session, refreshed } = await getValidGoogleSession();
+    const [{ session, refreshed }, { session: igSession, refreshed: igRefreshed }] =
+      await Promise.all([getValidGoogleSession(), getValidInstagramSession()]);
     const authStatus = getAuthStatusFromSession(session);
 
     const needsCalendarLookup =
       /\b(calendar|meeting|meetings|schedule|event|events|aaj|kal|today|tomorrow|busy|free|slot)\b/i.test(
         userMessage
       );
+
+    const hasCreatorTerms =
+      /\b(hashtags?|captions?|reels?|shorts?|thumbnails?|subscribers?|followers?|content ideas?|views improve|views badha|viral)\b/i.test(
+        userMessage
+      );
+    const needsYouTubeLookup =
+      /\b(youtube|yt|channel|subscribers?|videos?|shorts?|thumbnails?)\b/i.test(
+        userMessage
+      ) || hasCreatorTerms;
+    const needsInstagramLookup =
+      /\b(instagram|insta|ig|reels?|carousel|followers?|ig bio)\b/i.test(
+        userMessage
+      ) || hasCreatorTerms;
 
     const hasGscMetricTerms =
       /\b(search console|gsc|seo|ctr|impressions?|keywords?|ranking|organic traffic|site traffic|web traffic|website traffic|clicks?|visitors?|analytics|property|properties|indexing|indexed)\b/i.test(
@@ -273,25 +293,43 @@ export async function POST(req: NextRequest) {
       ) ||
       (hasSiteTerms && (hasGscMetricTerms || hasClickOrTrafficTerms));
 
-    const [liveWeb, calendarResult, gscSummary] = await Promise.all([
-      needsSearchConsoleLookup && !/https?:\/\/|\b(news|headline|latest news|khabar)\b/i.test(userMessage)
-        ? Promise.resolve({ contextText: "", sources: [] })
-        : gatherLiveWebContext(userMessage),
-      session && authStatus.hasCalendarRead && needsCalendarLookup
-        ? fetchTodayCalendarEvents(session.access_token, timeZone).catch(
-            () => null
-          )
-        : Promise.resolve(null),
-      session && authStatus.hasSearchConsoleRead && needsSearchConsoleLookup
-        ? fetchSearchConsoleChatSummary(
-            session.access_token,
-            userMessage,
-            7
-          ).catch((err) => ({
-            error: err instanceof Error ? err.message : "GSC fetch failed",
-          }))
-        : Promise.resolve(null),
-    ]);
+    const skipLiveWeb =
+      (needsSearchConsoleLookup || needsYouTubeLookup || needsInstagramLookup) &&
+      !/https?:\/\/|\b(news|headline|latest news|khabar|trending)\b/i.test(
+        userMessage
+      );
+
+    const [liveWeb, calendarResult, gscSummary, ytData, igData] =
+      await Promise.all([
+        skipLiveWeb
+          ? Promise.resolve({ contextText: "", sources: [] })
+          : gatherLiveWebContext(userMessage),
+        session && authStatus.hasCalendarRead && needsCalendarLookup
+          ? fetchTodayCalendarEvents(session.access_token, timeZone).catch(
+              () => null
+            )
+          : Promise.resolve(null),
+        session && authStatus.hasSearchConsoleRead && needsSearchConsoleLookup
+          ? fetchSearchConsoleChatSummary(
+              session.access_token,
+              userMessage,
+              7
+            ).catch((err) => ({
+              error: err instanceof Error ? err.message : "GSC fetch failed",
+            }))
+          : Promise.resolve(null),
+        session && authStatus.hasYouTubeRead && needsYouTubeLookup
+          ? fetchYouTubeDashboard(session.access_token).catch((err) => ({
+              error: err instanceof Error ? err.message : "YouTube fetch failed",
+            }))
+          : Promise.resolve(null),
+        igSession && needsInstagramLookup
+          ? fetchInstagramDashboard(igSession.access_token).catch((err) => ({
+              error:
+                err instanceof Error ? err.message : "Instagram fetch failed",
+            }))
+          : Promise.resolve(null),
+      ]);
 
     let todayCalendarContext = authStatus.hasCalendarRead
       ? "Google Calendar: Connected (no schedule query needed)."
@@ -376,9 +414,84 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    let creatorContext = "";
+    if (needsYouTubeLookup) {
+      if (!authStatus.hasYouTubeRead) {
+        creatorContext +=
+          "\nYOUTUBE STUDIO: Not connected. Tell Boss to connect Google / YouTube on /google.";
+      } else if (ytData && "error" in ytData) {
+        creatorContext += `\nYOUTUBE STUDIO ERROR: ${ytData.error}`;
+      } else if (ytData?.channel) {
+        const sortedYt = [...ytData.videos].sort(
+          (a, b) => Number(b.viewCount || 0) - Number(a.viewCount || 0)
+        );
+        creatorContext += `\nYOUTUBE STUDIO LIVE TELEMETRY (${ytData.channel.title} | ${ytData.channel.subscriberCount} subs | ${ytData.channel.viewCount} total views | ${ytData.channel.videoCount} videos):\n- Audit (recent ${ytData.audit.analyzedVideos} videos): ${JSON.stringify(
+          ytData.audit
+        )}\n- Top Videos: ${JSON.stringify(
+          sortedYt.slice(0, 4).map((v) => ({
+            title: v.title,
+            views: v.viewCount,
+            likes: v.likeCount,
+            comments: v.commentCount,
+            isShort: v.isShort,
+            engPct: v.engagementRatePct,
+          }))
+        )}\n- Lowest Videos: ${JSON.stringify(
+          sortedYt.slice(-3).map((v) => ({
+            title: v.title,
+            views: v.viewCount,
+            isShort: v.isShort,
+            engPct: v.engagementRatePct,
+          }))
+        )}`;
+      }
+    }
+
+    if (needsInstagramLookup) {
+      if (!igSession) {
+        creatorContext +=
+          "\nINSTAGRAM CREATOR STUDIO: Not connected yet. Tell Boss to connect Instagram on the Google & Creator page (/google).";
+      } else if (igData && "error" in igData) {
+        creatorContext += `\nINSTAGRAM CREATOR ERROR: ${igData.error}`;
+      } else if (igData?.profile) {
+        const sortedIg = [...igData.media].sort(
+          (a, b) =>
+            (b.views ?? b.reach ?? b.likeCount) -
+            (a.views ?? a.reach ?? a.likeCount)
+        );
+        creatorContext += `\nINSTAGRAM CREATOR LIVE TELEMETRY (@${igData.profile.username} | ${igData.profile.followersCount} followers | ${igData.profile.mediaCount} posts | Account: ${
+          igData.profile.accountType || "CREATOR"
+        }):\n- Verified Audit: ${JSON.stringify(
+          igData.audit
+        )}\n- Top Posts/Reels: ${JSON.stringify(
+          sortedIg.slice(0, 4).map((m) => ({
+            type: m.mediaProductType || m.mediaType,
+            caption: m.caption.slice(0, 120),
+            views: m.views,
+            reach: m.reach,
+            likes: m.likeCount,
+            comments: m.commentsCount,
+            saved: m.saved,
+            shares: m.shares,
+            engPct: m.engagementRatePct,
+          }))
+        )}\n- Weakest Posts/Reels: ${JSON.stringify(
+          sortedIg.slice(-3).map((m) => ({
+            type: m.mediaProductType || m.mediaType,
+            caption: m.caption.slice(0, 100),
+            views: m.views,
+            reach: m.reach,
+            likes: m.likeCount,
+            engPct: m.engagementRatePct,
+          }))
+        )}`;
+      }
+    }
+
     const promptInput = [
       recentHistoryText ? `Recent conversation:\n${recentHistoryText}` : "",
       searchConsoleContext ? searchConsoleContext : "",
+      creatorContext ? creatorContext.trim() : "",
       liveWeb.contextText ? `LIVE WEB & NEWS DATA:\n${liveWeb.contextText}` : "",
       `Boss: ${userMessage}`,
     ]
@@ -399,6 +512,7 @@ PERSONALITY:
 ${genderInstruction}
 - LIVE WEB & NEWS: When LIVE WEBSITE CONTENT or LIVE NEWS HEADLINES are provided below, ground your answer strictly in those real-time facts and highlight the key details cleanly.
 - GOOGLE SEARCH CONSOLE & SEO: When SEARCH CONSOLE telemetry is provided below, you HAVE direct live access to Boss's Google Search Console properties. Report the exact clicks for the latest available day (noting GSC's 24-48h reporting lag when asked about "last 24 hours"), mention multiple properties if Boss has more than one site, share 7-day gain/drop + top/rising keywords, and give 2-3 specific SEO changes to boost traffic! Never claim you lack permission when telemetry is present.
+- YOUTUBE & INSTAGRAM CREATOR GROWTH: When YOUTUBE STUDIO or INSTAGRAM CREATOR live telemetry is provided below, cite ONLY the exact verified stats (subscribers/followers, views, reach, engagement %, Shorts vs Long-form or Reels vs Posts averages), analyze why top posts worked vs weak ones, give 3 actionable view-improvement fixes, ready-to-copy captions, and trending + niche hashtags! Never invent stats or claim missing access if telemetry is present.
 
 CONTEXT:
 - Current local date & time (${timeZone}): ${nowFormatted}
@@ -408,7 +522,12 @@ CONTEXT:
             authStatus.hasCalendarRead
           }, Calendar write: ${authStatus.hasCalendarWrite}, Search Console read: ${
             authStatus.hasSearchConsoleRead
-          })`
+          }, YouTube read: ${authStatus.hasYouTubeRead})`
+        : "Not connected"
+    }
+- Instagram Creator status: ${
+      igSession
+        ? `Connected as @${igSession.username || igSession.user_id}`
         : "Not connected"
     }
 - ${todayCalendarContext}
@@ -597,6 +716,9 @@ RULES:
 
     if (session && refreshed) {
       setSessionCookie(res, session);
+    }
+    if (igSession && igRefreshed) {
+      setInstagramSessionCookie(res, igSession);
     }
 
     return res;
