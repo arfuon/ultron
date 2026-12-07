@@ -15,7 +15,9 @@ import {
   Loader2,
   Mic,
   MicOff,
+  Navigation,
   Paperclip,
+  Phone,
   Play,
   Radio,
   Send,
@@ -56,9 +58,12 @@ import {
   consumePendingNativeLaunchAction,
   executeDeviceAction,
   getNativeBackgroundListenActive,
+  getNativeRidingModeStatus,
   hasNativeOverlayPermission,
   isAndroidApkRuntime,
   openNativeOverlaySettings,
+  requestNativeRidingPermissions,
+  setNativeRidingMode,
   startGoogleOAuthLogin,
   startNativeBackgroundListen,
   stopNativeBackgroundListen,
@@ -114,6 +119,9 @@ export default function UltronHomePage() {
   const [androidRuntime, setAndroidRuntime] = useState(false);
   const [bgListenActive, setBgListenActive] = useState(false);
   const [bgOverlayGranted, setBgOverlayGranted] = useState(true);
+  const [ridingModeActive, setRidingModeActive] = useState(false);
+  const [ridingPermsReady, setRidingPermsReady] = useState(true);
+  const ridingModeRef = useRef(false);
   const [pendingAttachments, setPendingAttachments] = useState<
     ChatAttachment[]
   >([]);
@@ -175,14 +183,20 @@ export default function UltronHomePage() {
       }
       if (isApk) {
         const syncBgState = async () => {
-          const [active, overlayOk, bgLogs] = await Promise.all([
+          const [active, overlayOk, ridingSt, bgLogs] = await Promise.all([
             getNativeBackgroundListenActive(),
             hasNativeOverlayPermission(),
+            getNativeRidingModeStatus(),
             consumePendingNativeBgHistory(),
           ]);
           setBgListenActive(active);
           if (active) setWakeWordEnabled(false);
           setBgOverlayGranted(overlayOk);
+          if (ridingSt) {
+            setRidingModeActive(Boolean(ridingSt.active));
+            ridingModeRef.current = Boolean(ridingSt.active);
+            setRidingPermsReady(ridingSt.ridingReady !== false);
+          }
           if (bgLogs.length > 0) {
             const addedMsgs: ChatMessage[] = [];
             for (const item of bgLogs) {
@@ -520,6 +534,7 @@ export default function UltronHomePage() {
             webSession: activeWebSessionRef.current,
             mediaHistory: loadMediaHistory().slice(0, 12),
             musicTaste: loadMusicTaste(),
+            ridingMode: ridingModeRef.current,
             timeZone,
             voiceGender: loadVoiceGender(),
             previousInteractionId: interactionId,
@@ -628,8 +643,26 @@ export default function UltronHomePage() {
 
         if (donePayload?.deviceAction) {
           const action = donePayload.deviceAction;
+          if (action.actionType === "riding_mode") {
+            const enable = action.ridingModeAction !== "deactivate";
+            setRidingModeActive(enable);
+            ridingModeRef.current = enable;
+            if (enable && androidRuntime) {
+              setWakeWordEnabled(false);
+              setBgListenActive(true);
+            }
+          }
           void executeDeviceAction(action).then((execRes) => {
             recordMediaFromDeviceAction(action, execRes.resolvedUrl);
+            if (action.actionType === "riding_mode") {
+              void getNativeRidingModeStatus().then((st) => {
+                if (st) {
+                  setRidingModeActive(Boolean(st.active));
+                  ridingModeRef.current = Boolean(st.active);
+                  setRidingPermsReady(st.ridingReady !== false);
+                }
+              });
+            }
           });
         }
 
@@ -684,6 +717,7 @@ export default function UltronHomePage() {
       }
     },
     [
+      androidRuntime,
       interactionId,
       messages,
       pendingAttachments,
@@ -1584,6 +1618,29 @@ export default function UltronHomePage() {
     }
   };
 
+  const handleToggleRidingMode = async () => {
+    setStatusError(null);
+    const next = !ridingModeActive;
+    setRidingModeActive(next);
+    ridingModeRef.current = next;
+
+    if (androidRuntime) {
+      if (next && !ridingPermsReady) {
+        await requestNativeRidingPermissions();
+      }
+      const st = await setNativeRidingMode(next, loadVoiceGender(), speechLang);
+      if (st) {
+        setRidingModeActive(Boolean(st.active));
+        ridingModeRef.current = Boolean(st.active);
+        setRidingPermsReady(st.ridingReady !== false);
+        if (st.active) {
+          setWakeWordEnabled(false);
+          setBgListenActive(true);
+        }
+      }
+    }
+  };
+
   const handleTextSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!textInput.trim() && pendingAttachments.length === 0) return;
@@ -1689,6 +1746,20 @@ export default function UltronHomePage() {
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={() => void handleToggleRidingMode()}
+            title="Hands-free Riding Mode: announces incoming caller name for voice Accept/Decline, voice contact calls, and direct music playback"
+            className={`px-2.5 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1 ${
+              ridingModeActive
+                ? "border-amber-400/80 bg-amber-500/20 text-amber-100 shadow-[0_0_12px_rgba(245,158,11,0.3)]"
+                : "border-zinc-800 bg-zinc-950/90 text-zinc-400 hover:border-amber-400/40"
+            }`}
+          >
+            <Navigation className="w-3 h-3" />
+            RIDING: {ridingModeActive ? "ON" : "OFF"}
+          </button>
+
           {androidRuntime && bgListenActive && !bgOverlayGranted && (
             <button
               type="button"
@@ -1750,6 +1821,67 @@ export default function UltronHomePage() {
           </Link>
         </div>
       </div>
+
+      {/* RIDING MODE HANDS-FREE HUD */}
+      {ridingModeActive && (
+        <section className="w-full rounded-2xl border border-amber-500/40 bg-gradient-to-br from-amber-500/10 via-zinc-950/95 to-black p-4 space-y-3 shadow-[0_0_24px_rgba(245,158,11,0.12)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Navigation className="w-4 h-4 text-amber-400" />
+              <span className="text-xs font-mono uppercase tracking-widest text-amber-200 font-semibold">
+                Riding Mode Active
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleToggleRidingMode()}
+              className="px-3 py-1 rounded-lg border border-amber-500/40 bg-black/70 text-[11px] font-mono text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+            >
+              Turn OFF
+            </button>
+          </div>
+
+          <p className="text-[11px] font-mono text-zinc-300 leading-relaxed">
+            Incoming call aane par ULTRON naam bolkar Accept / Decline puchega. Bol sakte ho: &quot;&lt;name&gt; ko call karo&quot;, &quot;song play karo&quot;, ya &quot;next song&quot;.
+            {androidRuntime
+              ? " (Note: Doosri call dial ho jayegi, par Android security ki wajah se Merge tap dialer par karna hoga.)"
+              : " (Caller announce & direct contact call features Android APK mein active hote hain.)"}
+          </p>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => void sendMessage("song play karo", false)}
+              className="flex-1 min-w-[130px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/15 px-3 py-2.5 text-xs font-mono text-cyan-100 hover:bg-cyan-500/25 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+              Play Riding Mix
+            </button>
+            <button
+              type="button"
+              onClick={() => void sendMessage("next song play karo", false)}
+              className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900/90 px-3 py-2.5 text-xs font-mono text-zinc-100 hover:border-cyan-400/50 cursor-pointer"
+            >
+              <SkipForward className="w-3.5 h-3.5" />
+              Next Song
+            </button>
+            {androidRuntime && !ridingPermsReady && (
+              <button
+                type="button"
+                onClick={() => {
+                  void requestNativeRidingPermissions().then((st) => {
+                    if (st) setRidingPermsReady(st.ridingReady !== false);
+                  });
+                }}
+                className="flex-1 min-w-[160px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-400/70 bg-amber-500/20 px-3 py-2.5 text-xs font-mono text-amber-100 hover:bg-amber-500/35 cursor-pointer"
+              >
+                <Phone className="w-3.5 h-3.5" />
+                Grant Call &amp; Contacts
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* CENTERPIECE ULTRON CORE */}
       <section className="flex flex-col items-center justify-center py-1 sm:py-2 w-full">

@@ -5,9 +5,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.media.AudioManager;
 import android.net.Uri;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.view.KeyEvent;
 import java.net.URLEncoder;
 import java.util.HashMap;
 import java.util.List;
@@ -404,6 +407,39 @@ public final class DeviceActionExecutor {
         return new ActionResult(false, pkg != null ? pkg : "", false, lastAttempted);
     }
 
+    public static boolean dispatchMediaKey(Context ctx, String mediaCommand, boolean onlyIfActive) {
+        if (mediaCommand == null || mediaCommand.trim().isEmpty()) return false;
+        try {
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return false;
+            if (onlyIfActive && !am.isMusicActive()) return false;
+
+            int keyCode;
+            switch (mediaCommand.trim().toLowerCase(Locale.ROOT)) {
+                case "next":
+                    keyCode = KeyEvent.KEYCODE_MEDIA_NEXT;
+                    break;
+                case "previous":
+                    keyCode = KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+                    break;
+                case "pause":
+                    keyCode = KeyEvent.KEYCODE_MEDIA_PAUSE;
+                    break;
+                case "play":
+                    keyCode = KeyEvent.KEYCODE_MEDIA_PLAY;
+                    break;
+                default:
+                    return false;
+            }
+            long now = SystemClock.uptimeMillis();
+            am.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
+            am.dispatchMediaKeyEvent(new KeyEvent(now, now + 20, KeyEvent.ACTION_UP, keyCode, 0));
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public static ActionResult executeDeviceActionJson(Context ctx, JSONObject actionObj) {
         if (actionObj == null) return new ActionResult(false, "", false, null);
         String actionType = actionObj.optString("actionType", "open_url");
@@ -411,6 +447,35 @@ public final class DeviceActionExecutor {
         String appHint = actionObj.optString("appHint", "");
         String url = actionObj.optString("url", "");
         String query = actionObj.optString("query", "");
+        String mediaCommand = actionObj.optString("mediaCommand", "");
+
+        if ("media_control".equals(actionType)) {
+            boolean dispatched = dispatchMediaKey(ctx, !mediaCommand.isEmpty() ? mediaCommand : query, false);
+            return new ActionResult(dispatched, "", false, null);
+        }
+
+        if ("call_contact".equals(actionType)) {
+            String contactQuery = actionObj.optString("contactQuery", !query.isEmpty() ? query : targetName);
+            RidingCallManager.ContactMatch match = RidingCallManager.findContactByNameOrNumber(ctx, contactQuery);
+            if (match == null) {
+                return new ActionResult(false, "", false, null);
+            }
+            RidingCallManager.CallPlaceResult callRes = RidingCallManager.placeCall(ctx, match.phoneNumber, match.displayName);
+            return new ActionResult(callRes.initiated, "", callRes.usedDialerFallback, callRes.intent);
+        }
+
+        if ("riding_mode".equals(actionType)) {
+            String modeAction = actionObj.optString("ridingModeAction", "activate");
+            boolean enable = !"deactivate".equalsIgnoreCase(modeAction);
+            AlarmStore.setRidingModeActive(ctx, enable);
+            return new ActionResult(true, "", false, null);
+        }
+
+        if ("play_music".equals(actionType) && "next".equals(mediaCommand)) {
+            if (dispatchMediaKey(ctx, "next", true)) {
+                return new ActionResult(true, "", false, null);
+            }
+        }
 
         String fallbackUrl = url;
         if (fallbackUrl.isEmpty()) {

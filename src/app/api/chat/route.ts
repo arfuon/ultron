@@ -31,6 +31,7 @@ import {
   setInstagramSessionCookie,
 } from "@/lib/instagram-oauth";
 import { gatherLiveWebContext, needsLiveWebSearch } from "@/lib/live-web";
+import { DEFAULT_MUSIC_TASTE_SEEDS } from "@/lib/memory";
 import type {
   ActiveWebSession,
   CalendarDraft,
@@ -562,12 +563,87 @@ function wantsDeviceAction(text: string): boolean {
     ) ||
     /\bsearch\s+(?:on\s+)?(?:youtube|revanced|google|maps)\b/i.test(lower) ||
     isSkipOrNextSongRequest(text) ||
+    Boolean(getMediaTransportCommand(text)) ||
+    Boolean(parseRidingModeIntent(text)) ||
+    Boolean(parseCallContactIntent(text)) ||
     wantsMusicPreferenceCommand(text)
   );
 }
 
+function parseRidingModeIntent(text: string): "activate" | "deactivate" | null {
+  const lower = text.toLowerCase();
+  if (!/\b(riding\s*mode|ride\s*mode|bike\s*mode)\b/i.test(lower)) {
+    return null;
+  }
+  if (
+    /\b(off|stop|deactivate|disable|band|close|khatam|exit)\b/i.test(lower)
+  ) {
+    return "deactivate";
+  }
+  if (
+    /\b(on|start|activate|enable|chalu|shuru|karo|kro|kardo|lagao)\b/i.test(
+      lower
+    ) ||
+    /^\s*(?:hey\s+ultron\s+|ultron\s+)?(?:riding|ride|bike)\s*mode\s*$/i.test(
+      lower
+    )
+  ) {
+    return "activate";
+  }
+  return "activate";
+}
+
+function parseCallContactIntent(
+  text: string
+): { contactQuery: string; wantsMerge: boolean } | null {
+  const lower = text.toLowerCase().trim();
+  if (
+    /\b(alarm|reminder|meeting|calendar|utha|wake|cancel|rehne)\b/i.test(lower)
+  ) {
+    return null;
+  }
+  const hasCallVerb =
+    /\b(call\s+(?:another\s+person\s+)?|dial|phone\s*lagao|phone\s*karo|ko\s+call\s*(?:karo|kro|laga|lagao|kardo)|ko\s+phone\s*(?:karo|kro|lagao))\b/i.test(
+      lower
+    );
+  if (!hasCallVerb) return null;
+  const wantsMerge = /\b(merge|conference|another\s*person|second\s*call|dusri\s*call)\b/i.test(
+    lower
+  );
+
+  const cleaned = text
+    .replace(
+      /\b(ultron|hey|boss|please|pls|plz|bhai|yaar|call|another|person|second|dusre|dusri|ko|se|dial|phone|lagao|laga|karo|kro|kardo|krdo|kar|do|de|and|then|aur|phir|merge|the|conference|on|me)\b/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length < 2) return null;
+  return { contactQuery: cleaned, wantsMerge };
+}
+
+function getMediaTransportCommand(
+  text: string
+): "previous" | "pause" | "play" | null {
+  const lower = text.toLowerCase();
+  if (
+    /\b(previous\s*(?:song|track|gaana)?|pichla\s*(?:song|gaana))\b/i.test(
+      lower
+    )
+  ) {
+    return "previous";
+  }
+  if (/\b(pause|stop)\s*(?:music|song|songs|gaana|video)\b/i.test(lower)) {
+    return "pause";
+  }
+  if (/\b(resume|unpause)\s*(?:music|song|songs|gaana|video)\b/i.test(lower)) {
+    return "play";
+  }
+  return null;
+}
+
 function isSkipOrNextSongRequest(text: string): boolean {
-  return /\b(next\s*(?:song|track|gaana|mix)?|skip\s*(?:song|track|this)?|change\s*(?:the\s*)?(?:song|track|music)|dusra\s*(?:song|gaana|music|track)|koi\s*aur\s*(?:song|gaana|bajao|chalao|play)|yeh\s*nahi|ye\s*nahi)\b/i.test(
+  return /\b(next\s*(?:song|track|gaana|mix)?|agla\s*(?:song|track|gaana|mix)?|skip\s*(?:song|track|this)?|change\s*(?:the\s*)?(?:song|track|music)|dusra\s*(?:song|gaana|music|track)|koi\s*aur\s*(?:song|gaana|bajao|chalao|play)|yeh\s*nahi|ye\s*nahi)\b/i.test(
     text
   );
 }
@@ -880,6 +956,7 @@ async function resolveFromPersonalFeedOrHistory(params: {
   devVerbKar: string;
   nowIso: string;
   forceSkip?: boolean;
+  ridingMode?: boolean;
 }): Promise<InteractiveWebResolution> {
   const {
     userMessage,
@@ -892,6 +969,7 @@ async function resolveFromPersonalFeedOrHistory(params: {
     devVerbKar,
     nowIso,
     forceSkip = false,
+    ridingMode = false,
   } = params;
 
   const lowerMsg = userMessage.toLowerCase();
@@ -932,10 +1010,14 @@ async function resolveFromPersonalFeedOrHistory(params: {
     (m) => m.kind === "music" || m.kind === "video"
   );
 
-  // Skip / Next song command OR Feed song play -> Pick next rotated taste/vibe seed + launch YouTube Mix Radio!
-  if (forceSkip || (wantsFeed && !wantsOnlyFeedPage)) {
+  // Skip / Next song command OR Feed song play OR Riding Mode generic "song play karo" -> Immediately play rotated Mix Radio!
+  if (forceSkip || (wantsFeed && !wantsOnlyFeedPage) || (ridingMode && !wantsPlaylist && !wantsHistory && !wantsLiked)) {
+    const effectiveTaste =
+      Array.isArray(musicTaste) && musicTaste.length > 0
+        ? musicTaste
+        : DEFAULT_MUSIC_TASTE_SEEDS;
     const pickedSeed = pickRotatedMusicTaste(
-      musicTaste,
+      effectiveTaste,
       lastPlayedTitle,
       mediaHistory[0]?.query
     );
@@ -966,6 +1048,7 @@ async function resolveFromPersonalFeedOrHistory(params: {
         query: pickedSeed.query,
         ...(mixUrl ? { url: mixUrl } : {}),
         siteKey: activeSite === "spotify" ? "spotify" : "youtube",
+        ...(forceSkip ? { mediaCommand: "next" as const } : {}),
       };
 
       const tasteMutation: MusicTasteMutation | undefined = forceSkip
@@ -994,8 +1077,8 @@ async function resolveFromPersonalFeedOrHistory(params: {
     }
   }
 
-  // A. Pure generic request like "youtube se song play kro yr" -> ASK cleanly instead of playing stale old liked videos!
-  if (!wantsPlaylist && !wantsFeed && !wantsHistory && !wantsLiked) {
+  // A. Pure generic request like "youtube se song play kro yr" -> ASK cleanly instead of playing stale old liked videos (unless Riding Mode auto-plays)!
+  if (!forceSkip && !ridingMode && !wantsPlaylist && !wantsFeed && !wantsHistory && !wantsLiked) {
     const playlistNames = ytContext.playlists
       .filter((p) => p.itemCount > 0)
       .slice(0, 2)
@@ -1429,6 +1512,7 @@ async function resolveInteractiveWebCommand(params: {
   wantsUi: boolean;
   wantsReminder: boolean;
   needsCalendarLookup: boolean;
+  ridingMode?: boolean;
   deviceActionPromise: Promise<DeviceActionSpec | null>;
 }): Promise<InteractiveWebResolution | null> {
   const {
@@ -1444,6 +1528,7 @@ async function resolveInteractiveWebCommand(params: {
     wantsUi,
     wantsReminder,
     needsCalendarLookup,
+    ridingMode = false,
     deviceActionPromise,
   } = params;
 
@@ -1469,6 +1554,47 @@ async function resolveInteractiveWebCommand(params: {
     };
   }
 
+  const ridingCmd = parseRidingModeIntent(userMessage);
+  if (ridingCmd) {
+    const activate = ridingCmd === "activate";
+    return {
+      handled: true,
+      reply: activate
+        ? "Riding Mode activate kar diya hai, Boss! Incoming call aane par main naam bolkar Accept ya Decline puchungi, aur aap voice se kisi ko call ya songs play bol sakte hain."
+        : "Riding Mode deactivate kar diya hai, Boss! Safe ride complete.",
+      ttsText: activate
+        ? "Riding Mode activate कर दिया है Boss! Incoming call का नाम बताकर Accept या Decline पूछूँगी और hands-free songs चलाऊँगी!"
+        : "Riding Mode बंद कर दिया है Boss!",
+      deviceAction: {
+        actionType: "riding_mode",
+        targetName: activate ? "Riding Mode ON" : "Riding Mode OFF",
+        ridingModeAction: ridingCmd,
+      },
+      nextWebSession: null,
+    };
+  }
+
+  const callIntent = parseCallContactIntent(userMessage);
+  if (callIntent) {
+    const mergeNote = callIntent.wantsMerge
+      ? " (Note: Doosri call dial ho jayegi, Android security ki wajah se Merge button dialer screen par tap karna hoga.)"
+      : "";
+    return {
+      handled: true,
+      reply: `${callIntent.contactQuery} ko call laga ${verbRaha}, Boss!${mergeNote}`,
+      ttsText: callIntent.wantsMerge
+        ? `${callIntent.contactQuery} को call लगा रही हूँ Boss — Android auto-merge allow नहीं करता, screen पर Merge tap कर दें!`
+        : `${callIntent.contactQuery} को call लगा रही हूँ Boss!`,
+      deviceAction: {
+        actionType: "call_contact",
+        targetName: callIntent.contactQuery,
+        contactQuery: callIntent.contactQuery,
+        query: callIntent.contactQuery,
+      },
+      nextWebSession: null,
+    };
+  }
+
   if (wantsMusicPreferenceCommand(userMessage)) {
     return await resolveMusicPreferenceCommand({
       userMessage,
@@ -1479,6 +1605,32 @@ async function resolveInteractiveWebCommand(params: {
       activeSite,
       nowIso,
     });
+  }
+
+  const transportCmd = getMediaTransportCommand(userMessage);
+  if (transportCmd) {
+    const replyMap = {
+      previous: "Previous song par shift kar raha hoon, Boss!",
+      pause: "Music pause kar diya hai, Boss!",
+      play: "Music resume kar raha hoon, Boss!",
+    };
+    const femMap = {
+      previous: "Previous song par shift kar rahi hoon, Boss!",
+      pause: "Music pause kar diya hai, Boss!",
+      play: "Music resume kar rahi hoon, Boss!",
+    };
+    return {
+      handled: true,
+      reply: voiceGender === "female" ? femMap[transportCmd] : replyMap[transportCmd],
+      ttsText: voiceGender === "female" ? femMap[transportCmd] : replyMap[transportCmd],
+      deviceAction: {
+        actionType: "media_control",
+        targetName: `Media ${transportCmd}`,
+        query: transportCmd,
+        mediaCommand: transportCmd,
+      },
+      nextWebSession: { site: activeSite, awaitingStep: null, updatedAtIso: nowIso },
+    };
   }
 
   if (isSkipOrNextSongRequest(userMessage)) {
@@ -1520,6 +1672,7 @@ async function resolveInteractiveWebCommand(params: {
       verbRaha,
       devVerbKar,
       nowIso,
+      ridingMode,
     });
   }
 
@@ -1941,6 +2094,7 @@ export async function POST(req: NextRequest) {
       webSession?: ActiveWebSession | null;
       mediaHistory?: MediaHistoryItem[];
       musicTaste?: MusicTasteSeed[];
+      ridingMode?: boolean;
     };
 
     const attachments = Array.isArray(body.attachments)
@@ -2202,6 +2356,9 @@ export async function POST(req: NextRequest) {
       !isGenericSongRequest(userMessage) &&
       !wantsPlaylistOrHistory(userMessage) &&
       !isSkipOrNextSongRequest(userMessage) &&
+      !getMediaTransportCommand(userMessage) &&
+      !parseRidingModeIntent(userMessage) &&
+      !parseCallContactIntent(userMessage) &&
       !wantsMusicPreferenceCommand(userMessage) &&
       !isCancelFollowUp(userMessage)
         ? generateStandaloneDeviceAction(userMessage)
@@ -2434,6 +2591,7 @@ ${memoryBlock}`;
         wantsUi,
         wantsReminder,
         needsCalendarLookup,
+        ridingMode: Boolean(body.ridingMode),
         deviceActionPromise,
       });
       if (interactive?.handled) {

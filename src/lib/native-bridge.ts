@@ -8,6 +8,20 @@ export interface NativePermissionStatus {
   microphone: boolean;
   fullScreenIntent: boolean;
   overlay?: boolean;
+  ridingReady?: boolean;
+}
+
+export interface NativeRidingStatus extends NativePermissionStatus {
+  active: boolean;
+}
+
+export interface CallContactResult {
+  initiated: boolean;
+  displayName?: string;
+  notFound?: boolean;
+  needPermission?: boolean;
+  callAlreadyActive?: boolean;
+  usedDialerFallback?: boolean;
 }
 
 export interface NativeRingtoneSettings {
@@ -62,7 +76,14 @@ interface UltronAlarmPlugin {
     query: string;
     appName?: string;
     fallbackUrl?: string;
-  }) => Promise<{ opened: boolean; packageName?: string; usedFallbackUrl?: boolean }>;
+    mediaCommand?: string;
+  }) => Promise<{
+    opened: boolean;
+    packageName?: string;
+    usedFallbackUrl?: boolean;
+    usedActiveQueue?: boolean;
+  }>;
+  mediaControl?: (options: { command: string }) => Promise<{ opened: boolean }>;
   consumePendingAnswer(): Promise<{ reminderJson?: string | null }>;
   consumePendingAuthHandoff(): Promise<{ url?: string | null }>;
   startBackgroundListen(options?: {
@@ -75,6 +96,16 @@ interface UltronAlarmPlugin {
   consumePendingLaunchAction(): Promise<{ action?: string | null }>;
   consumePendingBgHistory?: () => Promise<{ historyJson?: string | null }>;
   openOverlaySettings?: () => Promise<NativePermissionStatus>;
+  setRidingMode?: (options: {
+    enabled: boolean;
+    voiceGender?: VoiceGender;
+    speechLang?: string;
+  }) => Promise<NativeRidingStatus>;
+  getRidingModeStatus?: () => Promise<NativeRidingStatus>;
+  requestRidingPermissions?: () => Promise<NativeRidingStatus>;
+  callContact?: (options: { name: string }) => Promise<CallContactResult>;
+  acceptIncomingCall?: () => Promise<{ accepted: boolean }>;
+  declineIncomingCall?: () => Promise<{ declined: boolean }>;
 }
 
 interface CapacitorWindow extends Window {
@@ -299,6 +330,50 @@ export async function hasNativeOverlayPermission(): Promise<boolean> {
   }
 }
 
+export async function setNativeRidingMode(
+  enabled: boolean,
+  voiceGender: VoiceGender = "male",
+  speechLang = "en-IN"
+): Promise<NativeRidingStatus | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.setRidingMode) return null;
+  try {
+    return await plugin.setRidingMode({ enabled, voiceGender, speechLang });
+  } catch {
+    return null;
+  }
+}
+
+export async function getNativeRidingModeStatus(): Promise<NativeRidingStatus | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.getRidingModeStatus) return null;
+  try {
+    return await plugin.getRidingModeStatus();
+  } catch {
+    return null;
+  }
+}
+
+export async function requestNativeRidingPermissions(): Promise<NativeRidingStatus | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.requestRidingPermissions) return null;
+  try {
+    return await plugin.requestRidingPermissions();
+  } catch {
+    return null;
+  }
+}
+
+export async function callNativeContact(name: string): Promise<CallContactResult | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.callContact) return null;
+  try {
+    return await plugin.callContact({ name });
+  } catch {
+    return null;
+  }
+}
+
 export async function startGoogleOAuthLogin(relativeLoginPath: string): Promise<void> {
   if (typeof window === "undefined") return;
   const plugin = getUltronAlarmPlugin();
@@ -494,6 +569,33 @@ export async function executeDeviceAction(
 
   if (plugin && isAndroidApkRuntime()) {
     try {
+      if (action.actionType === "riding_mode") {
+        const enable = action.ridingModeAction !== "deactivate";
+        if (plugin.setRidingMode) {
+          const res = await plugin.setRidingMode({ enabled: enable });
+          return { executed: res?.active === enable, resolvedUrl };
+        }
+        return { executed: false, resolvedUrl };
+      }
+      if (action.actionType === "call_contact") {
+        if (plugin.callContact) {
+          const contactTarget = action.contactQuery || action.query || action.targetName;
+          const res = await plugin.callContact({ name: contactTarget });
+          return {
+            executed: Boolean(res?.initiated),
+            usedFallback: Boolean(res?.usedDialerFallback),
+            resolvedUrl,
+          };
+        }
+        return { executed: false, resolvedUrl };
+      }
+      if (action.actionType === "media_control") {
+        if (plugin.mediaControl && action.mediaCommand) {
+          const res = await plugin.mediaControl({ command: action.mediaCommand });
+          return { executed: Boolean(res?.opened), resolvedUrl };
+        }
+        return { executed: false, resolvedUrl };
+      }
       if (action.actionType === "open_app" && plugin.launchApp) {
         const res = await plugin.launchApp({
           appName: action.appHint || action.targetName,
@@ -506,6 +608,21 @@ export async function executeDeviceAction(
         };
       }
       if (action.actionType === "play_music" && plugin.playMedia) {
+        if (action.mediaCommand === "next" || action.mediaCommand === "previous") {
+          const skipRes = await plugin.playMedia({
+            query: action.query || action.targetName,
+            appName: action.appHint || undefined,
+            fallbackUrl: resolvedUrl,
+            mediaCommand: action.mediaCommand,
+          });
+          if (skipRes?.opened) {
+            return {
+              executed: true,
+              usedFallback: Boolean(skipRes.usedFallbackUrl),
+              resolvedUrl,
+            };
+          }
+        }
         if (
           action.url &&
           /(?:watch\?v=|list=|youtu\.be\/)/i.test(resolvedUrl) &&
@@ -523,6 +640,7 @@ export async function executeDeviceAction(
           query: action.query || action.targetName,
           appName: action.appHint || undefined,
           fallbackUrl: resolvedUrl,
+          ...(action.mediaCommand ? { mediaCommand: action.mediaCommand } : {}),
         });
         return {
           executed: Boolean(res?.opened),
@@ -543,6 +661,19 @@ export async function executeDeviceAction(
     } catch {
       // Fall back to standard browser opening below
     }
+  }
+
+  if (action.actionType === "call_contact") {
+    const rawNum = (action.contactQuery || action.query || "").replace(/[^0-9+]/g, "");
+    if (/^\+?[0-9]{7,15}$/.test(rawNum) && typeof window !== "undefined") {
+      window.location.href = `tel:${rawNum}`;
+      return { executed: true, resolvedUrl: `tel:${rawNum}` };
+    }
+    return { executed: false, resolvedUrl };
+  }
+
+  if (action.actionType === "media_control" || action.actionType === "riding_mode") {
+    return { executed: action.actionType === "riding_mode", resolvedUrl };
   }
 
   if (typeof window !== "undefined") {

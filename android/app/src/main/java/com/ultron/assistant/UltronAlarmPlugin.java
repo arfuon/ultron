@@ -341,6 +341,18 @@ public class UltronAlarmPlugin extends Plugin {
         String query = call.getString("query", "");
         String appName = call.getString("appName", "");
         String fallbackUrl = call.getString("fallbackUrl", "");
+        String mediaCommand = call.getString("mediaCommand", "");
+
+        if ("next".equals(mediaCommand) || "previous".equals(mediaCommand)) {
+            if (DeviceActionExecutor.dispatchMediaKey(getContext(), mediaCommand, true)) {
+                JSObject skipped = new JSObject();
+                skipped.put("opened", true);
+                skipped.put("usedActiveQueue", true);
+                call.resolve(skipped);
+                return;
+            }
+        }
+
         DeviceActionExecutor.ActionResult res =
             DeviceActionExecutor.playMedia(getContext(), query, appName, fallbackUrl);
         JSObject ret = new JSObject();
@@ -351,6 +363,15 @@ public class UltronAlarmPlugin extends Plugin {
         if (res.usedFallbackUrl) {
             ret.put("usedFallbackUrl", true);
         }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void mediaControl(PluginCall call) {
+        String cmd = call.getString("command", "");
+        boolean ok = DeviceActionExecutor.dispatchMediaKey(getContext(), cmd, false);
+        JSObject ret = new JSObject();
+        ret.put("opened", ok);
         call.resolve(ret);
     }
 
@@ -480,6 +501,103 @@ public class UltronAlarmPlugin extends Plugin {
         call.resolve(buildPermissionStatus());
     }
 
+    @PluginMethod
+    public void setRidingMode(PluginCall call) {
+        Context ctx = getContext();
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        AlarmStore.setRidingModeActive(ctx, enabled);
+
+        if (enabled && ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED) {
+            String gender = call.getString("voiceGender", "male");
+            String lang = call.getString("speechLang", "en-IN");
+            Intent serviceIntent = new Intent(ctx, BackgroundListenService.class);
+            serviceIntent.setAction(BackgroundListenService.ACTION_START_LISTEN);
+            serviceIntent.putExtra(BackgroundListenService.EXTRA_VOICE_GENDER, gender);
+            serviceIntent.putExtra(BackgroundListenService.EXTRA_SPEECH_LANG, lang);
+            ContextCompat.startForegroundService(ctx, serviceIntent);
+            AlarmStore.setBgListenActive(ctx, true);
+        }
+
+        JSObject ret = buildPermissionStatus();
+        ret.put("active", AlarmStore.isRidingModeActive(ctx));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getRidingModeStatus(PluginCall call) {
+        JSObject ret = buildPermissionStatus();
+        ret.put("active", AlarmStore.isRidingModeActive(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestRidingPermissions(PluginCall call) {
+        Context ctx = getContext();
+        if (getActivity() != null) {
+            List<String> perms = new ArrayList<>();
+            perms.add(Manifest.permission.RECORD_AUDIO);
+            perms.add(Manifest.permission.READ_PHONE_STATE);
+            perms.add(Manifest.permission.READ_CALL_LOG);
+            perms.add(Manifest.permission.READ_CONTACTS);
+            perms.add(Manifest.permission.CALL_PHONE);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                perms.add(Manifest.permission.ANSWER_PHONE_CALLS);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                perms.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
+            ActivityCompat.requestPermissions(getActivity(), perms.toArray(new String[0]), REQ_CODE_PERMS + 1);
+        }
+        JSObject ret = buildPermissionStatus();
+        ret.put("active", AlarmStore.isRidingModeActive(ctx));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void callContact(PluginCall call) {
+        Context ctx = getContext();
+        String nameOrNum = call.getString("name", "");
+        JSObject ret = new JSObject();
+        if (nameOrNum == null || nameOrNum.trim().isEmpty()) {
+            ret.put("initiated", false);
+            call.resolve(ret);
+            return;
+        }
+        RidingCallManager.ContactMatch match =
+            RidingCallManager.findContactByNameOrNumber(ctx, nameOrNum);
+        if (match == null) {
+            boolean hasContacts = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS)
+                == PackageManager.PERMISSION_GRANTED;
+            ret.put("initiated", false);
+            ret.put("notFound", true);
+            ret.put("needPermission", !hasContacts);
+            call.resolve(ret);
+            return;
+        }
+        RidingCallManager.CallPlaceResult res =
+            RidingCallManager.placeCall(ctx, match.phoneNumber, match.displayName);
+        ret.put("initiated", res.initiated);
+        ret.put("displayName", res.resolvedName);
+        ret.put("callAlreadyActive", res.callAlreadyActive);
+        ret.put("usedDialerFallback", res.usedDialerFallback);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void acceptIncomingCall(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("accepted", RidingCallManager.acceptIncomingCall(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void declineIncomingCall(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("declined", RidingCallManager.declineIncomingCall(getContext()));
+        call.resolve(ret);
+    }
+
     private JSObject buildPermissionStatus() {
         Context ctx = getContext();
         boolean mic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
@@ -504,12 +622,25 @@ public class UltronAlarmPlugin extends Plugin {
             overlay = Settings.canDrawOverlays(ctx);
         }
 
+        boolean contacts = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS)
+            == PackageManager.PERMISSION_GRANTED;
+        boolean phoneState = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_PHONE_STATE)
+            == PackageManager.PERMISSION_GRANTED;
+        boolean callLog = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CALL_LOG)
+            == PackageManager.PERMISSION_GRANTED;
+        boolean callPhone = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE)
+            == PackageManager.PERMISSION_GRANTED;
+        boolean answerCalls = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+            || ContextCompat.checkSelfPermission(ctx, Manifest.permission.ANSWER_PHONE_CALLS)
+                == PackageManager.PERMISSION_GRANTED;
+
         JSObject status = new JSObject();
         status.put("notifications", notifs);
         status.put("exactAlarm", exactAlarm);
         status.put("microphone", mic);
         status.put("fullScreenIntent", fullScreen);
         status.put("overlay", overlay);
+        status.put("ridingReady", contacts && phoneState && callLog && callPhone && answerCalls);
         return status;
     }
 }

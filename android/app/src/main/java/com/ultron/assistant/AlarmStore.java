@@ -20,6 +20,7 @@ public final class AlarmStore {
     private static final String KEY_PENDING_BG_COMMAND = "pending_bg_command";
     private static final String KEY_PENDING_LAUNCH_ACTION = "pending_launch_action";
     private static final String KEY_PENDING_BG_HISTORY = "pending_bg_history_json";
+    private static final String KEY_RIDING_MODE_ACTIVE = "riding_mode_active";
 
     public static final String RINGTONE_MODE_PHONE = "phone";
     public static final String RINGTONE_MODE_ULTRON = "ultron";
@@ -203,5 +204,13 @@ public final class AlarmStore {
         String val = p.getString(KEY_PENDING_BG_HISTORY, "[]");
         p.edit().remove(KEY_PENDING_BG_HISTORY).apply();
         return val != null ? val : "[]";
+    }
+
+    public static synchronized void setRidingModeActive(Context context, boolean active) {
+        prefs(context).edit().putBoolean(KEY_RIDING_MODE_ACTIVE, active).apply();
+    }
+
+    public static synchronized boolean isRidingModeActive(Context context) {
+        return prefs(context).getBoolean(KEY_RIDING_MODE_ACTIVE, false);
     }
 }

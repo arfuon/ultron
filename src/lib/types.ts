@@ -106,7 +106,10 @@ export type DeviceActionType =
   | "open_url"
   | "open_app"
   | "play_music"
-  | "search_web";
+  | "search_web"
+  | "media_control"
+  | "call_contact"
+  | "riding_mode";
 
 export type WebSessionStep = "site_action" | "song_name";
 
@@ -154,6 +157,9 @@ export interface DeviceActionSpec {
   query?: string;
   siteKey?: string;
   followUpStep?: WebSessionStep | null;
+  mediaCommand?: "next" | "previous" | "pause" | "play" | null;
+  contactQuery?: string;
+  ridingModeAction?: "activate" | "deactivate" | null;
 }
 
 export interface ChatMessage {

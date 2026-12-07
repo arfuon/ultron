@@ -47,6 +47,9 @@ public class BackgroundListenService extends Service {
     public static final String ACTION_START_LISTEN = "com.ultron.assistant.ACTION_START_BG_LISTEN";
     public static final String ACTION_STOP_LISTEN = "com.ultron.assistant.ACTION_STOP_BG_LISTEN";
     public static final String ACTION_LISTEN_NOW = "com.ultron.assistant.ACTION_BG_LISTEN_NOW";
+    public static final String ACTION_PHONE_RINGING = "com.ultron.assistant.ACTION_RIDING_PHONE_RINGING";
+    public static final String ACTION_PHONE_ENDED = "com.ultron.assistant.ACTION_RIDING_PHONE_ENDED";
+    public static final String EXTRA_CALLER_NUMBER = "ultron_caller_number";
     public static final String EXTRA_BG_COMMAND = "ultron_bg_voice_command";
     public static final String EXTRA_VOICE_GENDER = "voiceGender";
     public static final String EXTRA_SPEECH_LANG = "speechLang";
@@ -76,6 +79,9 @@ public class BackgroundListenService extends Service {
     private volatile boolean isDestroyed = false;
     private volatile boolean vadRunning = false;
     private volatile boolean isExecutingCommand = false;
+    private volatile boolean incomingCallPromptActive = false;
+    private long lastRingAnnouncedAtMs = 0L;
+    private Runnable pendingRingRunnable = null;
     private int consecutiveMisses = 0;
     private Thread vadThread;
     private long lastWakeAtMs = 0L;
@@ -98,6 +104,15 @@ public class BackgroundListenService extends Service {
         });
     }
 
+    private void ensureForegroundStarted() {
+        Notification notif = buildNotification();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+        } else {
+            startForeground(NOTIFICATION_ID, notif);
+        }
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP_LISTEN.equals(intent.getAction())) {
@@ -105,22 +120,60 @@ public class BackgroundListenService extends Service {
             return START_NOT_STICKY;
         }
 
-        if (intent != null && ACTION_LISTEN_NOW.equals(intent.getAction())) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                    == PackageManager.PERMISSION_GRANTED) {
-                shouldListen = true;
-                stopVadMonitor();
-                destroyRecognizer();
-                isExecutingCommand = true;
-                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true), 150L);
-            }
-            return START_STICKY;
-        }
-
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             stopSelfCleanly();
             return START_NOT_STICKY;
+        }
+
+        if (intent != null && ACTION_PHONE_RINGING.equals(intent.getAction())) {
+            ensureForegroundStarted();
+            if (AlarmStore.isRidingModeActive(this) && mainHandler != null) {
+                String rawNum = intent.getStringExtra(EXTRA_CALLER_NUMBER);
+                if (pendingRingRunnable != null) {
+                    mainHandler.removeCallbacks(pendingRingRunnable);
+                }
+                final String capturedNum = rawNum;
+                pendingRingRunnable = () -> {
+                    pendingRingRunnable = null;
+                    handleRidingIncomingCall(capturedNum);
+                };
+                mainHandler.postDelayed(pendingRingRunnable, (rawNum != null && !rawNum.isEmpty()) ? 60L : 260L);
+            }
+            return START_STICKY;
+        }
+
+        if (intent != null && ACTION_PHONE_ENDED.equals(intent.getAction())) {
+            ensureForegroundStarted();
+            if (mainHandler != null && pendingRingRunnable != null) {
+                mainHandler.removeCallbacks(pendingRingRunnable);
+                pendingRingRunnable = null;
+            }
+            if (incomingCallPromptActive) {
+                incomingCallPromptActive = false;
+                isExecutingCommand = false;
+                destroyRecognizer();
+                if (shouldListen) {
+                    scheduleNextVadMonitor(1500L);
+                } else if (!AlarmStore.isBgListenActive(this)) {
+                    stopSelfCleanly();
+                    return START_NOT_STICKY;
+                }
+            } else if (!shouldListen && !AlarmStore.isBgListenActive(this)) {
+                stopSelfCleanly();
+                return START_NOT_STICKY;
+            }
+            return START_STICKY;
+        }
+
+        if (intent != null && ACTION_LISTEN_NOW.equals(intent.getAction())) {
+            ensureForegroundStarted();
+            shouldListen = true;
+            stopVadMonitor();
+            destroyRecognizer();
+            isExecutingCommand = true;
+            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 150L);
+            return START_STICKY;
         }
 
         if (intent != null) {
@@ -130,13 +183,7 @@ public class BackgroundListenService extends Service {
             if (l != null && !l.isEmpty()) speechLang = l;
         }
 
-        Notification notif = buildNotification();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-        } else {
-            startForeground(NOTIFICATION_ID, notif);
-        }
-
+        ensureForegroundStarted();
         AlarmStore.setBgListenActive(this, true);
         shouldListen = true;
         scheduleNextVadMonitor(400L);
@@ -290,20 +337,45 @@ public class BackgroundListenService extends Service {
             }
 
             if (shouldListen && !isDestroyed && !vadRunning && !isAudioBusy() && mainHandler != null) {
-                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(false), 120L);
+                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(false, false), 120L);
             }
         }, "UltronSilentVad");
         vadThread.setDaemon(true);
         vadThread.start();
     }
 
-    private void startSpeechRecognitionOnce(boolean directCommandMode) {
-        if (!shouldListen || isDestroyed) return;
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            stopSelfCleanly();
+    private void handleRidingIncomingCall(String callerNumber) {
+        long now = System.currentTimeMillis();
+        if (incomingCallPromptActive || now - lastRingAnnouncedAtMs < 5500L) {
             return;
         }
-        if (!directCommandMode && isAudioBusy()) {
+        lastRingAnnouncedAtMs = now;
+        incomingCallPromptActive = true;
+        isExecutingCommand = true;
+        stopVadMonitor();
+        destroyRecognizer();
+
+        String callerName = RidingCallManager.lookupIncomingCallerName(this, callerNumber);
+        String prompt = callerName + " ki call aa rahi hai Boss — boliye Accept ya Decline!";
+        speakText(prompt);
+
+        waitUntilTtsDoneAndRun(() -> {
+            if (!incomingCallPromptActive || isDestroyed || mainHandler == null) return;
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED) {
+                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, true), 300L);
+            }
+        });
+    }
+
+    private void startSpeechRecognitionOnce(boolean directCommandMode, boolean incomingCallChoiceMode) {
+        if (!shouldListen && !incomingCallChoiceMode) return;
+        if (isDestroyed) return;
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            if (!incomingCallChoiceMode) stopSelfCleanly();
+            return;
+        }
+        if (!directCommandMode && !incomingCallChoiceMode && isAudioBusy()) {
             scheduleNextVadMonitor(1500L);
             return;
         }
@@ -322,6 +394,12 @@ public class BackgroundListenService extends Service {
                 @Override
                 public void onError(int error) {
                     destroyRecognizer();
+                    if (incomingCallChoiceMode) {
+                        incomingCallPromptActive = false;
+                        isExecutingCommand = false;
+                        if (shouldListen && !isDestroyed) scheduleNextVadMonitor(2500L);
+                        return;
+                    }
                     if (!shouldListen || isDestroyed) {
                         isExecutingCommand = false;
                         return;
@@ -334,7 +412,7 @@ public class BackgroundListenService extends Service {
                     if (directCommandMode) {
                         if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
                                 || error == SpeechRecognizer.ERROR_AUDIO) {
-                            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true), 600L);
+                            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 600L);
                             return;
                         }
                         speakText("Awaaz clear nahi aayi Boss, dobara Hey Ultron boliyega.");
@@ -350,6 +428,11 @@ public class BackgroundListenService extends Service {
 
                 @Override
                 public void onResults(Bundle results) {
+                    if (incomingCallChoiceMode) {
+                        handleIncomingCallSpeechChoice(results);
+                        destroyRecognizer();
+                        return;
+                    }
                     boolean handled = handleSpeechBundle(results, directCommandMode);
                     destroyRecognizer();
                     if (!handled) {
@@ -385,9 +468,33 @@ public class BackgroundListenService extends Service {
             recognizer.startListening(recIntent);
         } catch (Exception e) {
             destroyRecognizer();
+            incomingCallPromptActive = false;
             isExecutingCommand = false;
-            scheduleNextVadMonitor(COOLDOWN_AFTER_MISS_MS);
+            if (shouldListen) scheduleNextVadMonitor(COOLDOWN_AFTER_MISS_MS);
         }
+    }
+
+    private void handleIncomingCallSpeechChoice(Bundle results) {
+        incomingCallPromptActive = false;
+        isExecutingCommand = false;
+        ArrayList<String> matches = results != null
+            ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            : null;
+        if (matches == null || matches.isEmpty()) {
+            if (shouldListen) scheduleNextVadMonitor(2500L);
+            return;
+        }
+        String joined = String.join(" ", matches).toLowerCase(Locale.ROOT);
+        if (joined.matches(".*\\b(accept|uthao|utha\\s*lo|pick|answer|receive|haan|yes|ok|le\\s*lo|kar\\s*do)\\b.*")) {
+            boolean ok = RidingCallManager.acceptIncomingCall(this);
+            if (!ok) {
+                speakText("Accept permission missing hai Boss — phone par accept kar lein.");
+            }
+        } else if (joined.matches(".*\\b(decline|reject|kaat|kat|cut|mat\\s*uthao|no|nahi|nah|busy)\\b.*")) {
+            boolean ok = RidingCallManager.declineIncomingCall(this);
+            speakText(ok ? "Call decline kar diya Boss!" : "Decline permission missing hai Boss.");
+        }
+        if (shouldListen) scheduleNextVadMonitor(2500L);
     }
 
     private boolean handleSpeechBundle(Bundle bundle, boolean directCommandMode) {
@@ -440,7 +547,7 @@ public class BackgroundListenService extends Service {
         speakText("Haan Boss?");
         waitUntilTtsDoneAndRun(() -> {
             if (shouldListen && !isDestroyed && mainHandler != null) {
-                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true), 380L);
+                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 380L);
             } else {
                 isExecutingCommand = false;
             }
@@ -547,8 +654,117 @@ public class BackgroundListenService extends Service {
         return true;
     }
 
+    private boolean tryLocalFastMediaControl(String rawCmd) {
+        String lower = rawCmd.toLowerCase(Locale.ROOT).trim();
+        String mediaCmd = null;
+        if (lower.matches(".*\\b(next\\s*(song|track|gaana|mix)?|agla\\s*(song|gaana|track|mix)?|skip\\s*(song|track|this)?|dusra\\s*(song|gaana))\\b.*")) {
+            mediaCmd = "next";
+        } else if (lower.matches(".*\\b(previous\\s*(song|track|gaana)?|pichla\\s*(song|gaana))\\b.*")) {
+            mediaCmd = "previous";
+        } else if (lower.matches(".*\\b(pause|stop)\\s*(music|song|gaana|video)?\\b.*")) {
+            mediaCmd = "pause";
+        } else if (lower.matches(".*\\b(resume|unpause)\\s*(music|song|gaana|video)?\\b.*")) {
+            mediaCmd = "play";
+        }
+        if (mediaCmd == null) return false;
+
+        boolean onlyIfActive = "next".equals(mediaCmd) || "previous".equals(mediaCmd);
+        if (!DeviceActionExecutor.dispatchMediaKey(this, mediaCmd, onlyIfActive)) {
+            // If no media is playing right now for "next", fall through to /api/chat Mix Radio starter
+            return false;
+        }
+
+        final String reply = "next".equals(mediaCmd)
+            ? "Next track laga diya hai, Boss!"
+            : "previous".equals(mediaCmd)
+            ? "Previous track laga diya hai, Boss!"
+            : "pause".equals(mediaCmd)
+            ? "Playback pause kar diya hai, Boss!"
+            : "Playback resume kar diya hai, Boss!";
+
+        if (mainHandler != null) {
+            mainHandler.post(() -> {
+                speakText(reply);
+                waitUntilTtsDoneAndRun(() -> {
+                    isExecutingCommand = false;
+                    if (shouldListen && !isDestroyed) {
+                        scheduleNextVadMonitor(1000L);
+                    }
+                });
+            });
+        } else {
+            isExecutingCommand = false;
+        }
+        return true;
+    }
+
+    private boolean tryLocalFastPhoneCall(String rawCmd) {
+        String lower = rawCmd.toLowerCase(Locale.ROOT).trim();
+        if (!lower.matches(".*\\b(call|dial|phone\\s*lagao|phone\\s*karo)\\b.*")
+                || lower.matches(".*\\b(alarm|reminder)\\b.*")) {
+            return false;
+        }
+        String targetName = lower
+            .replaceAll("\\b(call|another|person|second|dusre|ko|se|dial|phone|lagao|laga|karo|kro|kardo|krdo|please|pls|plz|bhai|yaar|boss|ultron|and|merge|the|conference|bhi|on|me)\\b", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+        if (targetName.length() < 2) return false;
+
+        RidingCallManager.ContactMatch match =
+            RidingCallManager.findContactByNameOrNumber(this, targetName);
+        if (match == null) {
+            boolean hasContacts = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+                == PackageManager.PERMISSION_GRANTED;
+            String errReply = hasContacts
+                ? "Contacts mein " + targetName + " nahi mila Boss."
+                : "Contacts permission chahiye Boss — Riding Mode ke permissions grant kar dein.";
+            if (mainHandler != null) {
+                mainHandler.post(() -> {
+                    speakText(errReply);
+                    waitUntilTtsDoneAndRun(() -> {
+                        isExecutingCommand = false;
+                        if (shouldListen && !isDestroyed) scheduleNextVadMonitor(1000L);
+                    });
+                });
+            }
+            return true;
+        }
+
+        RidingCallManager.CallPlaceResult callRes =
+            RidingCallManager.placeCall(this, match.phoneNumber, match.displayName);
+
+        final String reply;
+        if (callRes.callAlreadyActive) {
+            reply = match.displayName + " ko doosri call dial kar raha hoon Boss — Android auto-merge allow nahi karta, dialer par Merge tap kar dein.";
+        } else if (!callRes.initiated && callRes.intent != null) {
+            postActionFallbackNotification("Call " + match.displayName, callRes.intent);
+            reply = match.displayName + " ko call karne ke liye notification tap karein ya Allow BG Launch ON karein, Boss.";
+        } else {
+            reply = match.displayName + " ko call laga raha hoon, Boss!";
+        }
+
+        if (mainHandler != null) {
+            mainHandler.post(() -> {
+                speakText(reply);
+                waitUntilTtsDoneAndRun(() -> {
+                    isExecutingCommand = false;
+                    if (shouldListen && !isDestroyed) scheduleNextVadMonitor(1200L);
+                });
+            });
+        } else {
+            isExecutingCommand = false;
+        }
+        return true;
+    }
+
     private void executeCommandInBackground(String cmd) {
         isExecutingCommand = true;
+        if (tryLocalFastMediaControl(cmd)) {
+            return;
+        }
+        if (tryLocalFastPhoneCall(cmd)) {
+            return;
+        }
         if (tryLocalFastAppLaunch(cmd)) {
             return;
         }
@@ -576,6 +792,7 @@ public class BackgroundListenService extends Service {
                 payload.put("message", cmd);
                 payload.put("voiceGender", voiceGender);
                 payload.put("timeZone", TimeZone.getDefault().getID());
+                payload.put("ridingMode", AlarmStore.isRidingModeActive(this));
 
                 byte[] bodyBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
                 try (OutputStream os = conn.getOutputStream()) {
