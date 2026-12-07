@@ -543,7 +543,7 @@ function wantsDeviceAction(text: string): boolean {
       lower
     );
   const hasAppOrSiteWord =
-    /\b(website|web\s*site|site|web\s*page|url|link|app|youtube|youutbe|youtbe|utube|yt|yt\s*music|youtube\s*music|revanced|re\s*vanced|rvx|spotify|spotfy|instagram|insta|whatsapp|chrome|brave|gmail|maps|google\s*maps|google|github|linkedin|twitter|netflix|hotstar|jiohotstar|flipkart|amazon|telegram|gpay|google\s*pay|phonepe|paytm|jiosaavn|saavn|wynk|gaana|vlc|mx\s*player|discord|reddit|chatgpt|camera|settings|technowiz)\b/i.test(
+    /\b(website|web\s*site|site|web\s*page|url|link|app|youtube|youutbe|youtbe|utube|yt|yt\s*music|youtube\s*music|revanced|re\s*vanced|rvx|spotify|spotfy|instagram|insta|whatsapp|what'?s\s*app|chrome|brave|gmail|maps|google\s*maps|google|github|linkedin|twitter|netflix|hotstar|jiohotstar|flipkart|amazon|telegram|gpay|google\s*pay|phonepe|paytm|jiosaavn|saavn|wynk|gaana|vlc|mx\s*player|discord|reddit|chatgpt|camera|settings|technowiz)\b/i.test(
       lower
     );
   const isCustomAppOpen =

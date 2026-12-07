@@ -46,6 +46,7 @@ import org.json.JSONObject;
 public class BackgroundListenService extends Service {
     public static final String ACTION_START_LISTEN = "com.ultron.assistant.ACTION_START_BG_LISTEN";
     public static final String ACTION_STOP_LISTEN = "com.ultron.assistant.ACTION_STOP_BG_LISTEN";
+    public static final String ACTION_LISTEN_NOW = "com.ultron.assistant.ACTION_BG_LISTEN_NOW";
     public static final String EXTRA_BG_COMMAND = "ultron_bg_voice_command";
     public static final String EXTRA_VOICE_GENDER = "voiceGender";
     public static final String EXTRA_SPEECH_LANG = "speechLang";
@@ -56,11 +57,11 @@ public class BackgroundListenService extends Service {
     private static final int ACTION_NOTIF_ID = 44105;
     private static final String CHAT_ENDPOINT = "https://ultron-seven-beta.vercel.app/api/chat";
 
-    // High-threshold silent PCM VAD so room ambient sound / TV / fan never trigger Google mic chimes
+    // Strict sustained-voice PCM VAD + noise backoff so ambient sound never spam-triggers Google mic chimes
     private static final int SAMPLE_RATE = 16000;
-    private static final int VAD_RMS_THRESHOLD = 2200;
-    private static final int VAD_REQUIRED_CONSECUTIVE_FRAMES = 4;
-    private static final long COOLDOWN_AFTER_MISS_MS = 4800L;
+    private static final int VAD_RMS_THRESHOLD = 3000;
+    private static final int VAD_REQUIRED_CONSECUTIVE_FRAMES = 6;
+    private static final long COOLDOWN_AFTER_MISS_MS = 8000L;
 
     private static final Pattern WAKE_PATTERN = Pattern.compile(
         "(?iu)^(?:.*?\\b)?(?:hey\\s+|ok\\s+|okay\\s+|hi\\s+|hello\\s+|yo\\s+|sun\\s+|suno\\s+|bhai\\s+)?(?:ultron|ultorn|altron|electron|अल्ट्रॉन|अल्त्रों)\\b[,:\\s]*(.*)$"
@@ -75,6 +76,7 @@ public class BackgroundListenService extends Service {
     private volatile boolean isDestroyed = false;
     private volatile boolean vadRunning = false;
     private volatile boolean isExecutingCommand = false;
+    private int consecutiveMisses = 0;
     private Thread vadThread;
     private long lastWakeAtMs = 0L;
     private String voiceGender = "male";
@@ -101,6 +103,18 @@ public class BackgroundListenService extends Service {
         if (intent != null && ACTION_STOP_LISTEN.equals(intent.getAction())) {
             stopSelfCleanly();
             return START_NOT_STICKY;
+        }
+
+        if (intent != null && ACTION_LISTEN_NOW.equals(intent.getAction())) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    == PackageManager.PERMISSION_GRANTED) {
+                shouldListen = true;
+                stopVadMonitor();
+                destroyRecognizer();
+                isExecutingCommand = true;
+                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true), 150L);
+            }
+            return START_STICKY;
         }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -153,6 +167,7 @@ public class BackgroundListenService extends Service {
             if (tts != null && tts.isSpeaking()) return true;
             AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
             if (am == null) return false;
+            if (am.isMusicActive()) return true;
             int mode = am.getMode();
             return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION;
         } catch (Exception ignored) {
@@ -221,9 +236,8 @@ public class BackgroundListenService extends Service {
                 }
                 if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
                     vadRunning = false;
-                    if (mainHandler != null && shouldListen && !isDestroyed) {
-                        mainHandler.postDelayed(() -> startSpeechRecognitionOnce(false), 1800L);
-                    }
+                    // Hardware mic is busy in another app; retry quiet VAD later instead of chiming SpeechRecognizer
+                    scheduleNextVadMonitor(4000L);
                     return;
                 }
 
@@ -308,30 +322,53 @@ public class BackgroundListenService extends Service {
                 @Override
                 public void onError(int error) {
                     destroyRecognizer();
-                    isExecutingCommand = false;
-                    if (!shouldListen || isDestroyed) return;
+                    if (!shouldListen || isDestroyed) {
+                        isExecutingCommand = false;
+                        return;
+                    }
                     if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        isExecutingCommand = false;
                         stopSelfCleanly();
                         return;
                     }
-                    scheduleNextVadMonitor(COOLDOWN_AFTER_MISS_MS);
+                    if (directCommandMode) {
+                        if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                                || error == SpeechRecognizer.ERROR_AUDIO) {
+                            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true), 600L);
+                            return;
+                        }
+                        speakText("Awaaz clear nahi aayi Boss, dobara Hey Ultron boliyega.");
+                        isExecutingCommand = false;
+                        scheduleNextVadMonitor(3500L);
+                        return;
+                    }
+                    isExecutingCommand = false;
+                    consecutiveMisses = Math.min(4, consecutiveMisses + 1);
+                    long backoffMs = COOLDOWN_AFTER_MISS_MS + (consecutiveMisses * 2500L);
+                    scheduleNextVadMonitor(backoffMs);
                 }
 
                 @Override
                 public void onResults(Bundle results) {
-                    boolean handled = handleSpeechBundle(results, true, directCommandMode);
+                    boolean handled = handleSpeechBundle(results, directCommandMode);
                     destroyRecognizer();
                     if (!handled) {
+                        if (directCommandMode) {
+                            speakText("Command samajh nahi aaya Boss, dobara bol dijiye.");
+                            isExecutingCommand = false;
+                            scheduleNextVadMonitor(3500L);
+                            return;
+                        }
                         isExecutingCommand = false;
-                        scheduleNextVadMonitor(COOLDOWN_AFTER_MISS_MS);
+                        consecutiveMisses = Math.min(4, consecutiveMisses + 1);
+                        long backoffMs = COOLDOWN_AFTER_MISS_MS + (consecutiveMisses * 2500L);
+                        scheduleNextVadMonitor(backoffMs);
                     }
                 }
 
                 @Override
                 public void onPartialResults(Bundle partialResults) {
-                    if (!directCommandMode) {
-                        handleSpeechBundle(partialResults, false, false);
-                    }
+                    // Wait for final onResults so "Hey Ultron open WhatsApp" never gets truncated mid-sentence
                 }
 
                 @Override public void onEvent(int eventType, Bundle params) {}
@@ -340,10 +377,11 @@ public class BackgroundListenService extends Service {
             Intent recIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLang);
-            recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, !directCommandMode);
-            recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 2);
-            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, directCommandMode ? 3200L : 2200L);
-            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 2200L : 2600L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+            recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, directCommandMode ? 5500L : 2800L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 3000L : 2600L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 2600L : 2200L);
             recognizer.startListening(recIntent);
         } catch (Exception e) {
             destroyRecognizer();
@@ -352,7 +390,7 @@ public class BackgroundListenService extends Service {
         }
     }
 
-    private boolean handleSpeechBundle(Bundle bundle, boolean isFinal, boolean directCommandMode) {
+    private boolean handleSpeechBundle(Bundle bundle, boolean directCommandMode) {
         if (bundle == null || !shouldListen) return false;
         ArrayList<String> matches = bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
         if (matches == null || matches.isEmpty()) return false;
@@ -364,6 +402,7 @@ public class BackgroundListenService extends Service {
             if (m.matches() && m.group(1) != null && !m.group(1).trim().isEmpty()) {
                 cmd = m.group(1).trim();
             }
+            consecutiveMisses = 0;
             executeCommandInBackground(cmd);
             return true;
         }
@@ -375,13 +414,11 @@ public class BackgroundListenService extends Service {
 
             String tail = m.group(1) != null ? m.group(1).trim() : "";
             long now = System.currentTimeMillis();
-            if (!isFinal && tail.isEmpty()) {
-                continue;
-            }
             if (now - lastWakeAtMs < 3500L) {
                 return true;
             }
             lastWakeAtMs = now;
+            consecutiveMisses = 0;
             onWakeDetected(tail);
             return true;
         }
@@ -399,11 +436,11 @@ public class BackgroundListenService extends Service {
             return;
         }
 
-        // Boss only said "Hey Ultron" — acknowledge briefly then capture the follow-up command directly
+        // Boss only said "Hey Ultron" — acknowledge briefly then allow audio HAL to settle before capturing command
         speakText("Haan Boss?");
         waitUntilTtsDoneAndRun(() -> {
-            if (shouldListen && !isDestroyed) {
-                startSpeechRecognitionOnce(true);
+            if (shouldListen && !isDestroyed && mainHandler != null) {
+                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true), 380L);
             } else {
                 isExecutingCommand = false;
             }
@@ -440,8 +477,81 @@ public class BackgroundListenService extends Service {
         mainHandler.postDelayed(check, 350L);
     }
 
+    private boolean tryLocalFastAppLaunch(String rawCmd) {
+        String lower = rawCmd.toLowerCase(Locale.ROOT).trim();
+        if (!lower.matches(".*\\b(open|khol|kholo|kholke|launch|start)\\b.*")) {
+            return false;
+        }
+        if (lower.matches(".*\\b(play|song|music|gaana|gana|search|alarm|reminder|website|playlist|feed|history)\\b.*")
+                || lower.contains(".") || lower.contains("?")) {
+            return false;
+        }
+
+        String candidate = lower
+            .replaceAll("\\b(open|the|app|please|pls|plz|karo|kro|kardo|krdo|kar|do|kholo|khol|kholke|launch|start|bhai|yaar|boss|ultron)\\b", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+        // Voice STT often hears "what's app" or "whatapp" for WhatsApp
+        if ("what's app".equals(candidate) || "whats app".equals(candidate)) {
+            candidate = "whatsapp";
+        }
+        if (candidate.isEmpty()) return false;
+
+        boolean isSpecial = "settings".equals(candidate) || "camera".equals(candidate);
+        String resolvedPkg = isSpecial ? candidate : DeviceActionExecutor.resolvePackageName(this, candidate);
+        if (resolvedPkg == null) return false;
+
+        final String appLabel = candidate;
+        final String pkg = resolvedPkg;
+        String reply = ("female".equals(voiceGender)
+            ? appLabel + " open kar rahi hoon, Boss!"
+            : appLabel + " open kar raha hoon, Boss!");
+
+        try {
+            JSONObject logEntry = new JSONObject();
+            logEntry.put("userText", rawCmd);
+            logEntry.put("replyText", reply);
+            JSONObject act = new JSONObject();
+            act.put("actionType", "open_app");
+            act.put("targetName", appLabel);
+            act.put("appHint", appLabel);
+            logEntry.put("deviceAction", act);
+            logEntry.put("timestamp", System.currentTimeMillis());
+            AlarmStore.appendPendingBgHistory(this, logEntry);
+        } catch (Exception ignored) {}
+
+        if (mainHandler != null) {
+            mainHandler.post(() -> {
+                boolean hasOverlay =
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this);
+                DeviceActionExecutor.ActionResult res =
+                    DeviceActionExecutor.launchApp(this, pkg, "");
+                if (!res.opened || !hasOverlay) {
+                    if (res.fallbackIntent != null) {
+                        postActionFallbackNotification(appLabel, res.fallbackIntent);
+                    }
+                    speakText(hasOverlay ? reply : "Allow BG Launch permission chahiye Boss — notification tap karke " + appLabel + " kholein!");
+                } else {
+                    speakText(reply);
+                }
+                waitUntilTtsDoneAndRun(() -> {
+                    isExecutingCommand = false;
+                    if (shouldListen && !isDestroyed) {
+                        scheduleNextVadMonitor(1200L);
+                    }
+                });
+            });
+        } else {
+            isExecutingCommand = false;
+        }
+        return true;
+    }
+
     private void executeCommandInBackground(String cmd) {
         isExecutingCommand = true;
+        if (tryLocalFastAppLaunch(cmd)) {
+            return;
+        }
         if (networkExecutor == null || networkExecutor.isShutdown()) {
             networkExecutor = Executors.newSingleThreadExecutor();
         }
@@ -657,13 +767,23 @@ public class BackgroundListenService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
+        Intent speakIntent = new Intent(this, BackgroundListenService.class);
+        speakIntent.setAction(ACTION_LISTEN_NOW);
+        PendingIntent speakPi = PendingIntent.getService(
+            this,
+            2,
+            speakIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
         return new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("ULTRON Silent Ear Active")
-            .setContentText("Listening quietly for \"Hey Ultron\" in background")
+            .setContentText("Say \"Hey Ultron\" or tap Speak Command")
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(contentPi)
+            .addAction(android.R.drawable.ic_btn_speak_now, "Speak Command", speakPi)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Mic", stopPi)
             .build();
     }

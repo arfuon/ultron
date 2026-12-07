@@ -168,11 +168,16 @@ public final class DeviceActionExecutor {
     public static String resolvePackageName(Context ctx, String appHint) {
         if (appHint == null || appHint.trim().isEmpty()) return null;
         String clean = appHint.trim().toLowerCase(Locale.ROOT);
-        String compact = clean.replaceAll("\\s+", "");
+        String compact = clean.replaceAll("[\\s'\\-_]+", "");
         PackageManager pm = ctx.getPackageManager();
 
         if (clean.contains(".") && isLaunchable(pm, clean)) {
             return clean;
+        }
+
+        // Handle voice STT variants like "what's app" / "whats app"
+        if ("whatsapp".equals(compact)) {
+            if (isLaunchable(pm, "com.whatsapp")) return "com.whatsapp";
         }
 
         // YouTube Music & ReVanced Music
