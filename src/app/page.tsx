@@ -52,10 +52,13 @@ import {
 } from "@/lib/memory";
 import {
   consumePendingNativeBgCommand,
+  consumePendingNativeBgHistory,
   consumePendingNativeLaunchAction,
   executeDeviceAction,
   getNativeBackgroundListenActive,
+  hasNativeOverlayPermission,
   isAndroidApkRuntime,
+  openNativeOverlaySettings,
   startGoogleOAuthLogin,
   startNativeBackgroundListen,
   stopNativeBackgroundListen,
@@ -110,6 +113,7 @@ export default function UltronHomePage() {
   const [keepAwake, setKeepAwake] = useState(false);
   const [androidRuntime, setAndroidRuntime] = useState(false);
   const [bgListenActive, setBgListenActive] = useState(false);
+  const [bgOverlayGranted, setBgOverlayGranted] = useState(true);
   const [pendingAttachments, setPendingAttachments] = useState<
     ChatAttachment[]
   >([]);
@@ -154,6 +158,7 @@ export default function UltronHomePage() {
   >(() => {});
 
   useEffect(() => {
+    let removeVisListener: (() => void) | null = null;
     queueMicrotask(() => {
       setMessages(loadChatHistory());
       setMemories(loadMemories());
@@ -169,9 +174,61 @@ export default function UltronHomePage() {
         setWakeWordEnabled(false);
       }
       if (isApk) {
-        void getNativeBackgroundListenActive().then((active) => {
+        const syncBgState = async () => {
+          const [active, overlayOk, bgLogs] = await Promise.all([
+            getNativeBackgroundListenActive(),
+            hasNativeOverlayPermission(),
+            consumePendingNativeBgHistory(),
+          ]);
           setBgListenActive(active);
-        });
+          if (active) setWakeWordEnabled(false);
+          setBgOverlayGranted(overlayOk);
+          if (bgLogs.length > 0) {
+            const addedMsgs: ChatMessage[] = [];
+            for (const item of bgLogs) {
+              const tsIso = item.timestamp
+                ? new Date(item.timestamp).toISOString()
+                : new Date().toISOString();
+              if (item.userText) {
+                addedMsgs.push({
+                  id: createMemoryId(),
+                  role: "user",
+                  text: item.userText,
+                  timestamp: tsIso,
+                });
+              }
+              if (item.replyText) {
+                addedMsgs.push({
+                  id: createMemoryId(),
+                  role: "assistant",
+                  text: item.replyText,
+                  timestamp: tsIso,
+                  deviceAction: item.deviceAction || null,
+                  reminderAction: item.reminderAction || null,
+                });
+              }
+              if (item.reminderAction) {
+                upsertReminder(item.reminderAction);
+              }
+            }
+            if (addedMsgs.length > 0) {
+              setMessages((prev) => {
+                const next = [...prev, ...addedMsgs];
+                saveChatHistory(next);
+                return next;
+              });
+            }
+          }
+        };
+        void syncBgState();
+        const onVisChange = () => {
+          if (document.visibilityState === "visible") {
+            void syncBgState();
+          }
+        };
+        document.addEventListener("visibilitychange", onVisChange);
+        removeVisListener = () =>
+          document.removeEventListener("visibilitychange", onVisChange);
         void consumePendingNativeBgCommand().then((cmd) => {
           if (cmd === null) return;
           if (cmd.trim()) {
@@ -252,6 +309,7 @@ export default function UltronHomePage() {
     window.addEventListener("ultron-reminder-fired", onReminderFired);
     window.addEventListener("ultron-call-active", onCallActive);
     return () => {
+      removeVisListener?.();
       window.removeEventListener("ultron-bg-voice-command", onBgVoiceCommand);
       window.removeEventListener("ultron-quick-listen", onQuickListen);
       window.removeEventListener("ultron-reminder-fired", onReminderFired);
@@ -833,6 +891,7 @@ export default function UltronHomePage() {
 
   const wakeShouldRun =
     wakeWordEnabled &&
+    !bgListenActive &&
     secureContextOk &&
     !meetingActive &&
     !callModalOpen &&
@@ -1560,6 +1619,11 @@ export default function UltronHomePage() {
             onClick={() => {
               setWakeWordEnabled((prev) => {
                 const next = !prev;
+                if (next && bgListenActive) {
+                  void stopNativeBackgroundListen().then((stillOn) =>
+                    setBgListenActive(stillOn)
+                  );
+                }
                 if (!next && coreState === "wake_listening") {
                   setCoreState("idle");
                 }
@@ -1567,6 +1631,11 @@ export default function UltronHomePage() {
               });
             }}
             disabled={!speechSupported || meetingActive}
+            title={
+              androidRuntime
+                ? "Foreground WebView wake word (keep OFF when BG MIC is ON to avoid mic beep)"
+                : "Hands-free 'Hey Ultron' wake phrase"
+            }
             className={`px-3 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1.5 ${
               wakeWordEnabled
                 ? "border-[#00e5ff]/60 bg-[#00e5ff]/15 text-cyan-200 shadow-[0_0_12px_rgba(0,229,255,0.25)]"
@@ -1617,6 +1686,23 @@ export default function UltronHomePage() {
             >
               <Mic className="w-3 h-3" />
               BG MIC: {bgListenActive ? "ON" : "OFF"}
+            </button>
+          )}
+
+          {androidRuntime && bgListenActive && !bgOverlayGranted && (
+            <button
+              type="button"
+              onClick={() => {
+                void openNativeOverlaySettings().then((st) => {
+                  if (st && typeof st.overlay === "boolean") {
+                    setBgOverlayGranted(st.overlay);
+                  }
+                });
+              }}
+              title="Allow Display Over Other Apps so ULTRON can open YouTube ReVanced / apps directly from background"
+              className="px-2.5 py-1.5 rounded-full border border-amber-500/60 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 transition cursor-pointer"
+            >
+              ALLOW BG LAUNCH
             </button>
           )}
 

@@ -3,17 +3,14 @@ package com.ultron.assistant;
 import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationManager;
-import android.app.SearchManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
 import android.database.Cursor;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
-import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import androidx.activity.result.ActivityResult;
@@ -27,11 +24,8 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import org.json.JSONObject;
 
@@ -325,211 +319,53 @@ public class UltronAlarmPlugin extends Plugin {
         call.resolve(buildPermissionStatus());
     }
 
-    private static final Map<String, String> KNOWN_PACKAGES = new HashMap<>();
-    static {
-        KNOWN_PACKAGES.put("youtube", "com.google.android.youtube");
-        KNOWN_PACKAGES.put("yt", "com.google.android.youtube");
-        KNOWN_PACKAGES.put("youtube music", "com.google.android.apps.youtube.music");
-        KNOWN_PACKAGES.put("yt music", "com.google.android.apps.youtube.music");
-        KNOWN_PACKAGES.put("spotify", "com.spotify.music");
-        KNOWN_PACKAGES.put("whatsapp", "com.whatsapp");
-        KNOWN_PACKAGES.put("instagram", "com.instagram.android");
-        KNOWN_PACKAGES.put("insta", "com.instagram.android");
-        KNOWN_PACKAGES.put("chrome", "com.android.chrome");
-        KNOWN_PACKAGES.put("gmail", "com.google.android.gm");
-        KNOWN_PACKAGES.put("maps", "com.google.android.apps.maps");
-        KNOWN_PACKAGES.put("google maps", "com.google.android.apps.maps");
-        KNOWN_PACKAGES.put("jiosaavn", "com.jio.media.jiobeats");
-        KNOWN_PACKAGES.put("saavn", "com.jio.media.jiobeats");
-        KNOWN_PACKAGES.put("wynk", "com.bsbportal.music");
-        KNOWN_PACKAGES.put("gaana", "com.gaana");
-        KNOWN_PACKAGES.put("amazon music", "com.amazon.mp3");
-        KNOWN_PACKAGES.put("apple music", "com.apple.android.music");
-        KNOWN_PACKAGES.put("telegram", "org.telegram.messenger");
-        KNOWN_PACKAGES.put("gpay", "com.google.android.apps.nbu.paisa.user");
-        KNOWN_PACKAGES.put("google pay", "com.google.android.apps.nbu.paisa.user");
-        KNOWN_PACKAGES.put("phonepe", "com.phonepe.app");
-        KNOWN_PACKAGES.put("paytm", "net.one97.paytm");
-        KNOWN_PACKAGES.put("flipkart", "com.flipkart.android");
-        KNOWN_PACKAGES.put("amazon", "in.amazon.mShop.android.shopping");
-    }
-
-    private String resolvePackageName(Context ctx, String appHint) {
-        if (appHint == null || appHint.trim().isEmpty()) return null;
-        String clean = appHint.trim().toLowerCase(Locale.ROOT);
-        PackageManager pm = ctx.getPackageManager();
-
-        if (clean.contains(".") && pm.getLaunchIntentForPackage(clean) != null) {
-            return clean;
-        }
-
-        String known = KNOWN_PACKAGES.get(clean);
-        if (known != null && pm.getLaunchIntentForPackage(known) != null) {
-            return known;
-        }
-
-        // Fallback: scan installed launchable app labels
-        Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
-        mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> apps = pm.queryIntentActivities(mainIntent, 0);
-        String bestPkg = null;
-        for (ResolveInfo info : apps) {
-            CharSequence cs = info.loadLabel(pm);
-            if (cs == null) continue;
-            String label = cs.toString().toLowerCase(Locale.ROOT).trim();
-            if (label.equals(clean)) {
-                return info.activityInfo.packageName;
-            }
-            if (bestPkg == null && (label.contains(clean) || clean.contains(label))) {
-                bestPkg = info.activityInfo.packageName;
-            }
-        }
-        return bestPkg;
-    }
-
     @PluginMethod
     public void launchApp(PluginCall call) {
-        Context ctx = getContext();
         String appName = call.getString("appName", "");
         String fallbackUrl = call.getString("fallbackUrl", "");
-        String clean = appName != null ? appName.trim().toLowerCase(Locale.ROOT) : "";
+        DeviceActionExecutor.ActionResult res =
+            DeviceActionExecutor.launchApp(getContext(), appName, fallbackUrl);
         JSObject ret = new JSObject();
-
-        try {
-            if ("settings".equals(clean)) {
-                Intent stIntent = new Intent(Settings.ACTION_SETTINGS);
-                stIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(stIntent);
-                ret.put("opened", true);
-                call.resolve(ret);
-                return;
-            }
-            if ("camera".equals(clean)) {
-                Intent camIntent = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
-                camIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(camIntent);
-                ret.put("opened", true);
-                call.resolve(ret);
-                return;
-            }
-
-            String pkg = resolvePackageName(ctx, clean);
-            if (pkg != null) {
-                Intent launchIntent = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
-                if (launchIntent != null) {
-                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(launchIntent);
-                    ret.put("opened", true);
-                    ret.put("packageName", pkg);
-                    call.resolve(ret);
-                    return;
-                }
-            }
-
-            if (fallbackUrl != null && !fallbackUrl.isEmpty()) {
-                Intent webIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl));
-                webIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(webIntent);
-                ret.put("opened", true);
-                ret.put("usedFallbackUrl", true);
-                call.resolve(ret);
-                return;
-            }
-        } catch (Exception ignored) {}
-
-        ret.put("opened", false);
+        ret.put("opened", res.opened);
+        if (res.packageName != null && !res.packageName.isEmpty()) {
+            ret.put("packageName", res.packageName);
+        }
+        if (res.usedFallbackUrl) {
+            ret.put("usedFallbackUrl", true);
+        }
         call.resolve(ret);
     }
 
     @PluginMethod
     public void playMedia(PluginCall call) {
-        Context ctx = getContext();
         String query = call.getString("query", "");
         String appName = call.getString("appName", "");
         String fallbackUrl = call.getString("fallbackUrl", "");
+        DeviceActionExecutor.ActionResult res =
+            DeviceActionExecutor.playMedia(getContext(), query, appName, fallbackUrl);
         JSObject ret = new JSObject();
-
-        String cleanQuery = query != null ? query.trim() : "";
-        String pkg = resolvePackageName(ctx, appName);
-
-        try {
-            if ("com.google.android.youtube".equals(pkg) && !cleanQuery.isEmpty()) {
-                Intent ytIntent = new Intent(Intent.ACTION_SEARCH);
-                ytIntent.setPackage(pkg);
-                ytIntent.putExtra(SearchManager.QUERY, cleanQuery);
-                ytIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(ytIntent);
-                ret.put("opened", true);
-                ret.put("packageName", pkg);
-                call.resolve(ret);
-                return;
-            }
-
-            if (!cleanQuery.isEmpty()) {
-                Intent mediaIntent = new Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH);
-                mediaIntent.putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*");
-                mediaIntent.putExtra(SearchManager.QUERY, cleanQuery);
-                if (pkg != null) {
-                    mediaIntent.setPackage(pkg);
-                }
-                mediaIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (mediaIntent.resolveActivity(ctx.getPackageManager()) != null) {
-                    ctx.startActivity(mediaIntent);
-                    ret.put("opened", true);
-                    ret.put("packageName", pkg != null ? pkg : "");
-                    call.resolve(ret);
-                    return;
-                }
-            }
-
-            if (pkg != null) {
-                Intent launchIntent = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
-                if (launchIntent != null) {
-                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(launchIntent);
-                    ret.put("opened", true);
-                    ret.put("packageName", pkg);
-                    call.resolve(ret);
-                    return;
-                }
-            }
-
-            if (fallbackUrl != null && !fallbackUrl.isEmpty()) {
-                Intent webIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl));
-                webIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(webIntent);
-                ret.put("opened", true);
-                ret.put("usedFallbackUrl", true);
-                call.resolve(ret);
-                return;
-            }
-        } catch (Exception ignored) {}
-
-        ret.put("opened", false);
+        ret.put("opened", res.opened);
+        if (res.packageName != null && !res.packageName.isEmpty()) {
+            ret.put("packageName", res.packageName);
+        }
+        if (res.usedFallbackUrl) {
+            ret.put("usedFallbackUrl", true);
+        }
         call.resolve(ret);
     }
 
     @PluginMethod
     public void openExternalUrl(PluginCall call) {
         String url = call.getString("url", "");
-        if (url == null || url.isEmpty()) {
-            JSObject ret = new JSObject();
-            ret.put("opened", false);
-            call.resolve(ret);
-            return;
+        String appName = call.getString("appName", "");
+        DeviceActionExecutor.ActionResult res =
+            DeviceActionExecutor.openUrl(getContext(), url, appName);
+        JSObject ret = new JSObject();
+        ret.put("opened", res.opened);
+        if (res.packageName != null && !res.packageName.isEmpty()) {
+            ret.put("packageName", res.packageName);
         }
-        try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
-            JSObject ret = new JSObject();
-            ret.put("opened", true);
-            call.resolve(ret);
-        } catch (Exception e) {
-            JSObject ret = new JSObject();
-            ret.put("opened", false);
-            call.resolve(ret);
-        }
+        call.resolve(ret);
     }
 
     @PluginMethod
@@ -620,6 +456,30 @@ public class UltronAlarmPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void consumePendingBgHistory(PluginCall call) {
+        String historyJson = AlarmStore.consumePendingBgHistory(getContext());
+        JSObject ret = new JSObject();
+        ret.put("historyJson", historyJson);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openOverlaySettings(PluginCall call) {
+        Context ctx = getContext();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) {
+            try {
+                Intent intent = new Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + ctx.getPackageName())
+                );
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+            } catch (Exception ignored) {}
+        }
+        call.resolve(buildPermissionStatus());
+    }
+
     private JSObject buildPermissionStatus() {
         Context ctx = getContext();
         boolean mic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
@@ -639,11 +499,17 @@ public class UltronAlarmPlugin extends Plugin {
             fullScreen = nm != null && nm.canUseFullScreenIntent();
         }
 
+        boolean overlay = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            overlay = Settings.canDrawOverlays(ctx);
+        }
+
         JSObject status = new JSObject();
         status.put("notifications", notifs);
         status.put("exactAlarm", exactAlarm);
         status.put("microphone", mic);
         status.put("fullScreenIntent", fullScreen);
+        status.put("overlay", overlay);
         return status;
     }
 }

@@ -7,6 +7,7 @@ export interface NativePermissionStatus {
   exactAlarm: boolean;
   microphone: boolean;
   fullScreenIntent: boolean;
+  overlay?: boolean;
 }
 
 export interface NativeRingtoneSettings {
@@ -49,7 +50,10 @@ interface UltronAlarmPlugin {
   pickCustomAudio(): Promise<NativeRingtoneSettings>;
   checkPermissions(): Promise<NativePermissionStatus>;
   requestPermissions(): Promise<NativePermissionStatus>;
-  openExternalUrl(options: { url: string }): Promise<{ opened: boolean }>;
+  openExternalUrl(options: {
+    url: string;
+    appName?: string;
+  }): Promise<{ opened: boolean; packageName?: string }>;
   launchApp?: (options: {
     appName: string;
     fallbackUrl?: string;
@@ -69,6 +73,8 @@ interface UltronAlarmPlugin {
   getBackgroundListenStatus(): Promise<{ active: boolean }>;
   consumePendingBgCommand(): Promise<{ command?: string | null }>;
   consumePendingLaunchAction(): Promise<{ action?: string | null }>;
+  consumePendingBgHistory?: () => Promise<{ historyJson?: string | null }>;
+  openOverlaySettings?: () => Promise<NativePermissionStatus>;
 }
 
 interface CapacitorWindow extends Window {
@@ -249,6 +255,50 @@ export async function consumePendingNativeLaunchAction(): Promise<string | null>
   }
 }
 
+export interface PendingNativeBgHistoryItem {
+  userText: string;
+  replyText: string;
+  deviceAction?: DeviceActionSpec | null;
+  reminderAction?: ReminderItem | null;
+  timestamp?: number;
+}
+
+export async function consumePendingNativeBgHistory(): Promise<
+  PendingNativeBgHistoryItem[]
+> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.consumePendingBgHistory) return [];
+  try {
+    const res = await plugin.consumePendingBgHistory();
+    if (!res?.historyJson) return [];
+    const parsed = JSON.parse(res.historyJson);
+    return Array.isArray(parsed) ? (parsed as PendingNativeBgHistoryItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function openNativeOverlaySettings(): Promise<NativePermissionStatus | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.openOverlaySettings) return null;
+  try {
+    return await plugin.openOverlaySettings();
+  } catch {
+    return null;
+  }
+}
+
+export async function hasNativeOverlayPermission(): Promise<boolean> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.checkPermissions) return true;
+  try {
+    const res = await plugin.checkPermissions();
+    return res?.overlay !== false;
+  } catch {
+    return true;
+  }
+}
+
 export async function startGoogleOAuthLogin(relativeLoginPath: string): Promise<void> {
   if (typeof window === "undefined") return;
   const plugin = getUltronAlarmPlugin();
@@ -418,6 +468,12 @@ export function resolveDeviceActionUrl(action: DeviceActionSpec): string {
   const mapped = KNOWN_WEB_URLS[appLower];
   if (mapped) return mapped;
 
+  if (appLower.includes("revanced") || appLower.includes("rvx")) {
+    return appLower.includes("music")
+      ? "https://music.youtube.com/"
+      : "https://www.youtube.com/";
+  }
+
   const domainGuess = normalizeHttpUrl(action.targetName);
   if (domainGuess) return domainGuess;
 
@@ -455,7 +511,10 @@ export async function executeDeviceAction(
           /(?:watch\?v=|list=|youtu\.be\/)/i.test(resolvedUrl) &&
           plugin.openExternalUrl
         ) {
-          const res = await plugin.openExternalUrl({ url: resolvedUrl });
+          const res = await plugin.openExternalUrl({
+            url: resolvedUrl,
+            appName: action.appHint || "youtube",
+          });
           if (res?.opened) {
             return { executed: true, resolvedUrl };
           }
@@ -472,7 +531,10 @@ export async function executeDeviceAction(
         };
       }
       if (plugin.openExternalUrl) {
-        const res = await plugin.openExternalUrl({ url: resolvedUrl });
+        const res = await plugin.openExternalUrl({
+          url: resolvedUrl,
+          appName: action.appHint || action.targetName,
+        });
         return {
           executed: Boolean(res?.opened),
           resolvedUrl,

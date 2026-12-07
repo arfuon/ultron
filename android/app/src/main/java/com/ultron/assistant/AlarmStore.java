@@ -19,6 +19,7 @@ public final class AlarmStore {
     private static final String KEY_BG_LISTEN_ACTIVE = "bg_listen_active";
     private static final String KEY_PENDING_BG_COMMAND = "pending_bg_command";
     private static final String KEY_PENDING_LAUNCH_ACTION = "pending_launch_action";
+    private static final String KEY_PENDING_BG_HISTORY = "pending_bg_history_json";
 
     public static final String RINGTONE_MODE_PHONE = "phone";
     public static final String RINGTONE_MODE_ULTRON = "ultron";
@@ -180,5 +181,27 @@ public final class AlarmStore {
             p.edit().remove(KEY_PENDING_LAUNCH_ACTION).apply();
         }
         return val;
+    }
+
+    public static synchronized void appendPendingBgHistory(Context context, JSONObject entry) {
+        if (entry == null) return;
+        SharedPreferences p = prefs(context);
+        String raw = p.getString(KEY_PENDING_BG_HISTORY, "[]");
+        try {
+            JSONArray arr = new JSONArray(raw);
+            arr.put(entry);
+            while (arr.length() > 15) {
+                arr.remove(0);
+            }
+            p.edit().putString(KEY_PENDING_BG_HISTORY, arr.toString()).apply();
+        } catch (JSONException ignored) {}
+    }
+
+    public static synchronized String consumePendingBgHistory(Context context) {
+        SharedPreferences p = prefs(context);
+        if (!p.contains(KEY_PENDING_BG_HISTORY)) return "[]";
+        String val = p.getString(KEY_PENDING_BG_HISTORY, "[]");
+        p.edit().remove(KEY_PENDING_BG_HISTORY).apply();
+        return val != null ? val : "[]";
     }
 }

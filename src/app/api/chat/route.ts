@@ -523,7 +523,7 @@ function wantsDeviceAction(text: string): boolean {
       lower
     );
   const hasMusicNoun =
-    /\b(music|song|songs|gaana|gaane|gana|track|tracks|playlist|playlists|feed|lofi|lo-fi|bhajan|rap|beats?|audio|spotify|spotfy|yt\s*music|youtube\s*music|jiosaavn|saavn|wynk|apple\s*music|amazon\s*music|youtube|youutbe|youtbe|utube)\b/i.test(
+    /\b(music|song|songs|gaana|gaane|gana|track|tracks|playlist|playlists|feed|lofi|lo-fi|bhajan|rap|beats?|audio|spotify|spotfy|yt\s*music|youtube\s*music|revanced|re\s*vanced|rvx|jiosaavn|saavn|wynk|apple\s*music|amazon\s*music|youtube|youutbe|youtbe|utube)\b/i.test(
       lower
     );
   if (hasMusicPlayVerb && hasMusicNoun) return true;
@@ -543,18 +543,24 @@ function wantsDeviceAction(text: string): boolean {
       lower
     );
   const hasAppOrSiteWord =
-    /\b(website|web\s*site|site|web\s*page|url|link|app|youtube|youutbe|youtbe|utube|yt|yt\s*music|youtube\s*music|spotify|spotfy|instagram|insta|whatsapp|chrome|gmail|maps|google\s*maps|google|github|linkedin|twitter|netflix|hotstar|jiohotstar|flipkart|amazon|telegram|gpay|google\s*pay|phonepe|paytm|jiosaavn|saavn|wynk|gaana|camera|settings|technowiz)\b/i.test(
+    /\b(website|web\s*site|site|web\s*page|url|link|app|youtube|youutbe|youtbe|utube|yt|yt\s*music|youtube\s*music|revanced|re\s*vanced|rvx|spotify|spotfy|instagram|insta|whatsapp|chrome|brave|gmail|maps|google\s*maps|google|github|linkedin|twitter|netflix|hotstar|jiohotstar|flipkart|amazon|telegram|gpay|google\s*pay|phonepe|paytm|jiosaavn|saavn|wynk|gaana|vlc|mx\s*player|discord|reddit|chatgpt|camera|settings|technowiz)\b/i.test(
       lower
     );
-  if (hasOpenVerb && (hasUrlOrDomain || hasAppOrSiteWord)) {
+  const isCustomAppOpen =
+    hasOpenVerb &&
+    text.trim().split(/\s+/).length <= 8 &&
+    !/\b(file|pdf|doc|docx|ppt|pptx|report|invoice|proposal|ui|design|wireframe|modal|tab|popup|card|section|calendar|reminder|analytics|account)\b/i.test(
+      lower
+    );
+  if (hasOpenVerb && (hasUrlOrDomain || hasAppOrSiteWord || isCustomAppOpen)) {
     return true;
   }
 
   return (
-    /\b(youtube|yt|google|maps|spotify)\s+(?:pe|par|mein|me|on)\b.+\b(search|dhundh|nikal|chalao|kholo?|play)\b/i.test(
+    /\b(youtube|youutbe|youtbe|yt|revanced|rvx|google|maps|spotify)\s+(?:pe|par|mein|me|on)\b.+\b(search|dhundh|nikal|chalao|kholo?|play)\b/i.test(
       lower
     ) ||
-    /\bsearch\s+(?:on\s+)?(?:youtube|google|maps)\b/i.test(lower) ||
+    /\bsearch\s+(?:on\s+)?(?:youtube|revanced|google|maps)\b/i.test(lower) ||
     isSkipOrNextSongRequest(text) ||
     wantsMusicPreferenceCommand(text)
   );
@@ -665,8 +671,8 @@ async function generateStandaloneDeviceAction(
 "${userMessage}"
 
 Rules:
-- play_music: Boss wants to play a song, music, mood mix, video, or artist (e.g. "spotify se kesariya chalao", "youtube pe lofi bajao"). CRITICAL: NEVER invent, guess, or make up a random song, artist, or playlist name if Boss did not specify one! If Boss only said generic "song play karo", "gaana chalao", or "youtube open karke song play kardo" without naming any song/artist, set query to "" (empty string) and app_hint to the requested app ('youtube' / 'spotify').
-- open_app: Boss asks to open an app (e.g. "whatsapp kholo", "instagram open karo", "spotify khol do", "youtube kholo", "camera kholo", "settings open karo"). Set app_hint cleanly.
+- play_music: Boss wants to play a song, music, mood mix, video, or artist (e.g. "spotify se kesariya chalao", "youtube pe lofi bajao", "revanced mein arijit singh play karo"). If Boss says "revanced" / "re vanced" / "youtube revanced" / "rvx", set app_hint to "youtube revanced" (or "revanced music" for ReVanced Music). CRITICAL: NEVER invent, guess, or make up a random song, artist, or playlist name if Boss did not specify one! If Boss only said generic "song play karo", "gaana chalao", "revanced open karke song play karo", or "youtube open karke song play kardo" without naming any song/artist, set query to "" (empty string) and app_hint to the requested app ('youtube revanced' / 'youtube' / 'spotify').
+- open_app: Boss asks to open any Android/custom app (e.g. "youtube revanced kholo", "revanced open karo", "mx player kholo", "brave open karo", "whatsapp kholo", "instagram open karo", "spotify khol do", "youtube kholo", "camera kholo", "settings open karo"). Set app_hint cleanly to the exact app name.
 - open_url: Boss asks to open a website or domain. If Boss explicitly specifies a domain (e.g. "technos.dev", "github.com", "google.com"), use that exact https:// URL. If Boss refers to his own brand/company site ("meri website", "technowiz", "techno website", "techno based website", "techno site"), use "https://technowiz.dev/" with target_name "technowiz.dev". Do NOT return vague labels like "techno based website" with app_hint "chrome".
 - search_web: Boss explicitly says to search something on YouTube/Google/Maps (e.g. "youtube par react tutorial search karo", "google pe best CRM search karo"). Set app_hint + clean query.
 - Set should_execute = false only if no actionable open/launch/play/search command is present.`;
@@ -818,10 +824,10 @@ function inferSiteKey(action?: DeviceActionSpec | null): string {
   const hay = `${action?.siteKey || ""} ${action?.appHint || ""} ${action?.url || ""} ${action?.targetName || ""}`
     .toLowerCase()
     .trim();
-  if (hay.includes("youtube music") || hay.includes("yt music") || hay.includes("ytmusic")) {
+  if (hay.includes("youtube music") || hay.includes("yt music") || hay.includes("ytmusic") || (hay.includes("revanced") && hay.includes("music"))) {
     return "youtube music";
   }
-  if (hay.includes("youtube") || hay.includes("youtu.be")) return "youtube";
+  if (hay.includes("youtube") || hay.includes("youtu.be") || hay.includes("revanced") || hay.includes("rvx")) return "youtube";
   if (hay.includes("spotify")) return "spotify";
   if (hay.includes("jiosaavn") || hay.includes("saavn")) return "jiosaavn";
   if (hay.includes("amazon")) return "amazon";
@@ -846,7 +852,7 @@ function stripSongFiller(text: string): string {
   return text
     .toLowerCase()
     .replace(
-      /\b(open|khol|kholo|kholke|kholkar|karke|krke|kardo|krdo|karna|krna|rakhna|play|song|songs|music|gaana|gana|gaane|track|tracks|video|videos|koi|bhi|acha|achha|badiya|badhiya|sa|si|ek|karo|kro|kar|do|de|chalao|chala|chalado|bajao|baja|bajado|bajade|sunao|suna|sunado|lagao|laga|lagado|youtube|youutbe|youtbe|utube|yt|spotify|spotfy|jiosaavn|saavn|feed|home|app|website|web|site|aur|phir|fir|and|uske|baad|apni|apne|apna|mera|meri|mere|hisab|hisaab|ke|ki|ka|par|pe|se|mein|me|on|in|for|please|pls|plz|bhai|bhaii|yaar|yr|yrr|boss|ultron|the|a|some|any)\b/gi,
+      /\b(open|khol|kholo|kholke|kholkar|karke|krke|kardo|krdo|karna|krna|rakhna|play|song|songs|music|gaana|gana|gaane|track|tracks|video|videos|koi|bhi|acha|achha|badiya|badhiya|sa|si|ek|karo|kro|kar|do|de|chalao|chala|chalado|bajao|baja|bajado|bajade|sunao|suna|sunado|lagao|laga|lagado|youtube|youutbe|youtbe|utube|yt|revanced|vanced|rvx|re|spotify|spotfy|jiosaavn|saavn|feed|home|app|website|web|site|aur|phir|fir|and|uske|baad|apni|apne|apna|mera|meri|mere|hisab|hisaab|ke|ki|ka|par|pe|se|mein|me|on|in|for|please|pls|plz|bhai|bhaii|yaar|yr|yrr|boss|ultron|the|a|some|any)\b/gi,
       " "
     )
     .replace(/\s+/g, " ")
@@ -906,8 +912,15 @@ async function resolveFromPersonalFeedOrHistory(params: {
     (/\b(feed|home)\b/i.test(lowerMsg) &&
       !/\b(play|bajao|chalao|sunao|lagao|mix)\b/i.test(lowerMsg));
   const wantsYoutubeOpen =
-    /\b(youtube|youutbe|youtbe|utube|yt)\b/i.test(lowerMsg) &&
+    /\b(youtube|youutbe|youtbe|utube|yt|revanced|rvx)\b/i.test(lowerMsg) &&
     /\b(open|khol|kholo|kholke|karke|krke)\b/i.test(lowerMsg);
+  const prefersRevancedHint = /\b(revanced|re\s*vanced|rvx)\b/i.test(lowerMsg);
+  const resolvedYtAppHint =
+    activeSite === "spotify"
+      ? "spotify"
+      : prefersRevancedHint
+      ? "youtube revanced"
+      : "youtube";
 
   const ytContext =
     googleAccessToken && !forceSkip && !wantsOnlyFeedPage
@@ -949,7 +962,7 @@ async function resolveFromPersonalFeedOrHistory(params: {
       const action: DeviceActionSpec = {
         actionType: "play_music",
         targetName: resolvedLabel,
-        appHint: activeSite === "spotify" ? "spotify" : "youtube",
+        appHint: resolvedYtAppHint,
         query: pickedSeed.query,
         ...(mixUrl ? { url: mixUrl } : {}),
         siteKey: activeSite === "spotify" ? "spotify" : "youtube",
