@@ -190,7 +190,7 @@ export async function POST(req: NextRequest) {
       gatherLiveWebContext(
         `instagram reels trends web design digital products startup clients india 2026 ${dashboard.profile.username}`
       ).catch(() => ({ contextText: "", sources: [] })),
-      fetchThumbnailParts(visualSampleItems, 3),
+      fetchThumbnailParts(visualSampleItems, 2),
     ]);
 
     const promptText = `Analyze Boss's Instagram Creator/Business account AND the attached Reel/Post visual frames + Boss's real business (TechnoWiz), and build a deep, non-generic client-acquisition Reel & growth plan.
@@ -242,7 +242,7 @@ Weakest Performing Posts: ${JSON.stringify(
         engagementPct: m.engagementRatePct,
       }))
     )}
-${liveTrends.contextText ? `Current Live Web & Trend Context:\n${liveTrends.contextText}` : ""}
+${liveTrends.contextText ? `Trends:\n${liveTrends.contextText.slice(0, 700)}` : ""}
 
 Return:
 1. performanceDiagnosis: Deep breakdown of Reels vs Carousels, visual thumbnail critique of top vs weak Reels, saves/shares behavior, and why potential clients are or aren't converting into DMs.
@@ -261,9 +261,9 @@ Return:
 
     const interaction = await createInteractionWithFallback({
       input: thumbnailParts.length > 0 ? multimodalInput : promptText,
-      tools: [{ type: "google_search" }],
+      fastMode: true,
       generation_config: {
-        max_output_tokens: 3200,
+        max_output_tokens: 2400,
       },
       system_instruction:
         "You are ULTRON acting as Boss's growth & digital agency strategist for TechnoWiz (technowiz.dev and technowiz.pythonanywhere.com). Ground insights strictly in the verified metrics, inspect any attached Reel visual frames honestly, and deliver client-converting Reel scripts.",
@@ -286,6 +286,7 @@ Return:
   } catch (err) {
     const message =
       err instanceof Error ? err.message : "Failed to analyze Instagram account";
-    return NextResponse.json({ error: message }, { status: 500 });
+    const status = message.includes("429") ? 429 : 500;
+    return NextResponse.json({ error: message }, { status });
   }
 }

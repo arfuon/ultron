@@ -167,19 +167,35 @@ STRICT ACCURACY & BUSINESS RULE:
 
 ${technoWiz.contextText}
 
-Channel: ${JSON.stringify(body.channel)}
-Verified Statistical Audit (recent ${audit.analyzedVideos} videos): ${JSON.stringify(audit)}
-Top Performing Videos: ${JSON.stringify(sortedByViews.slice(0, 5))}
-Underperforming Videos: ${JSON.stringify(sortedByViews.slice(-4))}
-Latest Comments: ${JSON.stringify(
-      comments.slice(0, 8).map((c) => ({
-        commentId: c.commentId,
-        author: c.authorDisplayName,
-        videoTitle: c.videoTitle,
-        text: c.textDisplay,
+Channel: ${JSON.stringify(body.channel ? { title: body.channel.title, subs: body.channel.subscriberCount, views: body.channel.viewCount, videos: body.channel.videoCount } : null)}
+Audit (${audit.analyzedVideos} vids): ${JSON.stringify(audit)}
+Top Videos: ${JSON.stringify(
+      sortedByViews.slice(0, 4).map((v) => ({
+        title: v.title,
+        views: v.viewCount,
+        likes: v.likeCount,
+        comments: v.commentCount,
+        isShort: v.isShort,
+        engPct: v.engagementRatePct,
       }))
     )}
-${liveTrends.contextText ? `Current Live Trend Context:\n${liveTrends.contextText}` : ""}
+Lowest Videos: ${JSON.stringify(
+      sortedByViews.slice(-3).map((v) => ({
+        title: v.title,
+        views: v.viewCount,
+        isShort: v.isShort,
+        engPct: v.engagementRatePct,
+      }))
+    )}
+Comments: ${JSON.stringify(
+      comments.slice(0, 6).map((c) => ({
+        commentId: c.commentId,
+        author: c.authorDisplayName,
+        videoTitle: c.videoTitle?.slice(0, 60),
+        text: c.textDisplay.slice(0, 140),
+      }))
+    )}
+${liveTrends.contextText ? `Trends:\n${liveTrends.contextText.slice(0, 700)}` : ""}
 
 Generate:
 1. performanceDiagnosis: Exact analysis of Shorts vs Long-form performance, top video vs weak video contrast, and why views/engagement or client leads are at current levels.
@@ -193,7 +209,7 @@ Generate:
 
     const interaction = await createInteractionWithFallback({
       input: prompt,
-      tools: [{ type: "google_search" }],
+      fastMode: true,
       generation_config: {
         max_output_tokens: 2800,
       },
@@ -231,6 +247,7 @@ Generate:
   } catch (err) {
     const message =
       err instanceof Error ? err.message : "Failed to generate YouTube drafts";
-    return NextResponse.json({ error: message }, { status: 500 });
+    const status = message.includes("429") ? 429 : 500;
+    return NextResponse.json({ error: message }, { status });
   }
 }

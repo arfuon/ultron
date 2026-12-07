@@ -43,14 +43,12 @@ export async function fetchTechnoWizContext(): Promise<{
 
   const sources: GroundingSource[] = [];
   const blocks: string[] = [
-    "BOSS'S BUSINESS IDENTITY (TechnoWiz - Aryan Srivastava, Lucknow UP):",
-    `- Official Agency Website: ${TECHNOWIZ_OFFICIAL_URL} (Custom Software, Business Websites, Web Apps, Mobile Apps, UI/UX Design for startups, SMBs & creators).`,
-    `- Digital Marketplace (TechnoWiz Store): ${TECHNOWIZ_STORE_URL} (Ready-to-deploy website templates/themes, mobile app solutions, practical business software tools for quick & affordable digital launch).`,
+    `TechnoWiz (Aryan, Lucknow): Agency ${TECHNOWIZ_OFFICIAL_URL} (Custom Software, Websites, Web/Mobile Apps, UI/UX) | Store ${TECHNOWIZ_STORE_URL} (Ready-made website themes, app solutions & business tools).`,
   ];
 
   if (officialSite) {
     blocks.push(
-      `LIVE SNAPSHOT FROM ${officialSite.url} (${officialSite.title}):\n${officialSite.excerpt.slice(0, 1500)}`
+      `technowiz.dev (${officialSite.title}): ${officialSite.excerpt.slice(0, 450)}`
     );
     sources.push({
       title: `TechnoWiz Official: ${officialSite.title}`,
@@ -65,7 +63,7 @@ export async function fetchTechnoWizContext(): Promise<{
 
   if (storeSite) {
     blocks.push(
-      `LIVE SNAPSHOT FROM ${storeSite.url} (${storeSite.title}):\n${storeSite.excerpt.slice(0, 1500)}`
+      `technowiz.pythonanywhere.com (${storeSite.title}): ${storeSite.excerpt.slice(0, 450)}`
     );
     sources.push({
       title: `TechnoWiz Digital Store: ${storeSite.title}`,

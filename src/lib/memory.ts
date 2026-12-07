@@ -1,9 +1,13 @@
 import { syncRemindersToNativeAndroid } from "./native-bridge";
 import type {
   ChatMessage,
+  DeviceActionSpec,
+  MediaHistoryItem,
   MeetingSummary,
   MemoryCategory,
   MemoryItem,
+  MusicTasteMutation,
+  MusicTasteSeed,
   ReminderItem,
   ReminderSettings,
   VoiceGender,
@@ -16,6 +20,47 @@ const MEETINGS_KEY = "ultron_meetings_v1";
 const REMINDERS_KEY = "ultron_reminders_v1";
 const REMINDER_SETTINGS_KEY = "ultron_reminder_settings_v1";
 const VOICE_GENDER_KEY = "ultron_voice_gender_v1";
+const MEDIA_HISTORY_KEY = "ultron_media_history_v1";
+const MUSIC_TASTE_KEY = "ultron_music_taste_v1";
+
+export const DEFAULT_MUSIC_TASTE_SEEDS: MusicTasteSeed[] = [
+  {
+    id: "taste_maan_panu",
+    label: "Maan Panu - I Met Her Again",
+    query: "Maan Panu I Met Her Again",
+    weight: 10,
+    playCount: 0,
+    skipCount: 0,
+    source: "preset",
+  },
+  {
+    id: "taste_arijit_hits",
+    label: "Arijit Singh Hits Jukebox",
+    query: "Arijit Singh Hits Jukebox",
+    weight: 9,
+    playCount: 0,
+    skipCount: 0,
+    source: "preset",
+  },
+  {
+    id: "taste_sukhe_jaguar",
+    label: "Sukh E ft. Bohemia - Jaguar",
+    query: "Sukh E ft Bohemia Jaguar",
+    weight: 8,
+    playCount: 0,
+    skipCount: 0,
+    source: "preset",
+  },
+  {
+    id: "taste_indian_pop",
+    label: "Indian Pop & Romantic Mix",
+    query: "Indian Pop Romantic Hindi Mix",
+    weight: 7,
+    playCount: 0,
+    skipCount: 0,
+    source: "preset",
+  },
+];
 
 export const DEFAULT_WATCHLIST = ["RELIANCE", "TCS", "HDFCBANK", "NVDA", "AAPL"];
 
@@ -238,7 +283,7 @@ export function mergeExtractedMemories(
 export function selectRelevantMemories(
   memories: MemoryItem[],
   query: string,
-  limit = 16
+  limit = 8
 ): MemoryItem[] {
   if (memories.length <= limit) return memories;
 
@@ -268,4 +313,276 @@ export function selectRelevantMemories(
 
   scored.sort((a, b) => b.score - a.score);
   return scored.slice(0, limit).map((s) => s.mem);
+}
+
+export function loadMediaHistory(): MediaHistoryItem[] {
+  return safeReadJson<MediaHistoryItem[]>(MEDIA_HISTORY_KEY, []);
+}
+
+export function recordMediaHistory(
+  entry: Omit<MediaHistoryItem, "id" | "playedAtIso" | "playCount">
+): MediaHistoryItem[] {
+  const cleanTitle = entry.title.trim();
+  if (!cleanTitle) return loadMediaHistory();
+  const existing = loadMediaHistory();
+  const normalized = cleanTitle.toLowerCase();
+  const nowIso = new Date().toISOString();
+
+  const matchIdx = existing.findIndex(
+    (item) =>
+      item.kind === entry.kind &&
+      item.title.trim().toLowerCase() === normalized
+  );
+
+  let updated: MediaHistoryItem[];
+  if (matchIdx >= 0) {
+    const prev = existing[matchIdx];
+    const merged: MediaHistoryItem = {
+      ...prev,
+      query: entry.query || prev.query,
+      url: entry.url || prev.url,
+      appHint: entry.appHint || prev.appHint,
+      playedAtIso: nowIso,
+      playCount: (prev.playCount || 1) + 1,
+    };
+    updated = [merged, ...existing.filter((_, i) => i !== matchIdx)];
+  } else {
+    const created: MediaHistoryItem = {
+      id: `mh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: entry.kind,
+      title: cleanTitle,
+      query: entry.query,
+      url: entry.url,
+      appHint: entry.appHint,
+      playedAtIso: nowIso,
+      playCount: 1,
+    };
+    updated = [created, ...existing];
+  }
+
+  const clipped = updated.slice(0, 40);
+  safeWriteJson(MEDIA_HISTORY_KEY, clipped);
+  return clipped;
+}
+
+export function extractYouTubeVideoIdFromUrl(rawUrl?: string): string | undefined {
+  if (!rawUrl) return undefined;
+  const vMatch = rawUrl.match(/[?&]v=([a-zA-Z0-9_-]{6,})/);
+  if (vMatch?.[1]) return vMatch[1];
+  const shortMatch = rawUrl.match(/youtu\.be\/([a-zA-Z0-9_-]{6,})/);
+  return shortMatch?.[1];
+}
+
+const INVALID_VIDEO_IDS = new Set(["GIhmg77LfAo"]);
+
+export function loadMusicTaste(): MusicTasteSeed[] {
+  const stored = safeReadJson<MusicTasteSeed[]>(MUSIC_TASTE_KEY, []);
+  if (stored.length > 0) {
+    let dirty = false;
+    const cleaned = stored.map((seed) => {
+      if (seed.videoId && INVALID_VIDEO_IDS.has(seed.videoId)) {
+        dirty = true;
+        const rest = { ...seed };
+        delete rest.videoId;
+        return rest;
+      }
+      return seed;
+    });
+    if (dirty) saveMusicTaste(cleaned);
+    return cleaned;
+  }
+  return DEFAULT_MUSIC_TASTE_SEEDS.map((s) => ({ ...s }));
+}
+
+export function saveMusicTaste(seeds: MusicTasteSeed[]): void {
+  safeWriteJson(MUSIC_TASTE_KEY, seeds.slice(0, 24));
+}
+
+export function learnMusicPreferenceFromAction(
+  action: DeviceActionSpec,
+  resolvedUrl?: string
+): MusicTasteSeed[] {
+  if (action.actionType !== "play_music") return loadMusicTaste();
+  const rawLabel = (action.targetName || action.query || "").trim();
+  const rawQuery = (action.query || action.targetName || "").trim();
+  if (!rawQuery) return loadMusicTaste();
+
+  const videoId = extractYouTubeVideoIdFromUrl(resolvedUrl || action.url);
+  const current = loadMusicTaste();
+  const normQuery = rawQuery.toLowerCase();
+  const nowIso = new Date().toISOString();
+
+  const idx = current.findIndex((seed) => {
+    if (videoId && seed.videoId && seed.videoId === videoId) return true;
+    const sq = seed.query.toLowerCase();
+    const sl = seed.label.toLowerCase();
+    return (
+      sq === normQuery ||
+      sl === normQuery ||
+      (normQuery.length >= 5 && (sq.includes(normQuery) || normQuery.includes(sq)))
+    );
+  });
+
+  let updated: MusicTasteSeed[];
+  if (idx >= 0) {
+    const existing = current[idx];
+    const nextItem: MusicTasteSeed = {
+      ...existing,
+      videoId: videoId || existing.videoId,
+      playCount: (existing.playCount || 0) + 1,
+      weight: Math.min(20, (existing.weight || 8) + 1),
+      lastPlayedAtIso: nowIso,
+    };
+    updated = [nextItem, ...current.filter((_, i) => i !== idx)];
+  } else {
+    const created: MusicTasteSeed = {
+      id: `taste_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label: rawLabel.slice(0, 80),
+      query: rawQuery.slice(0, 80),
+      ...(videoId ? { videoId } : {}),
+      weight: 10,
+      playCount: 1,
+      skipCount: 0,
+      lastPlayedAtIso: nowIso,
+      source: "learned",
+    };
+    updated = [created, ...current];
+  }
+
+  saveMusicTaste(updated);
+  return updated;
+}
+
+export function applyMusicTasteMutation(
+  mutation: MusicTasteMutation
+): MusicTasteSeed[] {
+  if (mutation.mode === "reset") {
+    const fresh = DEFAULT_MUSIC_TASTE_SEEDS.map((s) => ({ ...s }));
+    saveMusicTaste(fresh);
+    return fresh;
+  }
+
+  const current = loadMusicTaste();
+  const qClean = (mutation.query || "").trim();
+  const qLower = qClean.toLowerCase();
+  const nowIso = new Date().toISOString();
+
+  if (mutation.mode === "skip") {
+    const targetIdx = qLower
+      ? current.findIndex(
+          (s) =>
+            s.query.toLowerCase().includes(qLower) ||
+            s.label.toLowerCase().includes(qLower)
+        )
+      : current.reduce(
+          (bestIdx, item, idx, arr) =>
+            (item.lastPlayedAtIso || "") > (arr[bestIdx]?.lastPlayedAtIso || "")
+              ? idx
+              : bestIdx,
+          0
+        );
+    if (targetIdx >= 0 && current[targetIdx]) {
+      const target = current[targetIdx];
+      current[targetIdx] = {
+        ...target,
+        skipCount: (target.skipCount || 0) + 1,
+        weight: Math.max(1, (target.weight || 8) - 2),
+        lastPlayedAtIso: nowIso,
+      };
+      saveMusicTaste(current);
+    }
+    return current;
+  }
+
+  if (mutation.mode === "remove" && qLower) {
+    const filtered = current.filter(
+      (s) =>
+        !s.query.toLowerCase().includes(qLower) &&
+        !s.label.toLowerCase().includes(qLower)
+    );
+    const finalList =
+      filtered.length > 0
+        ? filtered
+        : DEFAULT_MUSIC_TASTE_SEEDS.map((s) => ({ ...s }));
+    saveMusicTaste(finalList);
+    return finalList;
+  }
+
+  if ((mutation.mode === "add" || mutation.mode === "focus") && qClean) {
+    const idx = current.findIndex(
+      (s) =>
+        s.query.toLowerCase().includes(qLower) ||
+        qLower.includes(s.query.toLowerCase())
+    );
+    const targetWeight = mutation.mode === "focus" ? 15 : 11;
+    let next: MusicTasteSeed[];
+    if (idx >= 0) {
+      const prev = current[idx];
+      next = [
+        {
+          ...prev,
+          weight: Math.max(prev.weight, targetWeight),
+          skipCount: 0,
+          source: "custom",
+          ...(mutation.videoId ? { videoId: mutation.videoId } : {}),
+        },
+        ...current.filter((_, i) => i !== idx),
+      ];
+    } else {
+      next = [
+        {
+          id: `taste_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          label: qClean.slice(0, 80),
+          query: qClean.slice(0, 80),
+          ...(mutation.videoId ? { videoId: mutation.videoId } : {}),
+          weight: targetWeight,
+          playCount: 0,
+          skipCount: 0,
+          source: "custom",
+        },
+        ...current,
+      ];
+    }
+    saveMusicTaste(next);
+    return next;
+  }
+
+  return current;
+}
+
+export function recordMediaFromDeviceAction(
+  action: DeviceActionSpec,
+  resolvedUrl?: string
+): MediaHistoryItem[] {
+  if (action.actionType === "play_music") {
+    learnMusicPreferenceFromAction(action, resolvedUrl);
+    const title = (action.query || action.targetName || "").trim();
+    if (!title) return loadMediaHistory();
+    return recordMediaHistory({
+      kind: "music",
+      title,
+      query: action.query || title,
+      url: resolvedUrl || action.url,
+      appHint: action.appHint || "youtube",
+    });
+  }
+
+  if (action.actionType === "search_web") {
+    const q = (action.query || action.targetName || "").trim();
+    if (!q) return loadMediaHistory();
+    return recordMediaHistory({
+      kind: action.appHint?.includes("youtube") ? "video" : "website",
+      title: q,
+      query: q,
+      url: resolvedUrl || action.url,
+      appHint: action.appHint || "google",
+    });
+  }
+
+  return recordMediaHistory({
+    kind: "website",
+    title: action.targetName,
+    url: resolvedUrl || action.url,
+    appHint: action.appHint,
+  });
 }

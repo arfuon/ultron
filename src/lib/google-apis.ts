@@ -461,6 +461,247 @@ export async function postYouTubeCommentReply(
   };
 }
 
+export interface YouTubePlaylistSummary {
+  id: string;
+  title: string;
+  itemCount: number;
+}
+
+export interface YouTubeLikedTrack {
+  videoId: string;
+  title: string;
+  channelTitle: string;
+  isMusic?: boolean;
+}
+
+export interface YouTubeSubscriptionSummary {
+  channelId: string;
+  title: string;
+}
+
+export interface YouTubeUserMusicContext {
+  playlists: YouTubePlaylistSummary[];
+  likedTracks: YouTubeLikedTrack[];
+  subscriptions: YouTubeSubscriptionSummary[];
+}
+
+export async function fetchYouTubeUserMusicContext(
+  accessToken: string
+): Promise<YouTubeUserMusicContext> {
+  try {
+    const plUrl = new URL("https://www.googleapis.com/youtube/v3/playlists");
+    plUrl.searchParams.set("part", "snippet,contentDetails");
+    plUrl.searchParams.set("mine", "true");
+    plUrl.searchParams.set("maxResults", "10");
+
+    const likeUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
+    likeUrl.searchParams.set("part", "snippet,contentDetails");
+    likeUrl.searchParams.set("myRating", "like");
+    likeUrl.searchParams.set("maxResults", "25");
+
+    const subUrl = new URL(
+      "https://www.googleapis.com/youtube/v3/subscriptions"
+    );
+    subUrl.searchParams.set("part", "snippet");
+    subUrl.searchParams.set("mine", "true");
+    subUrl.searchParams.set("order", "relevance");
+    subUrl.searchParams.set("maxResults", "10");
+
+    const [plResp, likeResp, subResp] = await Promise.all([
+      fetch(plUrl.toString(), {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }),
+      fetch(likeUrl.toString(), {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }),
+      fetch(subUrl.toString(), {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }),
+    ]);
+
+    const playlists: YouTubePlaylistSummary[] = [];
+    if (plResp.ok) {
+      const plData = (await plResp.json()) as {
+        items?: Array<{
+          id?: string;
+          snippet?: { title?: string };
+          contentDetails?: { itemCount?: number };
+        }>;
+      };
+      for (const item of plData.items || []) {
+        if (item.id && item.snippet?.title) {
+          playlists.push({
+            id: item.id,
+            title: item.snippet.title,
+            itemCount: Number(item.contentDetails?.itemCount || 0),
+          });
+        }
+      }
+    }
+
+    const parseIsoDurationSec = (iso?: string): number => {
+      if (!iso) return 0;
+      const m = iso.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/i);
+      if (!m) return 0;
+      return (
+        Number(m[1] || 0) * 3600 +
+        Number(m[2] || 0) * 60 +
+        Number(m[3] || 0)
+      );
+    };
+
+    const likedTracks: YouTubeLikedTrack[] = [];
+    if (likeResp.ok) {
+      const likeData = (await likeResp.json()) as {
+        items?: Array<{
+          id?: string;
+          snippet?: {
+            title?: string;
+            channelTitle?: string;
+            categoryId?: string;
+          };
+          contentDetails?: { duration?: string };
+        }>;
+      };
+      for (const item of likeData.items || []) {
+        if (item.id && item.snippet?.title) {
+          const durationSec = parseIsoDurationSec(item.contentDetails?.duration);
+          // Skip YouTube Shorts (< 90s) and require official Music category (10)
+          if (durationSec > 0 && durationSec < 90) continue;
+          const isMusic = item.snippet.categoryId === "10";
+          if (!isMusic) continue;
+          likedTracks.push({
+            videoId: item.id,
+            title: item.snippet.title,
+            channelTitle: item.snippet.channelTitle || "YouTube",
+            isMusic: true,
+          });
+        }
+      }
+    }
+
+    const subscriptions: YouTubeSubscriptionSummary[] = [];
+    if (subResp.ok) {
+      const subData = (await subResp.json()) as {
+        items?: Array<{
+          snippet?: {
+            title?: string;
+            resourceId?: { channelId?: string };
+          };
+        }>;
+      };
+      for (const item of subData.items || []) {
+        const cid = item.snippet?.resourceId?.channelId;
+        const title = item.snippet?.title;
+        if (cid && title) {
+          subscriptions.push({ channelId: cid, title });
+        }
+      }
+    }
+
+    return { playlists, likedTracks, subscriptions };
+  } catch {
+    return { playlists: [], likedTracks: [], subscriptions: [] };
+  }
+}
+
+export async function fetchLatestUploadForChannel(
+  accessToken: string,
+  channelId: string
+): Promise<{ videoId: string; title: string } | null> {
+  try {
+    const chUrl = new URL("https://www.googleapis.com/youtube/v3/channels");
+    chUrl.searchParams.set("part", "contentDetails");
+    chUrl.searchParams.set("id", channelId);
+    const chResp = await fetch(chUrl.toString(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!chResp.ok) return null;
+    const chData = (await chResp.json()) as {
+      items?: Array<{
+        contentDetails?: { relatedPlaylists?: { uploads?: string } };
+      }>;
+    };
+    const uploadsId =
+      chData.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+    if (!uploadsId) return null;
+    return await fetchFirstVideoInPlaylist(accessToken, uploadsId);
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchFirstVideoInPlaylist(
+  accessToken: string,
+  playlistId: string
+): Promise<{ videoId: string; title: string } | null> {
+  try {
+    const url = new URL("https://www.googleapis.com/youtube/v3/playlistItems");
+    url.searchParams.set("part", "snippet");
+    url.searchParams.set("playlistId", playlistId);
+    url.searchParams.set("maxResults", "5");
+
+    const resp = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) return null;
+
+    const data = (await resp.json()) as {
+      items?: Array<{
+        snippet?: {
+          title?: string;
+          resourceId?: { videoId?: string };
+        };
+      }>;
+    };
+    const firstValid = (data.items || []).find(
+      (i) => i.snippet?.resourceId?.videoId
+    );
+    if (!firstValid?.snippet?.resourceId?.videoId) return null;
+    return {
+      videoId: firstValid.snippet.resourceId.videoId,
+      title: firstValid.snippet.title || "Playlist Track",
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function searchYouTubePlayableTrack(
+  accessToken: string,
+  query: string
+): Promise<{ videoId: string; title: string } | null> {
+  try {
+    const clean = query.trim();
+    if (!clean) return null;
+    const url = new URL("https://www.googleapis.com/youtube/v3/search");
+    url.searchParams.set("part", "snippet");
+    url.searchParams.set("type", "video");
+    url.searchParams.set("maxResults", "1");
+    url.searchParams.set("q", clean);
+
+    const resp = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!resp.ok) return null;
+
+    const data = (await resp.json()) as {
+      items?: Array<{
+        id?: { videoId?: string };
+        snippet?: { title?: string };
+      }>;
+    };
+    const top = data.items?.[0];
+    if (!top?.id?.videoId) return null;
+    return {
+      videoId: top.id.videoId,
+      title: top.snippet?.title || clean,
+    };
+  } catch {
+    return null;
+  }
+}
+
 interface RawGscRow {
   keys?: string[];
   clicks?: number;

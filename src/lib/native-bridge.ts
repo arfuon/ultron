@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReminderItem, VoiceGender } from "./types";
+import type { DeviceActionSpec, ReminderItem, VoiceGender } from "./types";
 
 export interface NativePermissionStatus {
   notifications: boolean;
@@ -50,6 +50,15 @@ interface UltronAlarmPlugin {
   checkPermissions(): Promise<NativePermissionStatus>;
   requestPermissions(): Promise<NativePermissionStatus>;
   openExternalUrl(options: { url: string }): Promise<{ opened: boolean }>;
+  launchApp?: (options: {
+    appName: string;
+    fallbackUrl?: string;
+  }) => Promise<{ opened: boolean; packageName?: string; usedFallbackUrl?: boolean }>;
+  playMedia?: (options: {
+    query: string;
+    appName?: string;
+    fallbackUrl?: string;
+  }) => Promise<{ opened: boolean; packageName?: string; usedFallbackUrl?: boolean }>;
   consumePendingAnswer(): Promise<{ reminderJson?: string | null }>;
   consumePendingAuthHandoff(): Promise<{ url?: string | null }>;
   startBackgroundListen(options?: {
@@ -59,6 +68,7 @@ interface UltronAlarmPlugin {
   stopBackgroundListen(): Promise<{ active: boolean }>;
   getBackgroundListenStatus(): Promise<{ active: boolean }>;
   consumePendingBgCommand(): Promise<{ command?: string | null }>;
+  consumePendingLaunchAction(): Promise<{ action?: string | null }>;
 }
 
 interface CapacitorWindow extends Window {
@@ -228,6 +238,17 @@ export async function consumePendingNativeBgCommand(): Promise<string | null> {
   }
 }
 
+export async function consumePendingNativeLaunchAction(): Promise<string | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.consumePendingLaunchAction) return null;
+  try {
+    const res = await plugin.consumePendingLaunchAction();
+    return res?.action?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function startGoogleOAuthLogin(relativeLoginPath: string): Promise<void> {
   if (typeof window === "undefined") return;
   const plugin = getUltronAlarmPlugin();
@@ -242,4 +263,233 @@ export async function startGoogleOAuthLogin(relativeLoginPath: string): Promise<
     return;
   }
   window.location.assign(relativeLoginPath);
+}
+
+const KNOWN_WEB_URLS: Record<string, string> = {
+  youtube: "https://www.youtube.com/",
+  yt: "https://www.youtube.com/",
+  "youtube music": "https://music.youtube.com/",
+  "yt music": "https://music.youtube.com/",
+  ytmusic: "https://music.youtube.com/",
+  spotify: "https://open.spotify.com/",
+  jiosaavn: "https://www.jiosaavn.com/",
+  saavn: "https://www.jiosaavn.com/",
+  gaana: "https://gaana.com/",
+  wynk: "https://wynk.in/music",
+  "apple music": "https://music.apple.com/",
+  "amazon music": "https://music.amazon.in/",
+  instagram: "https://www.instagram.com/",
+  insta: "https://www.instagram.com/",
+  ig: "https://www.instagram.com/",
+  whatsapp: "https://web.whatsapp.com/",
+  wa: "https://web.whatsapp.com/",
+  gmail: "https://mail.google.com/",
+  mail: "https://mail.google.com/",
+  maps: "https://www.google.com/maps/",
+  "google maps": "https://www.google.com/maps/",
+  google: "https://www.google.com/",
+  chrome: "https://www.google.com/",
+  github: "https://github.com/",
+  linkedin: "https://www.linkedin.com/",
+  twitter: "https://x.com/",
+  x: "https://x.com/",
+  netflix: "https://www.netflix.com/",
+  hotstar: "https://www.hotstar.com/",
+  jiohotstar: "https://www.hotstar.com/",
+  flipkart: "https://www.flipkart.com/",
+  amazon: "https://www.amazon.in/",
+  technowiz: "https://technowiz.dev/",
+};
+
+function normalizeHttpUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidate =
+    /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : /^[a-z0-9-]+(\.[a-z0-9-]+)+(\/.*)?$/i.test(trimmed)
+      ? `https://${trimmed}`
+      : null;
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function resolveDeviceActionUrl(action: DeviceActionSpec): string {
+  const query = (action.query || action.targetName || "").trim();
+  const appLower = (action.appHint || action.targetName || "")
+    .toLowerCase()
+    .trim();
+  const explicitUrl = normalizeHttpUrl(action.url);
+
+  if (action.actionType === "play_music") {
+    // Prefer exact playable deep/watch URLs (e.g. YouTube watch?v=..., playlist list=..., Spotify track/playlist)
+    if (
+      explicitUrl &&
+      /(?:watch\?v=|list=|youtu\.be\/|open\.spotify\.com\/(?:track|playlist|album)|music\.youtube\.com\/(?:watch|playlist))/i.test(
+        explicitUrl
+      )
+    ) {
+      return explicitUrl;
+    }
+
+    const encoded = encodeURIComponent(query);
+    if (appLower.includes("spotify")) {
+      return query
+        ? `https://open.spotify.com/search/${encoded}`
+        : "https://open.spotify.com/";
+    }
+    if (
+      appLower.includes("youtube music") ||
+      appLower.includes("yt music") ||
+      appLower.includes("ytmusic")
+    ) {
+      return query
+        ? `https://music.youtube.com/search?q=${encoded}`
+        : "https://music.youtube.com/";
+    }
+    if (appLower.includes("saavn") || appLower.includes("jiosaavn")) {
+      return query
+        ? `https://www.jiosaavn.com/search/${encoded}`
+        : "https://www.jiosaavn.com/";
+    }
+    if (appLower.includes("gaana")) {
+      return query
+        ? `https://gaana.com/search/${encoded}`
+        : "https://gaana.com/";
+    }
+    if (appLower.includes("apple")) {
+      return query
+        ? `https://music.apple.com/search?term=${encoded}`
+        : "https://music.apple.com/";
+    }
+    if (appLower.includes("amazon music")) {
+      return query
+        ? `https://music.amazon.in/search/${encoded}`
+        : "https://music.amazon.in/";
+    }
+    if (explicitUrl) return explicitUrl;
+    if (query) {
+      return `https://www.youtube.com/results?search_query=${encoded}`;
+    }
+    return "https://music.youtube.com/";
+  }
+
+  if (action.actionType === "search_web") {
+    const encoded = encodeURIComponent(query);
+    if (appLower.includes("youtube")) {
+      return `https://www.youtube.com/results?search_query=${encoded}`;
+    }
+    if (appLower.includes("spotify")) {
+      return `https://open.spotify.com/search/${encoded}`;
+    }
+    if (appLower.includes("amazon")) {
+      return `https://www.amazon.in/s?k=${encoded}`;
+    }
+    if (appLower.includes("flipkart")) {
+      return `https://www.flipkart.com/search?q=${encoded}`;
+    }
+    if (appLower.includes("github")) {
+      return `https://github.com/search?q=${encoded}`;
+    }
+    if (appLower.includes("wikipedia") || appLower.includes("wiki")) {
+      return `https://en.wikipedia.org/wiki/Special:Search?search=${encoded}`;
+    }
+    if (appLower.includes("maps")) {
+      return `https://www.google.com/maps/search/${encoded}`;
+    }
+    return `https://www.google.com/search?q=${encoded}`;
+  }
+
+  if (explicitUrl) return explicitUrl;
+
+  if (query && appLower.includes("youtube") && !appLower.includes("music")) {
+    return `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+  }
+
+  const mapped = KNOWN_WEB_URLS[appLower];
+  if (mapped) return mapped;
+
+  const domainGuess = normalizeHttpUrl(action.targetName);
+  if (domainGuess) return domainGuess;
+
+  return `https://www.google.com/search?q=${encodeURIComponent(
+    query || action.targetName || "technowiz"
+  )}`;
+}
+
+export async function executeDeviceAction(
+  action: DeviceActionSpec
+): Promise<{
+  executed: boolean;
+  usedFallback?: boolean;
+  resolvedUrl: string;
+}> {
+  const resolvedUrl = resolveDeviceActionUrl(action);
+  const plugin = getUltronAlarmPlugin();
+
+  if (plugin && isAndroidApkRuntime()) {
+    try {
+      if (action.actionType === "open_app" && plugin.launchApp) {
+        const res = await plugin.launchApp({
+          appName: action.appHint || action.targetName,
+          fallbackUrl: resolvedUrl,
+        });
+        return {
+          executed: Boolean(res?.opened),
+          usedFallback: Boolean(res?.usedFallbackUrl),
+          resolvedUrl,
+        };
+      }
+      if (action.actionType === "play_music" && plugin.playMedia) {
+        if (
+          action.url &&
+          /(?:watch\?v=|list=|youtu\.be\/)/i.test(resolvedUrl) &&
+          plugin.openExternalUrl
+        ) {
+          const res = await plugin.openExternalUrl({ url: resolvedUrl });
+          if (res?.opened) {
+            return { executed: true, resolvedUrl };
+          }
+        }
+        const res = await plugin.playMedia({
+          query: action.query || action.targetName,
+          appName: action.appHint || undefined,
+          fallbackUrl: resolvedUrl,
+        });
+        return {
+          executed: Boolean(res?.opened),
+          usedFallback: Boolean(res?.usedFallbackUrl),
+          resolvedUrl,
+        };
+      }
+      if (plugin.openExternalUrl) {
+        const res = await plugin.openExternalUrl({ url: resolvedUrl });
+        return {
+          executed: Boolean(res?.opened),
+          resolvedUrl,
+        };
+      }
+    } catch {
+      // Fall back to standard browser opening below
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    const win = window.open(resolvedUrl, "_blank", "noopener,noreferrer");
+    return {
+      executed: Boolean(win),
+      resolvedUrl,
+    };
+  }
+
+  return { executed: false, resolvedUrl };
 }

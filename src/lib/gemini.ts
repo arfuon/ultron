@@ -6,6 +6,8 @@ const DEPRECATED_PREFIXES = ["gemini-2.5", "gemini-2.0", "gemini-1.5"];
 const STANDARD_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
+  "gemini-3.6-flash",
+  "gemini-4-carbon",
   "gemini-4-hydrogen",
   "gemma-4-26b-a4b-it",
 ];
@@ -13,8 +15,10 @@ const STANDARD_MODELS = [
 const FAST_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
-  "gemma-4-26b-a4b-it",
+  "gemini-3.6-flash",
+  "gemini-4-carbon",
   "gemini-4-hydrogen",
+  "gemma-4-26b-a4b-it",
 ];
 
 // Cooldown so exhausted/429 models (like 20-RPD preview quotas) are skipped on subsequent requests
@@ -84,28 +88,56 @@ function buildParamsForModel(
   includeGenConfig = true
 ) {
   const { fastMode, generation_config, tools, ...base } = params;
-  const supportsTools = !model.startsWith("gemma");
+  const isGemma = model.startsWith("gemma");
+  const supportsTools = !isGemma;
   const effectiveTools = supportsTools && tools ? { tools } : {};
 
+  // Prevent Gemma models from printing visible "Thinking Process:" steps
+  const finalBase =
+    isGemma && typeof base.system_instruction === "string"
+      ? {
+          ...base,
+          system_instruction: `${base.system_instruction}\nCRITICAL: Output ONLY the final answer directly. Never output "Thinking Process:", step-by-step analysis, or meta-commentary.`,
+        }
+      : base;
+
   if (!includeGenConfig) {
-    return { ...base, ...effectiveTools, model };
+    return { ...finalBase, ...effectiveTools, model };
   }
 
-  const isGemini4 = model.startsWith("gemini-4");
-  const isGemini3 = model.startsWith("gemini-3");
+  const supportsMinimalThinking =
+    model.startsWith("gemini-3.5") ||
+    model.startsWith("gemini-3.1-flash-lite") ||
+    model.startsWith("gemini-3.6") ||
+    model.startsWith("gemini-3-flash");
+  const isGemini4Or38 =
+    model.startsWith("gemini-4") || model.startsWith("gemini-3.8");
 
   let mergedConfig = generation_config ? { ...generation_config } : undefined;
-  if (isGemini4) {
+  if (isGemma) {
+    if (mergedConfig?.thinking_level) {
+      delete mergedConfig.thinking_level;
+    }
+    if (fastMode) {
+      mergedConfig = {
+        max_output_tokens: 1200,
+        ...mergedConfig,
+      };
+    }
+  } else if (supportsMinimalThinking) {
     mergedConfig = {
       thinking_level: "minimal",
       ...(fastMode ? { max_output_tokens: 1200 } : {}),
       ...mergedConfig,
     };
-  } else if (isGemini3) {
+  } else if (isGemini4Or38) {
+    const requestedLevel = mergedConfig?.thinking_level;
+    const safeLevel =
+      requestedLevel === "minimal" || !requestedLevel ? "low" : requestedLevel;
     mergedConfig = {
-      thinking_level: "low",
       ...(fastMode ? { max_output_tokens: 1200 } : {}),
       ...mergedConfig,
+      thinking_level: safeLevel,
     };
   } else if (fastMode) {
     mergedConfig = {
@@ -115,8 +147,8 @@ function buildParamsForModel(
   }
 
   return mergedConfig
-    ? { ...base, ...effectiveTools, model, generation_config: mergedConfig }
-    : { ...base, ...effectiveTools, model };
+    ? { ...finalBase, ...effectiveTools, model, generation_config: mergedConfig }
+    : { ...finalBase, ...effectiveTools, model };
 }
 
 function hasRichMediaInput(input: UltronInteractionParams["input"]): boolean {
@@ -172,7 +204,33 @@ export async function createInteractionWithFallback(
           const rest = { ...params };
           delete rest.previous_interaction_id;
           delete rest.tools;
-          const retryPayload = buildParamsForModel(rest, model, false);
+          const retryPayload = buildParamsForModel(rest, model, true);
+          const retryResult = await ai.interactions.create(
+            retryPayload as unknown as Parameters<typeof ai.interactions.create>[0],
+            { retries: { strategy: "none" } }
+          );
+          return retryResult as InteractionResult;
+        } catch {
+          try {
+            const rest = { ...params };
+            delete rest.previous_interaction_id;
+            delete rest.tools;
+            const retryPayload = buildParamsForModel(rest, model, false);
+            const retryResult = await ai.interactions.create(
+              retryPayload as unknown as Parameters<typeof ai.interactions.create>[0],
+              { retries: { strategy: "none" } }
+            );
+            return retryResult as InteractionResult;
+          } catch (retryErr) {
+            lastError = retryErr;
+          }
+        }
+      } else if (status === 429 && params.tools && params.tools.length > 0) {
+        // Free-tier Google Search grounding can hit 429 independently of the base model quota
+        try {
+          const rest = { ...params };
+          delete rest.tools;
+          const retryPayload = buildParamsForModel(rest, model, true);
           const retryResult = await ai.interactions.create(
             retryPayload as unknown as Parameters<typeof ai.interactions.create>[0],
             { retries: { strategy: "none" } }
@@ -252,7 +310,38 @@ export async function streamInteractionWithFallback(
           delete rest.previous_interaction_id;
           delete rest.tools;
           const retryPayload = {
-            ...buildParamsForModel(rest, model, false),
+            ...buildParamsForModel(rest, model, true),
+            stream: true,
+          };
+          const retryStream = await ai.interactions.create(
+            retryPayload as unknown as Parameters<typeof ai.interactions.create>[0],
+            { retries: { strategy: "none" } }
+          );
+          return retryStream as AsyncIterable<StreamEventLike>;
+        } catch {
+          try {
+            const rest = { ...params };
+            delete rest.previous_interaction_id;
+            delete rest.tools;
+            const retryPayload = {
+              ...buildParamsForModel(rest, model, false),
+              stream: true,
+            };
+            const retryStream = await ai.interactions.create(
+              retryPayload as unknown as Parameters<typeof ai.interactions.create>[0],
+              { retries: { strategy: "none" } }
+            );
+            return retryStream as AsyncIterable<StreamEventLike>;
+          } catch (retryErr) {
+            lastError = retryErr;
+          }
+        }
+      } else if (status === 429 && params.tools && params.tools.length > 0) {
+        try {
+          const rest = { ...params };
+          delete rest.tools;
+          const retryPayload = {
+            ...buildParamsForModel(rest, model, true),
             stream: true,
           };
           const retryStream = await ai.interactions.create(

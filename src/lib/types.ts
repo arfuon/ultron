@@ -102,6 +102,60 @@ export interface UiDesignSpec {
   htmlCode: string;
 }
 
+export type DeviceActionType =
+  | "open_url"
+  | "open_app"
+  | "play_music"
+  | "search_web";
+
+export type WebSessionStep = "site_action" | "song_name";
+
+export interface ActiveWebSession {
+  site: string;
+  url?: string;
+  awaitingStep?: WebSessionStep | null;
+  updatedAtIso: string;
+}
+
+export interface MediaHistoryItem {
+  id: string;
+  kind: "music" | "video" | "website";
+  title: string;
+  query?: string;
+  url?: string;
+  appHint?: string;
+  playedAtIso: string;
+  playCount: number;
+}
+
+export interface MusicTasteSeed {
+  id: string;
+  label: string;
+  query: string;
+  videoId?: string;
+  weight: number;
+  playCount: number;
+  skipCount: number;
+  lastPlayedAtIso?: string;
+  source: "preset" | "learned" | "custom";
+}
+
+export interface MusicTasteMutation {
+  mode: "add" | "focus" | "remove" | "skip" | "reset";
+  query?: string;
+  videoId?: string;
+}
+
+export interface DeviceActionSpec {
+  actionType: DeviceActionType;
+  targetName: string;
+  appHint?: string;
+  url?: string;
+  query?: string;
+  siteKey?: string;
+  followUpStep?: WebSessionStep | null;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -112,6 +166,7 @@ export interface ChatMessage {
   reminderAction?: ReminderItem | null;
   documentAction?: DocumentDraftSpec | null;
   uiDesignAction?: UiDesignSpec | null;
+  deviceAction?: DeviceActionSpec | null;
   attachments?: Array<{
     id: string;
     name: string;

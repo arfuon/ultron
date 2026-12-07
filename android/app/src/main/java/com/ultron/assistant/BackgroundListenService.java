@@ -1,6 +1,7 @@
 package com.ultron.assistant;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -9,7 +10,10 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -36,6 +40,13 @@ public class BackgroundListenService extends Service {
     private static final String CHANNEL_ID = "ultron_bg_listen_channel";
     private static final int NOTIFICATION_ID = 44099;
 
+    // Silent PCM Voice Activity Detection (VAD) prevents Google SpeechRecognizer
+    // from restarting & playing mic-on chimes in a loop when the room is quiet.
+    private static final int SAMPLE_RATE = 16000;
+    private static final int VAD_RMS_THRESHOLD = 950;
+    private static final int VAD_REQUIRED_CONSECUTIVE_FRAMES = 3;
+    private static final long COOLDOWN_AFTER_MISS_MS = 2200L;
+
     private static final Pattern WAKE_PATTERN = Pattern.compile(
         "(?iu)^(?:.*?\\b)?(?:hey\\s+|ok\\s+|okay\\s+|hi\\s+|hello\\s+|yo\\s+|sun\\s+|suno\\s+|bhai\\s+)?(?:ultron|ultorn|altron|electron|अल्ट्रॉन|अल्त्रों)\\b[,:\\s]*(.*)$"
     );
@@ -44,8 +55,10 @@ public class BackgroundListenService extends Service {
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
     private boolean ttsReady = false;
-    private boolean shouldListen = false;
-    private boolean isDestroyed = false;
+    private volatile boolean shouldListen = false;
+    private volatile boolean isDestroyed = false;
+    private volatile boolean vadRunning = false;
+    private Thread vadThread;
     private long lastWakeAtMs = 0L;
     private String voiceGender = "male";
     private String speechLang = "en-IN";
@@ -94,7 +107,7 @@ public class BackgroundListenService extends Service {
 
         AlarmStore.setBgListenActive(this, true);
         shouldListen = true;
-        scheduleNextListen(250L);
+        scheduleNextVadMonitor(250L);
         return START_STICKY;
     }
 
@@ -104,6 +117,7 @@ public class BackgroundListenService extends Service {
         if (mainHandler != null) {
             mainHandler.removeCallbacksAndMessages(null);
         }
+        stopVadMonitor();
         destroyRecognizer();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -114,14 +128,6 @@ public class BackgroundListenService extends Service {
         }
         stopSelf();
     }
-
-    private void scheduleNextListen(long delayMs) {
-        if (!shouldListen || isDestroyed || mainHandler == null) return;
-        mainHandler.removeCallbacks(restartRunnable);
-        mainHandler.postDelayed(restartRunnable, delayMs);
-    }
-
-    private final Runnable restartRunnable = this::startListeningCycle;
 
     private boolean isMicBusyElsewhere() {
         try {
@@ -134,14 +140,140 @@ public class BackgroundListenService extends Service {
         }
     }
 
-    private void startListeningCycle() {
+    private void scheduleNextVadMonitor(long delayMs) {
+        if (!shouldListen || isDestroyed || mainHandler == null) return;
+        mainHandler.removeCallbacks(startVadRunnable);
+        mainHandler.postDelayed(startVadRunnable, delayMs);
+    }
+
+    private final Runnable startVadRunnable = this::startSilentVadMonitor;
+
+    private void stopVadMonitor() {
+        vadRunning = false;
+        Thread t = vadThread;
+        vadThread = null;
+        if (t != null) {
+            t.interrupt();
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startSilentVadMonitor() {
+        if (!shouldListen || isDestroyed || vadRunning) return;
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            stopSelfCleanly();
+            return;
+        }
+        if (isMicBusyElsewhere()) {
+            scheduleNextVadMonitor(3000L);
+            return;
+        }
+
+        destroyRecognizer();
+        vadRunning = true;
+
+        vadThread = new Thread(() -> {
+            AudioRecord recorder = null;
+            try {
+                int minBuf = AudioRecord.getMinBufferSize(
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                );
+                int bufShorts = Math.max(1600, Math.max(minBuf, 3200) / 2);
+                int source = MediaRecorder.AudioSource.VOICE_RECOGNITION;
+                recorder = new AudioRecord(
+                    source,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufShorts * 2
+                );
+                if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+                    recorder.release();
+                    recorder = new AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufShorts * 2
+                    );
+                }
+                if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
+                    vadRunning = false;
+                    // Fallback cleanly if hardware AudioRecord unavailable
+                    if (mainHandler != null && shouldListen && !isDestroyed) {
+                        mainHandler.postDelayed(this::startSpeechRecognitionOnce, 1200L);
+                    }
+                    return;
+                }
+
+                short[] pcm = new short[bufShorts];
+                recorder.startRecording();
+                int hotFrames = 0;
+
+                while (vadRunning && shouldListen && !isDestroyed) {
+                    if (isMicBusyElsewhere()) {
+                        Thread.sleep(600L);
+                        hotFrames = 0;
+                        continue;
+                    }
+                    int read = recorder.read(pcm, 0, pcm.length);
+                    if (read <= 0) {
+                        Thread.sleep(60L);
+                        continue;
+                    }
+                    long sumSq = 0;
+                    for (int i = 0; i < read; i++) {
+                        int s = pcm[i];
+                        sumSq += (long) s * s;
+                    }
+                    double rms = Math.sqrt((double) sumSq / read);
+                    if (rms >= VAD_RMS_THRESHOLD) {
+                        hotFrames++;
+                        if (hotFrames >= VAD_REQUIRED_CONSECUTIVE_FRAMES) {
+                            vadRunning = false;
+                            break;
+                        }
+                    } else {
+                        hotFrames = 0;
+                    }
+                }
+            } catch (InterruptedException ignored) {
+                vadRunning = false;
+            } catch (Exception ignored) {
+                vadRunning = false;
+            } finally {
+                if (recorder != null) {
+                    try {
+                        if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                            recorder.stop();
+                        }
+                    } catch (Exception ignored) {}
+                    try {
+                        recorder.release();
+                    } catch (Exception ignored) {}
+                }
+            }
+
+            if (shouldListen && !isDestroyed && !vadRunning && mainHandler != null) {
+                // Release hardware mic completely before invoking SpeechRecognizer once
+                mainHandler.postDelayed(this::startSpeechRecognitionOnce, 120L);
+            }
+        }, "UltronSilentVad");
+        vadThread.setDaemon(true);
+        vadThread.start();
+    }
+
+    private void startSpeechRecognitionOnce() {
         if (!shouldListen || isDestroyed) return;
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             stopSelfCleanly();
             return;
         }
         if (isMicBusyElsewhere()) {
-            scheduleNextListen(3000L);
+            scheduleNextVadMonitor(3000L);
             return;
         }
 
@@ -158,20 +290,22 @@ public class BackgroundListenService extends Service {
 
                 @Override
                 public void onError(int error) {
+                    destroyRecognizer();
                     if (!shouldListen || isDestroyed) return;
                     if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                         stopSelfCleanly();
                         return;
                     }
-                    long backoff = (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                            || error == SpeechRecognizer.ERROR_AUDIO) ? 2500L : 800L;
-                    scheduleNextListen(backoff);
+                    scheduleNextVadMonitor(COOLDOWN_AFTER_MISS_MS);
                 }
 
                 @Override
                 public void onResults(Bundle results) {
-                    handleSpeechBundle(results, true);
-                    scheduleNextListen(600L);
+                    boolean woken = handleSpeechBundle(results, true);
+                    destroyRecognizer();
+                    if (!woken) {
+                        scheduleNextVadMonitor(COOLDOWN_AFTER_MISS_MS);
+                    }
                 }
 
                 @Override
@@ -187,16 +321,19 @@ public class BackgroundListenService extends Service {
             recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLang);
             recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 2);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2200L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L);
             recognizer.startListening(recIntent);
         } catch (Exception e) {
-            scheduleNextListen(2500L);
+            destroyRecognizer();
+            scheduleNextVadMonitor(COOLDOWN_AFTER_MISS_MS);
         }
     }
 
-    private void handleSpeechBundle(Bundle bundle, boolean isFinal) {
-        if (bundle == null || !shouldListen) return;
+    private boolean handleSpeechBundle(Bundle bundle, boolean isFinal) {
+        if (bundle == null || !shouldListen) return false;
         ArrayList<String> matches = bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-        if (matches == null || matches.isEmpty()) return;
+        if (matches == null || matches.isEmpty()) return false;
 
         for (String candidate : matches) {
             if (candidate == null || candidate.trim().isEmpty()) continue;
@@ -206,27 +343,26 @@ public class BackgroundListenService extends Service {
             String tail = m.group(1) != null ? m.group(1).trim() : "";
             long now = System.currentTimeMillis();
             if (!isFinal && tail.isEmpty()) {
-                // Wait briefly for command words if still partial
                 continue;
             }
-            if (now - lastWakeAtMs < 3500L) {
-                return;
+            if (now - lastWakeAtMs < 4000L) {
+                return true;
             }
             lastWakeAtMs = now;
             onWakeDetected(tail);
-            return;
+            return true;
         }
+        return false;
     }
 
     private void onWakeDetected(String command) {
         String cmdToSend = (command != null && !command.isEmpty()) ? command : "";
         AlarmStore.setPendingBgCommand(this, cmdToSend);
 
-        // Give MainActivity exclusive mic for 9s when Boss said wake-word without a full query
-        if (cmdToSend.isEmpty()) {
-            destroyRecognizer();
-            scheduleNextListen(9000L);
-        }
+        stopVadMonitor();
+        destroyRecognizer();
+        // Pause background ear briefly while MainActivity handles Boss's voice/command
+        scheduleNextVadMonitor(cmdToSend.isEmpty() ? 10000L : 5000L);
 
         if (ttsReady && tts != null && !isMicBusyElsewhere()) {
             try {
@@ -266,7 +402,7 @@ public class BackgroundListenService extends Service {
                 "ULTRON Background Wake-Word",
                 NotificationManager.IMPORTANCE_LOW
             );
-            ch.setDescription("Keeps ULTRON listening for 'Hey Ultron' in background.");
+            ch.setDescription("Keeps ULTRON listening quietly for 'Hey Ultron' in background.");
             nm.createNotificationChannel(ch);
         }
     }
@@ -292,8 +428,8 @@ public class BackgroundListenService extends Service {
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("ULTRON Ear Active")
-            .setContentText("Listening for \"Hey Ultron\" — tap to open")
+            .setContentTitle("ULTRON Silent Ear Active")
+            .setContentText("Listening quietly for \"Hey Ultron\" — tap to open")
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(contentPi)
@@ -309,6 +445,7 @@ public class BackgroundListenService extends Service {
         if (mainHandler != null) {
             mainHandler.removeCallbacksAndMessages(null);
         }
+        stopVadMonitor();
         destroyRecognizer();
         if (tts != null) {
             try {

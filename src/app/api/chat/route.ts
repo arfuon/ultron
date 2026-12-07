@@ -13,9 +13,12 @@ import {
 } from "@/lib/gemini";
 import {
   createCalendarEvent,
+  fetchFirstVideoInPlaylist,
   fetchSearchConsoleChatSummary,
   fetchTodayCalendarEvents,
   fetchYouTubeDashboard,
+  fetchYouTubeUserMusicContext,
+  searchYouTubePlayableTrack,
 } from "@/lib/google-apis";
 import {
   getAuthStatusFromSession,
@@ -29,13 +32,19 @@ import {
 } from "@/lib/instagram-oauth";
 import { gatherLiveWebContext, needsLiveWebSearch } from "@/lib/live-web";
 import type {
+  ActiveWebSession,
   CalendarDraft,
   ChatAttachment,
+  DeviceActionSpec,
+  DeviceActionType,
   DocumentDraftSpec,
   DocumentFormat,
   GroundingSource,
+  MediaHistoryItem,
   MemoryCategory,
   MemoryItem,
+  MusicTasteMutation,
+  MusicTasteSeed,
   ReminderItem,
   UiDesignSpec,
   VoiceGender,
@@ -230,18 +239,30 @@ function buildUiDesignAction(
   };
 }
 
+function normalizeDueIso(rawIso: string, timeZone: string): string {
+  const clean = rawIso.trim();
+  // If model omitted timezone offset (e.g. "2026-12-07T05:30:00"), attach IST/local offset so Vercel UTC doesn't shift it!
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(clean)) {
+    const offset = timeZone === "Asia/Kolkata" ? "+05:30" : "Z";
+    return `${clean}${offset}`;
+  }
+  return clean;
+}
+
 function buildReminderAction(
   parsedMeta: StructuredChatMeta | null,
-  calendarAction: CalendarDraft | null
+  calendarAction: CalendarDraft | null,
+  timeZone = "Asia/Kolkata"
 ): ReminderItem | null {
   const rem = parsedMeta?.reminder_intent;
   if (rem?.should_create && rem.title && rem.due_iso) {
-    const dueMs = new Date(rem.due_iso).getTime();
+    const normalizedIso = normalizeDueIso(rem.due_iso, timeZone);
+    const dueMs = new Date(normalizedIso).getTime();
     if (!Number.isNaN(dueMs)) {
       return {
         id: `rem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         title: rem.title.trim(),
-        dueAtIso: rem.due_iso,
+        dueAtIso: normalizedIso,
         leadMinutes:
           typeof rem.lead_minutes === "number" && rem.lead_minutes >= 0
             ? rem.lead_minutes
@@ -386,6 +407,1276 @@ const DOC_ONLY_SCHEMA = {
   required: ["format", "filename", "title", "sections"],
 };
 
+function wantsReminderCreation(text: string): boolean {
+  if (
+    /\b(remind|reminder|alarm|uthana|utha\s*dena|uthane|jaga\s*dena|jagna|wake\s*me|yaad\s*dila|yaad\s*dilana|set\s*(?:an?\s*)?(?:alarm|reminder))\b/i.test(
+      text
+    )
+  ) {
+    return true;
+  }
+  return (
+    /\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)|baje|min(?:ute)?s?\s*(?:baad|mein)|ghante?\s*baad|hours?\s*later)\b/i.test(
+      text
+    ) && /\b(yaad|remind|alarm|utha|call|set|laga|rakhna)\b/i.test(text)
+  );
+}
+
+const REMINDER_ONLY_SCHEMA = {
+  type: "object",
+  properties: {
+    should_create: { type: "boolean" },
+    title: { type: "string" },
+    due_iso: {
+      type: "string",
+      description:
+        "Full future ISO-8601 datetime with timezone offset, e.g. 2026-12-08T05:30:00+05:30",
+    },
+    lead_minutes: { type: "number" },
+  },
+  required: ["should_create", "title", "due_iso", "lead_minutes"],
+};
+
+async function generateStandaloneReminder(
+  userMessage: string,
+  nowFormatted: string,
+  nowIsoInTz: string,
+  timeZone: string
+): Promise<ReminderItem | null> {
+  try {
+    const prompt = `Extract exact reminder/wake-up alarm details from Boss's request.
+CURRENT TIME (${timeZone}): ${nowFormatted} (reference: ${nowIsoInTz})
+BOSS REQUEST: "${userMessage}"
+
+RULES:
+- Set should_create = true.
+- Compute the exact FUTURE ISO-8601 timestamp in ${timeZone} WITH explicit offset (e.g. "+05:30" for Asia/Kolkata).
+- CRITICAL NEXT-OCCURRENCE RULE: If Boss asks for a clock time like "5:30 AM" and current local time in ${timeZone} is ALREADY past 5:30 AM today (e.g. 8:14 AM or night 11:00 PM), schedule it for TOMORROW's date! Only use today's date if that clock time is strictly in the future right now.
+- For wake-up alarms ("uthane ka reminder", "wake me up") or exact-time tasks ("10 min baad"), set lead_minutes = 0. Only set lead_minutes = 10 for calendar-style meetings.`;
+
+    const res = await createInteractionWithFallback({
+      input: prompt,
+      fastMode: true,
+      generation_config: { max_output_tokens: 300 },
+      system_instruction:
+        "You are ULTRON's precision alarm & reminder scheduler. Return ONLY valid structured JSON.",
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: REMINDER_ONLY_SCHEMA,
+      },
+    });
+
+    const parsed = safeParseJsonFromText<{
+      should_create?: boolean;
+      title?: string;
+      due_iso?: string;
+      lead_minutes?: number;
+    }>(res.output_text);
+
+    if (!parsed?.should_create || !parsed.title || !parsed.due_iso) {
+      return null;
+    }
+
+    const normalizedIso = normalizeDueIso(parsed.due_iso, timeZone);
+    const dueMs = new Date(normalizedIso).getTime();
+    if (Number.isNaN(dueMs)) return null;
+
+    return {
+      id: `rem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      title: parsed.title.trim(),
+      dueAtIso: normalizedIso,
+      leadMinutes:
+        typeof parsed.lead_minutes === "number" && parsed.lead_minutes >= 0
+          ? parsed.lead_minutes
+          : 0,
+      source: "task",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function wantsDeviceAction(text: string): boolean {
+  const lower = text.toLowerCase();
+  if (
+    wantsUiDesignPrototype(text) ||
+    wantsDocumentExport(text) ||
+    wantsReminderCreation(text)
+  ) {
+    return false;
+  }
+
+  const hasOpenOrPlayVerb =
+    /\b(open|kholo?|khol\s*do|launch|start\s+app|play|chalao|chala\s*do|bajao|baja\s*do|sunao|suna\s*do|lagao|laga\s*do)\b/i.test(
+      lower
+    );
+
+  const hasPureAnalytics =
+    /\b(views?|clicks?|impressions?|subscribers?|followers?|ctr|seo\s*audit|analytics|stats?|report|growth\s*strategy|content\s*ideas?)\b/i.test(
+      lower
+    ) && !hasOpenOrPlayVerb;
+  if (hasPureAnalytics) return false;
+
+  const hasMusicPlayVerb =
+    /\b(play|chalao|chala\s*do|bajao|baja\s*do|sunao|suna\s*do|lagao|laga\s*do)\b/i.test(
+      lower
+    );
+  const hasMusicNoun =
+    /\b(music|song|songs|gaana|gaane|gana|track|tracks|playlist|playlists|feed|lofi|lo-fi|bhajan|rap|beats?|audio|spotify|spotfy|yt\s*music|youtube\s*music|jiosaavn|saavn|wynk|apple\s*music|amazon\s*music|youtube|youutbe|youtbe|utube)\b/i.test(
+      lower
+    );
+  if (hasMusicPlayVerb && hasMusicNoun) return true;
+  if (
+    /^\s*(play\s+music|music\s+play|gaana\s+(?:bajao|chalao|sunao)|play\s+(?:some\s+)?(?:songs?|tracks?|music))\b/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+
+  const hasOpenVerb = /\b(open|kholo?|khol\s*do|kholke|launch|start\s+app)\b/i.test(
+    lower
+  );
+  const hasUrlOrDomain =
+    /https?:\/\/[^\s]+|\b[a-z0-9-]+\.(com|in|dev|org|io|net|co|ai|app|edu|gov)\b/i.test(
+      lower
+    );
+  const hasAppOrSiteWord =
+    /\b(website|web\s*site|site|web\s*page|url|link|app|youtube|youutbe|youtbe|utube|yt|yt\s*music|youtube\s*music|spotify|spotfy|instagram|insta|whatsapp|chrome|gmail|maps|google\s*maps|google|github|linkedin|twitter|netflix|hotstar|jiohotstar|flipkart|amazon|telegram|gpay|google\s*pay|phonepe|paytm|jiosaavn|saavn|wynk|gaana|camera|settings|technowiz)\b/i.test(
+      lower
+    );
+  if (hasOpenVerb && (hasUrlOrDomain || hasAppOrSiteWord)) {
+    return true;
+  }
+
+  return (
+    /\b(youtube|yt|google|maps|spotify)\s+(?:pe|par|mein|me|on)\b.+\b(search|dhundh|nikal|chalao|kholo?|play)\b/i.test(
+      lower
+    ) ||
+    /\bsearch\s+(?:on\s+)?(?:youtube|google|maps)\b/i.test(lower) ||
+    isSkipOrNextSongRequest(text) ||
+    wantsMusicPreferenceCommand(text)
+  );
+}
+
+function isSkipOrNextSongRequest(text: string): boolean {
+  return /\b(next\s*(?:song|track|gaana|mix)?|skip\s*(?:song|track|this)?|change\s*(?:the\s*)?(?:song|track|music)|dusra\s*(?:song|gaana|music|track)|koi\s*aur\s*(?:song|gaana|bajao|chalao|play)|yeh\s*nahi|ye\s*nahi)\b/i.test(
+    text
+  );
+}
+
+function wantsMusicPreferenceCommand(text: string): boolean {
+  return /\b(?:(?:music|song|songs|vibe)\s*(?:preference|preferences|taste|vibes?)|preference\s*(?:mein|me|change|update|add|set|dikhao|batao|reset))\b/i.test(
+    text
+  );
+}
+
+function buildYouTubeMixRadioUrl(videoId: string): string {
+  return `https://www.youtube.com/watch?v=${videoId}&list=RD${videoId}&start_radio=1`;
+}
+
+function pickRotatedMusicTaste(
+  seeds: MusicTasteSeed[],
+  lastPlayedTitle: string,
+  excludeQuery = ""
+): MusicTasteSeed | null {
+  if (!Array.isArray(seeds) || seeds.length === 0) return null;
+  const lastLower = lastPlayedTitle.trim().toLowerCase();
+  const exLower = excludeQuery.trim().toLowerCase();
+  const nowMs = Date.now();
+
+  let pool = seeds.filter((s) => s && s.query?.trim());
+  if (pool.length >= 2) {
+    const nonRepeating = pool.filter((s) => {
+      const ql = s.query.toLowerCase();
+      const ll = s.label.toLowerCase();
+      const matchesLast =
+        lastLower &&
+        (ql === lastLower ||
+          ll === lastLower ||
+          lastLower.includes(ql) ||
+          ql.includes(lastLower));
+      const matchesEx =
+        exLower &&
+        (ql === exLower ||
+          ll === exLower ||
+          exLower.includes(ql) ||
+          ql.includes(exLower));
+      return !matchesLast && !matchesEx;
+    });
+    if (nonRepeating.length > 0) pool = nonRepeating;
+  }
+
+  const scored = pool.map((seed) => {
+    const lastMs = seed.lastPlayedAtIso
+      ? new Date(seed.lastPlayedAtIso).getTime()
+      : 0;
+    const minsSince = lastMs > 0 ? (nowMs - lastMs) / 60_000 : 9999;
+    const recentPenalty = minsSince < 45 ? 6 : minsSince < 180 ? 2 : 0;
+    const score = (seed.weight || 8) - (seed.skipCount || 0) * 1.5 - recentPenalty;
+    return { seed, score, lastMs };
+  });
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.lastMs - b.lastMs;
+  });
+
+  return scored[0]?.seed || null;
+}
+
+const DEVICE_ACTION_SCHEMA = {
+  type: "object",
+  properties: {
+    should_execute: { type: "boolean" },
+    action_type: {
+      type: "string",
+      enum: ["open_url", "open_app", "play_music", "search_web"],
+    },
+    target_name: {
+      type: "string",
+      description:
+        "Short human label e.g. 'YouTube', 'Spotify', 'Kesariya on Spotify', 'technowiz.dev'",
+    },
+    app_hint: {
+      type: "string",
+      description:
+        "Lowercase app/platform name if applicable e.g. 'spotify', 'youtube', 'youtube music', 'whatsapp', 'instagram', 'chrome', 'camera', 'settings', 'jiosaavn', 'gpay', 'maps', 'google'",
+    },
+    url: {
+      type: "string",
+      description: "Full https URL if a website was requested or clearly implied",
+    },
+    query: {
+      type: "string",
+      description:
+        "Clean song, artist, video, or search query without Hindi filler words like 'chalao', 'play karo', 'search karo'",
+    },
+  },
+  required: ["should_execute", "action_type", "target_name"],
+};
+
+async function generateStandaloneDeviceAction(
+  userMessage: string
+): Promise<DeviceActionSpec | null> {
+  try {
+    const prompt = `Extract device/web/music command from Boss's request:
+"${userMessage}"
+
+Rules:
+- play_music: Boss wants to play a song, music, mood mix, video, or artist (e.g. "spotify se kesariya chalao", "youtube pe lofi bajao"). CRITICAL: NEVER invent, guess, or make up a random song, artist, or playlist name if Boss did not specify one! If Boss only said generic "song play karo", "gaana chalao", or "youtube open karke song play kardo" without naming any song/artist, set query to "" (empty string) and app_hint to the requested app ('youtube' / 'spotify').
+- open_app: Boss asks to open an app (e.g. "whatsapp kholo", "instagram open karo", "spotify khol do", "youtube kholo", "camera kholo", "settings open karo"). Set app_hint cleanly.
+- open_url: Boss asks to open a website or domain. If Boss explicitly specifies a domain (e.g. "technos.dev", "github.com", "google.com"), use that exact https:// URL. If Boss refers to his own brand/company site ("meri website", "technowiz", "techno website", "techno based website", "techno site"), use "https://technowiz.dev/" with target_name "technowiz.dev". Do NOT return vague labels like "techno based website" with app_hint "chrome".
+- search_web: Boss explicitly says to search something on YouTube/Google/Maps (e.g. "youtube par react tutorial search karo", "google pe best CRM search karo"). Set app_hint + clean query.
+- Set should_execute = false only if no actionable open/launch/play/search command is present.`;
+
+    const res = await createInteractionWithFallback({
+      input: prompt,
+      fastMode: true,
+      generation_config: { thinking_level: "minimal", max_output_tokens: 220 },
+      system_instruction:
+        "You are ULTRON's command parser for Android app launches, music playback, and website opening. Return ONLY valid JSON.",
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: DEVICE_ACTION_SCHEMA,
+      },
+    });
+
+    const parsed = safeParseJsonFromText<{
+      should_execute?: boolean;
+      action_type?: DeviceActionType;
+      target_name?: string;
+      app_hint?: string;
+      url?: string;
+      query?: string;
+    }>(res.output_text);
+
+    if (!parsed?.should_execute || !parsed.target_name?.trim()) {
+      return null;
+    }
+
+    const validType: DeviceActionType =
+      parsed.action_type === "open_app" ||
+      parsed.action_type === "play_music" ||
+      parsed.action_type === "search_web"
+        ? parsed.action_type
+        : "open_url";
+
+    return {
+      actionType: validType,
+      targetName: parsed.target_name.trim(),
+      ...(parsed.app_hint?.trim()
+        ? { appHint: parsed.app_hint.trim().toLowerCase() }
+        : {}),
+      ...(parsed.url?.trim() ? { url: parsed.url.trim() } : {}),
+      ...(parsed.query?.trim() ? { query: parsed.query.trim() } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function stripLeakedThinking(rawText: string): string {
+  if (!rawText) return "";
+  let text = rawText.trim();
+
+  // Strip explicit <thought>...</thought> or unclosed trailing <thought>...
+  text = text.replace(/<thought>[\s\S]*?<\/thought>/gi, "").trim();
+  if (/^<thought>/i.test(text)) {
+    return "";
+  }
+
+  // Strip leaked "Thinking Process:" chain-of-thought from fallback models (e.g. Gemma 4)
+  if (
+    /^(?:\*{0,2}Thinking\s*Process\s*:?\*{0,2}|1\.\s+\*\*Analyze)/i.test(text)
+  ) {
+    const draftMatch = text.match(
+      /(?:\*{0,2}(?:Draft(?:\s+the)?\s+Response|Final\s+Response|Final\s+Answer|Response)\*{0,2}\s*:[\s\S]*?)(?:"([^"]+)"|\n\s*\*?\s*"([^"]+)")/i
+    );
+    const candidate = (draftMatch?.[1] || draftMatch?.[2] || "").trim();
+    if (
+      candidate &&
+      !/^thinking\s*process/i.test(candidate) &&
+      candidate.length >= 6
+    ) {
+      return candidate;
+    }
+
+    const afterDraftHeader = text.split(
+      /\n+\*{0,2}(?:Final\s+Response|Final\s+Answer|Draft(?:\s+the)?\s+Response)\*{0,2}\s*:?\s*\n+/i
+    );
+    if (afterDraftHeader.length > 1) {
+      const cleanedTail = afterDraftHeader[afterDraftHeader.length - 1]
+        .replace(/^\s*[-*]\s*\*[^*]+\*:\s*/gm, "")
+        .replace(/\n\s*[-*]\s*Add metadata[\s\S]*/i, "")
+        .replace(/^["']|["']$/g, "")
+        .trim();
+      if (cleanedTail.length >= 6) return cleanedTail;
+    }
+    return "";
+  }
+
+  return text;
+}
+
+function buildInstantDeviceReply(
+  action: DeviceActionSpec,
+  voiceGender: VoiceGender
+): { reply: string; ttsText: string } {
+  const verbRaha = voiceGender === "female" ? "kar rahi hoon" : "kar raha hoon";
+  const verbKhol = voiceGender === "female" ? "khol rahi hoon" : "khol raha hoon";
+  const verbChala =
+    voiceGender === "female" ? "chala rahi hoon" : "chala raha hoon";
+
+  const devVerbKar =
+    voiceGender === "female" ? "कर रही हूँ" : "कर रहा हूँ";
+  const devVerbKhol =
+    voiceGender === "female" ? "खोल रही हूँ" : "खोल रहा हूँ";
+  const devVerbChala =
+    voiceGender === "female" ? "चला रही हूँ" : "चला रहा हूँ";
+
+  if (action.actionType === "play_music") {
+    const q = action.query?.trim();
+    const app = action.appHint?.trim();
+    if (q) {
+      return {
+        reply: `${q} play ${verbRaha}${app ? ` ${app} par` : ""}, Boss!`,
+        ttsText: `${q} play ${devVerbKar}${app ? ` ${app} पर` : ""}, Boss!`,
+      };
+    }
+    return {
+      reply: `${action.targetName} par music ${verbChala}, Boss!`,
+      ttsText: `${action.targetName} पर music ${devVerbChala}, Boss!`,
+    };
+  }
+
+  if (action.actionType === "search_web") {
+    const q = (action.query || action.targetName).trim();
+    const app = action.appHint?.trim();
+    return {
+      reply: `${app ? `${app} par ` : ""}"${q}" search ${verbRaha}, Boss!`,
+      ttsText: `${app ? `${app} पर ` : ""}${q} search ${devVerbKar}, Boss!`,
+    };
+  }
+
+  if (action.actionType === "open_app") {
+    return {
+      reply: `${action.targetName} open ${verbRaha}, Boss!`,
+      ttsText: `${action.targetName} open ${devVerbKar}, Boss!`,
+    };
+  }
+
+  return {
+    reply: `${action.targetName} ${verbKhol}, Boss!`,
+    ttsText: `${action.targetName} ${devVerbKhol}, Boss!`,
+  };
+}
+
+function inferSiteKey(action?: DeviceActionSpec | null): string {
+  const hay = `${action?.siteKey || ""} ${action?.appHint || ""} ${action?.url || ""} ${action?.targetName || ""}`
+    .toLowerCase()
+    .trim();
+  if (hay.includes("youtube music") || hay.includes("yt music") || hay.includes("ytmusic")) {
+    return "youtube music";
+  }
+  if (hay.includes("youtube") || hay.includes("youtu.be")) return "youtube";
+  if (hay.includes("spotify")) return "spotify";
+  if (hay.includes("jiosaavn") || hay.includes("saavn")) return "jiosaavn";
+  if (hay.includes("amazon")) return "amazon";
+  if (hay.includes("flipkart")) return "flipkart";
+  if (hay.includes("github")) return "github";
+  if (hay.includes("wikipedia")) return "wikipedia";
+  if (hay.includes("instagram") || hay.includes("insta")) return "instagram";
+  if (hay.includes("whatsapp")) return "whatsapp";
+  if (hay.includes("maps")) return "maps";
+  if (hay.includes("technowiz")) return "technowiz";
+  if (hay.includes("google")) return "google";
+  return (action?.appHint || action?.targetName || "web").toLowerCase().trim();
+}
+
+function wantsPlaylistOrHistory(text: string): boolean {
+  return /\b(playlist|playlists|history|feed|home\s*feed|subscription|subscriptions|subscribed|liked|favourite|favorites|pasand|purana|purane|recent|khud\s*(?:se)?\s*(?:play|chala|baja|laga)|apne\s*(?:hisab|hisaab|pasand)\s*(?:se|ke)|ke\s*hisab\s*se|wahi\s*wala)\b/i.test(
+    text
+  );
+}
+
+function stripSongFiller(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(
+      /\b(open|khol|kholo|kholke|kholkar|karke|krke|kardo|krdo|karna|krna|rakhna|play|song|songs|music|gaana|gana|gaane|track|tracks|video|videos|koi|bhi|acha|achha|badiya|badhiya|sa|si|ek|karo|kro|kar|do|de|chalao|chala|chalado|bajao|baja|bajado|bajade|sunao|suna|sunado|lagao|laga|lagado|youtube|youutbe|youtbe|utube|yt|spotify|spotfy|jiosaavn|saavn|feed|home|app|website|web|site|aur|phir|fir|and|uske|baad|apni|apne|apna|mera|meri|mere|hisab|hisaab|ke|ki|ka|par|pe|se|mein|me|on|in|for|please|pls|plz|bhai|bhaii|yaar|yr|yrr|boss|ultron|the|a|some|any)\b/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isGenericSongRequest(text: string): boolean {
+  const lower = text.toLowerCase();
+  const hasSongVerbOrNoun =
+    /\b(play|chalao|chalado|bajao|bajado|bajade|sunao|sunado|lagao|lagado|kardo|krdo)\b/i.test(
+      lower
+    ) && /\b(song|songs|music|gaana|gana|gaane|track|tracks)\b/i.test(lower);
+  if (!hasSongVerbOrNoun) return false;
+  return stripSongFiller(text).length < 2;
+}
+
+async function resolveFromPersonalFeedOrHistory(params: {
+  userMessage: string;
+  activeSite: string;
+  mediaHistory: MediaHistoryItem[];
+  musicTaste: MusicTasteSeed[];
+  memories: MemoryItem[];
+  googleAccessToken?: string;
+  verbRaha: string;
+  devVerbKar: string;
+  nowIso: string;
+  forceSkip?: boolean;
+}): Promise<InteractiveWebResolution> {
+  const {
+    userMessage,
+    activeSite,
+    mediaHistory,
+    musicTaste,
+    memories,
+    googleAccessToken,
+    verbRaha,
+    devVerbKar,
+    nowIso,
+    forceSkip = false,
+  } = params;
+
+  const lowerMsg = userMessage.toLowerCase();
+  const wantsLiked = /\b(liked|favourite|favorites|pasand)\b/i.test(lowerMsg);
+  const wantsPlaylist = /\b(playlist|playlists)\b/i.test(lowerMsg);
+  const wantsHistory = /\b(history|recent|purana|purane|wahi\s*wala)\b/i.test(
+    lowerMsg
+  );
+  const wantsFeed =
+    /\b(feed|home\s*feed|subscription|subscriptions|subscribed|vibe|mix)\b/i.test(
+      lowerMsg
+    );
+  const wantsSubFeed = /\b(subscription|subscriptions|subscribed)\b/i.test(
+    lowerMsg
+  );
+  const wantsOnlyFeedPage =
+    wantsSubFeed ||
+    (/\b(feed|home)\b/i.test(lowerMsg) &&
+      !/\b(play|bajao|chalao|sunao|lagao|mix)\b/i.test(lowerMsg));
+  const wantsYoutubeOpen =
+    /\b(youtube|youutbe|youtbe|utube|yt)\b/i.test(lowerMsg) &&
+    /\b(open|khol|kholo|kholke|karke|krke)\b/i.test(lowerMsg);
+
+  const ytContext =
+    googleAccessToken && !forceSkip && !wantsOnlyFeedPage
+      ? await fetchYouTubeUserMusicContext(googleAccessToken)
+      : { playlists: [], likedTracks: [], subscriptions: [] };
+
+  const lastPlayedTitle = mediaHistory[0]?.title.trim().toLowerCase() || "";
+  const recentMusic = mediaHistory.filter(
+    (m) => m.kind === "music" || m.kind === "video"
+  );
+
+  // Skip / Next song command OR Feed song play -> Pick next rotated taste/vibe seed + launch YouTube Mix Radio!
+  if (forceSkip || (wantsFeed && !wantsOnlyFeedPage)) {
+    const pickedSeed = pickRotatedMusicTaste(
+      musicTaste,
+      lastPlayedTitle,
+      mediaHistory[0]?.query
+    );
+    if (pickedSeed) {
+      let resolvedVideoId =
+        pickedSeed.videoId && pickedSeed.videoId !== "GIhmg77LfAo"
+          ? pickedSeed.videoId
+          : undefined;
+      let resolvedLabel = pickedSeed.label;
+      if (!resolvedVideoId && googleAccessToken) {
+        const hit = await searchYouTubePlayableTrack(
+          googleAccessToken,
+          pickedSeed.query
+        );
+        if (hit) {
+          resolvedVideoId = hit.videoId;
+          resolvedLabel = hit.title;
+        }
+      }
+
+      const mixUrl = resolvedVideoId
+        ? buildYouTubeMixRadioUrl(resolvedVideoId)
+        : undefined;
+      const action: DeviceActionSpec = {
+        actionType: "play_music",
+        targetName: resolvedLabel,
+        appHint: activeSite === "spotify" ? "spotify" : "youtube",
+        query: pickedSeed.query,
+        ...(mixUrl ? { url: mixUrl } : {}),
+        siteKey: activeSite === "spotify" ? "spotify" : "youtube",
+      };
+
+      const tasteMutation: MusicTasteMutation | undefined = forceSkip
+        ? { mode: "skip", query: lastPlayedTitle || undefined }
+        : undefined;
+
+      const replyMsg = forceSkip
+        ? `Previous skip kar diya Boss — ab aapki vibe se "${resolvedLabel}" Mix Radio play ${verbRaha}!`
+        : `Aapki feed/vibe rotation se "${resolvedLabel}" (Mix Radio) play ${verbRaha}, Boss! Pasand badalna ho toh "next song" ya "music preference update karo" bol dein.`;
+
+      return {
+        handled: true,
+        reply: replyMsg,
+        ttsText: forceSkip
+          ? `पिछला skip कर दिया Boss, अब ${resolvedLabel} Mix Radio play ${devVerbKar}!`
+          : `आपकी vibe से ${resolvedLabel} Mix Radio play ${devVerbKar}, Boss!`,
+        deviceAction: action,
+        tasteMutation,
+        nextWebSession: {
+          site: action.siteKey || "youtube",
+          url: mixUrl,
+          awaitingStep: null,
+          updatedAtIso: nowIso,
+        },
+      };
+    }
+  }
+
+  // A. Pure generic request like "youtube se song play kro yr" -> ASK cleanly instead of playing stale old liked videos!
+  if (!wantsPlaylist && !wantsFeed && !wantsHistory && !wantsLiked) {
+    const playlistNames = ytContext.playlists
+      .filter((p) => p.itemCount > 0)
+      .slice(0, 2)
+      .map((p) => `"${p.title}"`);
+    const openAction: DeviceActionSpec | null = wantsYoutubeOpen
+      ? {
+          actionType: "open_url",
+          targetName: "YouTube",
+          appHint: "youtube",
+          url: "https://www.youtube.com/",
+          siteKey: "youtube",
+          followUpStep: "song_name",
+        }
+      : null;
+
+    if (playlistNames.length > 0) {
+      return {
+        handled: true,
+        reply: `${wantsYoutubeOpen ? "YouTube khol diya hai, Boss! " : ""}Kaunsa song bajau? Song ka naam boliye — ya boliye ${playlistNames.join(" / ")} playlist chalao, ya "YT Music feed kholo"!`,
+        ttsText: `कौनसा song बजाऊँ Boss? Song का नाम बोलिए, या बोलिए अपनी playlist चलाओ, या YT Music feed खोलो!`,
+        deviceAction: openAction,
+        nextWebSession: {
+          site: activeSite || "youtube",
+          url: wantsYoutubeOpen ? "https://www.youtube.com/" : undefined,
+          awaitingStep: "song_name",
+          updatedAtIso: nowIso,
+        },
+      };
+    }
+
+    if (recentMusic.length > 0) {
+      return {
+        handled: true,
+        reply: `${wantsYoutubeOpen ? "YouTube khol diya hai, Boss! " : ""}Kaunsa song play karun? Naam boliye — ya aapka recent song "${recentMusic[0].title}" dubara chalau, ya "YT Music feed kholo"!`,
+        ttsText: `कौनसा song play करूँ Boss? Song का नाम बोलिए, या आपका recent song चलाऊँ!`,
+        deviceAction: openAction,
+        nextWebSession: {
+          site: activeSite || "youtube",
+          url: wantsYoutubeOpen ? "https://www.youtube.com/" : undefined,
+          awaitingStep: "song_name",
+          updatedAtIso: nowIso,
+        },
+      };
+    }
+
+    return {
+      handled: true,
+      reply: `${wantsYoutubeOpen ? "YouTube khol diya hai, Boss! " : ""}Kaunsa song bajau? Song ya singer ka naam boliye (ya boliye "YT Music feed kholo" aapke live YouTube feed ke liye)!`,
+      ttsText: `कौनसा song बजाऊँ Boss? Song या singer का नाम बोलिए!`,
+      deviceAction: openAction,
+      nextWebSession: {
+        site: activeSite || "youtube",
+        url: wantsYoutubeOpen ? "https://www.youtube.com/" : undefined,
+        awaitingStep: "song_name",
+        updatedAtIso: nowIso,
+      },
+    };
+  }
+
+  // B. Explicit "playlist" -> Play strictly from Boss's real YouTube playlists (NEVER substitute random old liked videos)
+  if (wantsPlaylist) {
+    if (ytContext.playlists.length > 0) {
+      const msgTokens = stripSongFiller(userMessage)
+        .replace(/playlist|playlists|meri|mera|se/gi, "")
+        .trim()
+        .split(/\s+/)
+        .filter((t) => t.length > 2);
+      const matchedPlaylist =
+        ytContext.playlists.find((pl) =>
+          msgTokens.some((tok) => pl.title.toLowerCase().includes(tok))
+        ) ||
+        ytContext.playlists.find(
+          (pl) =>
+            pl.itemCount > 0 &&
+            /\b(music|song|songs|chill|mix|lofi|fav|favourite|hindi|punjabi|vibe|workout|drive)\b/i.test(
+              pl.title
+            )
+        ) ||
+        ytContext.playlists.find((pl) => pl.itemCount > 0) ||
+        ytContext.playlists[0];
+
+      const firstTrack = googleAccessToken
+        ? await fetchFirstVideoInPlaylist(googleAccessToken, matchedPlaylist.id)
+        : null;
+      const playlistUrl = firstTrack
+        ? `https://www.youtube.com/watch?v=${firstTrack.videoId}&list=${matchedPlaylist.id}`
+        : `https://www.youtube.com/playlist?list=${matchedPlaylist.id}`;
+
+      const action: DeviceActionSpec = {
+        actionType: "play_music",
+        targetName: firstTrack
+          ? `${firstTrack.title} (${matchedPlaylist.title})`
+          : matchedPlaylist.title,
+        appHint: "youtube",
+        query: firstTrack?.title || matchedPlaylist.title,
+        url: playlistUrl,
+        siteKey: "youtube",
+      };
+      return {
+        handled: true,
+        reply: `Aapki YouTube playlist "${matchedPlaylist.title}" se "${firstTrack?.title || matchedPlaylist.title}" play ${verbRaha}, Boss!`,
+        ttsText: `आपकी YouTube playlist ${matchedPlaylist.title} से ${firstTrack?.title || matchedPlaylist.title} play ${devVerbKar}, Boss!`,
+        deviceAction: action,
+        nextWebSession: {
+          site: "youtube",
+          url: playlistUrl,
+          awaitingStep: null,
+          updatedAtIso: nowIso,
+        },
+      };
+    }
+
+    return {
+      handled: true,
+      reply: googleAccessToken
+        ? "Aapke Google/YouTube account par abhi koi custom playlist nahi mili Boss. Song ka naam bol dijiye, ya boliye 'YT Music feed kholo' taaki aapki personal playlists/mixes wahin khulein!"
+        : "YouTube playlists dekhne ke liye /google par Google sign-in zaroori hai Boss — tab tak kisi song ka naam bol dijiye, main turant play kar dungi!",
+      ttsText: googleAccessToken
+        ? "आपके YouTube account पर अभी कोई custom playlist नहीं मिली Boss। Song का नाम बोल दीजिए!"
+        : "YouTube playlists देखने के लिए Google sign-in ज़रूरी है Boss, तब तक किसी song का नाम बोल दीजिए!",
+      deviceAction: null,
+      nextWebSession: {
+        site: "youtube",
+        awaitingStep: "song_name",
+        updatedAtIso: nowIso,
+      },
+    };
+  }
+
+  // C. Explicit bare "feed kholo" or "subscriptions feed" -> Open real YouTube feed
+  if (wantsFeed) {
+    const feedUrl = wantsSubFeed
+      ? "https://www.youtube.com/feed/subscriptions"
+      : "https://music.youtube.com/";
+    const feedLabel = wantsSubFeed ? "YouTube Subscriptions Feed" : "YouTube Music Feed";
+    const action: DeviceActionSpec = {
+      actionType: "open_url",
+      targetName: feedLabel,
+      appHint: wantsSubFeed ? "youtube" : "youtube music",
+      url: feedUrl,
+      siteKey: wantsSubFeed ? "youtube" : "youtube music",
+      followUpStep: "song_name",
+    };
+
+    return {
+      handled: true,
+      reply: `Aapki real **${feedLabel}** khol di hai, Boss — ya kisi song ka naam bol dein main direct Mix Radio play kar dungi!`,
+      ttsText: `आपकी real ${feedLabel} खोल दी है, Boss — या किसी song का नाम बोल दें!`,
+      deviceAction: action,
+      nextWebSession: {
+        site: action.siteKey || "youtube",
+        url: feedUrl,
+        awaitingStep: "song_name",
+        updatedAtIso: nowIso,
+      },
+    };
+  }
+
+  // D. Explicit "liked" / "favourite" -> Use strictly Music-category (categoryId === "10"), full-length (>= 90s) Liked tracks
+  if (wantsLiked) {
+    if (ytContext.likedTracks.length > 0) {
+      const pickedLiked =
+        ytContext.likedTracks.find(
+          (t) => t.title.trim().toLowerCase() !== lastPlayedTitle
+        ) || ytContext.likedTracks[0];
+      const url = buildYouTubeMixRadioUrl(pickedLiked.videoId);
+      const action: DeviceActionSpec = {
+        actionType: "play_music",
+        targetName: pickedLiked.title,
+        appHint: "youtube",
+        query: pickedLiked.title,
+        url,
+        siteKey: "youtube",
+      };
+      return {
+        handled: true,
+        reply: `Aapke YouTube liked music se "${pickedLiked.title}" Mix Radio play ${verbRaha}, Boss!`,
+        ttsText: `आपके YouTube liked music से ${pickedLiked.title} Mix Radio play ${devVerbKar}, Boss!`,
+        deviceAction: action,
+        nextWebSession: {
+          site: "youtube",
+          url,
+          awaitingStep: null,
+          updatedAtIso: nowIso,
+        },
+      };
+    }
+
+    return {
+      handled: true,
+      reply: googleAccessToken
+        ? "Aapke recent YouTube liked items mein koi full-length Music category song nahi mila Boss (sirf non-music videos ya Shorts the). Koi song naam bataiye main direct play kar dungi!"
+        : "Liked songs fetch karne ke liye /google par Google sign-in zaroori hai Boss — tab tak song ka naam bol dijiye!",
+      ttsText:
+        "Recent liked items में कोई music track नहीं मिला Boss, किसी song का नाम बताइए!",
+      deviceAction: null,
+      nextWebSession: {
+        site: "youtube",
+        awaitingStep: "song_name",
+        updatedAtIso: nowIso,
+      },
+    };
+  }
+
+  // E. Explicit "history" / saved preferences -> ULTRON's own accurate played history + memories
+  if (recentMusic.length > 0) {
+    const picked = recentMusic[0];
+    const action: DeviceActionSpec = {
+      actionType: "play_music",
+      targetName: picked.title,
+      appHint: picked.appHint || activeSite || "youtube",
+      query: picked.query || picked.title,
+      ...(picked.url ? { url: picked.url } : {}),
+      siteKey: picked.appHint || activeSite || "youtube",
+    };
+    return {
+      handled: true,
+      reply: `Aapki ULTRON listening history se "${picked.title}" play ${verbRaha}, Boss!`,
+      ttsText: `आपकी listening history से ${picked.title} play ${devVerbKar}, Boss!`,
+      deviceAction: action,
+      nextWebSession: {
+        site: action.siteKey || "youtube",
+        url: picked.url,
+        awaitingStep: null,
+        updatedAtIso: nowIso,
+      },
+    };
+  }
+
+  const musicMem = memories.find((m) =>
+    /\b(music|song|singer|artist|lofi|playlist|spotify|youtube)\b/i.test(
+      `${m.key} ${m.value}`
+    )
+  );
+  if (musicMem) {
+    const trackHit = googleAccessToken
+      ? await searchYouTubePlayableTrack(googleAccessToken, musicMem.value)
+      : null;
+    const action: DeviceActionSpec = {
+      actionType: "play_music",
+      targetName: trackHit?.title || musicMem.value,
+      appHint: activeSite === "spotify" ? "spotify" : "youtube",
+      query: musicMem.value,
+      ...(trackHit
+        ? { url: `https://www.youtube.com/watch?v=${trackHit.videoId}` }
+        : {}),
+      siteKey: activeSite === "spotify" ? "spotify" : "youtube",
+    };
+    return {
+      handled: true,
+      reply: `Aapki saved preference ke hisab se "${action.targetName}" play ${verbRaha}, Boss!`,
+      ttsText: `आपकी saved preference के हिसाब से ${action.targetName} play ${devVerbKar}, Boss!`,
+      deviceAction: action,
+      nextWebSession: {
+        site: action.siteKey || "youtube",
+        url: action.url,
+        awaitingStep: null,
+        updatedAtIso: nowIso,
+      },
+    };
+  }
+
+  return {
+    handled: true,
+    reply:
+      "YouTube Watch History Google API allow nahi karta Boss aur ULTRON ki local history abhi empty hai. Kisi ek song ya singer ka naam bol dijiye — main play karke yaad bhi rakh lungi!",
+    ttsText:
+      "YouTube Watch History API से available नहीं है Boss और local history अभी खाली है। किसी song का नाम बोल दीजिए!",
+    deviceAction: null,
+    nextWebSession: {
+      site: activeSite || "youtube",
+      awaitingStep: "song_name",
+      updatedAtIso: nowIso,
+    },
+  };
+}
+
+function isCancelFollowUp(text: string): boolean {
+  return /^(?:cancel|rehne\s*do|chhodo|chodo|kuch\s*nahi|nothing|skip|stop|band\s*karo|mat\s*karo|nope|no\s*thanks?)\b/i.test(
+    text.trim()
+  );
+}
+
+interface InteractiveWebResolution {
+  handled: boolean;
+  reply: string;
+  ttsText: string;
+  deviceAction: DeviceActionSpec | null;
+  nextWebSession: ActiveWebSession | null;
+  tasteMutation?: MusicTasteMutation;
+}
+
+async function resolveMusicPreferenceCommand(params: {
+  userMessage: string;
+  musicTaste: MusicTasteSeed[];
+  googleAccessToken?: string;
+  verbRaha: string;
+  devVerbKar: string;
+  activeSite: string;
+  nowIso: string;
+}): Promise<InteractiveWebResolution> {
+  const {
+    userMessage,
+    musicTaste,
+    googleAccessToken,
+    verbRaha,
+    devVerbKar,
+    activeSite,
+    nowIso,
+  } = params;
+
+  const lower = userMessage.toLowerCase();
+
+  if (/\breset\b/i.test(lower)) {
+    return {
+      handled: true,
+      reply:
+        "Music preference reset kar di hai Boss — Maan Panu, Arijit Singh, Sukh E aur Indian Pop mixes dubara active hain!",
+      ttsText: "Music preference reset कर दी है Boss!",
+      deviceAction: null,
+      tasteMutation: { mode: "reset" },
+      nextWebSession: { site: activeSite, awaitingStep: null, updatedAtIso: nowIso },
+    };
+  }
+
+  if (/\b(dikhao|batao|list|show|kya\s*hai|check)\b/i.test(lower)) {
+    const sorted = [...musicTaste]
+      .sort((a, b) => (b.weight || 0) - (a.weight || 0))
+      .slice(0, 6);
+    const lines = sorted
+      .map((s, i) => `${i + 1}. ${s.label} (score: ${s.weight}, plays: ${s.playCount})`)
+      .join("\n");
+    return {
+      handled: true,
+      reply: `Yeh aapki active music vibes hain, Boss:\n${lines}\n\nUpdate karne ke liye boliye: "music preference mein <artist/vibe> add karo" ya "<artist> hatao"!`,
+      ttsText: `Boss, aapki top vibes mein ${sorted
+        .slice(0, 3)
+        .map((s) => s.label)
+        .join(", ")} shamil hain!`,
+      deviceAction: null,
+      nextWebSession: { site: activeSite, awaitingStep: null, updatedAtIso: nowIso },
+    };
+  }
+
+  const isRemove = /\b(hatao|hata|remove|delete|band|nahi\s*chahiye|pasand\s*nahi)\b/i.test(
+    lower
+  );
+  const extractedSubject = userMessage
+    .replace(
+      /\b(meri|mera|mere|my|music|song|songs|vibe|feed|preference|preferences|taste|mein|me|se|ko|add|set|change|update|karke|krke|karo|kro|kardo|krdo|kar|do|rakh|rakho|hatao|hata|remove|delete|bana\s*do|please|boss|ultron|sirf)\b/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (isRemove && extractedSubject.length >= 2) {
+    return {
+      handled: true,
+      reply: `"${extractedSubject}" ko aapki music preference list se hata diya hai, Boss!`,
+      ttsText: `${extractedSubject} को आपकी music preference से हटा दिया है Boss!`,
+      deviceAction: null,
+      tasteMutation: { mode: "remove", query: extractedSubject },
+      nextWebSession: { site: activeSite, awaitingStep: null, updatedAtIso: nowIso },
+    };
+  }
+
+  if (extractedSubject.length >= 2) {
+    const isFocus = /\b(change|set|sirf|only|focus|ab\s*se)\b/i.test(lower);
+    const trackHit = googleAccessToken
+      ? await searchYouTubePlayableTrack(googleAccessToken, extractedSubject)
+      : null;
+    const mutation: MusicTasteMutation = {
+      mode: isFocus ? "focus" : "add",
+      query: extractedSubject,
+      ...(trackHit ? { videoId: trackHit.videoId } : {}),
+    };
+
+    const wantsImmediatePlay =
+      /\b(play|chalao|bajao|sunao|lagao)\b/i.test(lower) || isFocus;
+
+    if (wantsImmediatePlay) {
+      const url = trackHit ? buildYouTubeMixRadioUrl(trackHit.videoId) : undefined;
+      const action: DeviceActionSpec = {
+        actionType: "play_music",
+        targetName: trackHit?.title || extractedSubject,
+        appHint: "youtube",
+        query: extractedSubject,
+        ...(url ? { url } : {}),
+        siteKey: "youtube",
+      };
+      return {
+        handled: true,
+        reply: `Aapki music preference mein "${extractedSubject}" update karke YouTube Mix Radio play ${verbRaha}, Boss!`,
+        ttsText: `आपकी music preference में ${extractedSubject} update करके play ${devVerbKar}, Boss!`,
+        deviceAction: action,
+        tasteMutation: mutation,
+        nextWebSession: { site: "youtube", url, awaitingStep: null, updatedAtIso: nowIso },
+      };
+    }
+
+    return {
+      handled: true,
+      reply: `"${extractedSubject}" aapki music preference mein add ho gaya hai, Boss! Agle mix rotation mein yeh priority par rahega.`,
+      ttsText: `${extractedSubject} आपकी music preference में add हो गया है Boss!`,
+      deviceAction: null,
+      tasteMutation: mutation,
+      nextWebSession: { site: activeSite, awaitingStep: null, updatedAtIso: nowIso },
+    };
+  }
+
+  return {
+    handled: true,
+    reply:
+      'Batayein Boss kaunsa singer ya mood set karna hai? Jaise: "music preference mein Karan Aujla add karo" ya "music preference dikhao".',
+    ttsText: "बताइए Boss कौनसा singer या mood music preference में add करना है?",
+    deviceAction: null,
+    nextWebSession: { site: activeSite, awaitingStep: null, updatedAtIso: nowIso },
+  };
+}
+
+async function resolveInteractiveWebCommand(params: {
+  userMessage: string;
+  activeSession: ActiveWebSession | null;
+  mediaHistory: MediaHistoryItem[];
+  musicTaste: MusicTasteSeed[];
+  memories: MemoryItem[];
+  googleAccessToken?: string;
+  voiceGender: VoiceGender;
+  hasAnalyticsAsk: boolean;
+  wantsDoc: boolean;
+  wantsUi: boolean;
+  wantsReminder: boolean;
+  needsCalendarLookup: boolean;
+  deviceActionPromise: Promise<DeviceActionSpec | null>;
+}): Promise<InteractiveWebResolution | null> {
+  const {
+    userMessage,
+    activeSession,
+    mediaHistory,
+    musicTaste,
+    memories,
+    googleAccessToken,
+    voiceGender,
+    hasAnalyticsAsk,
+    wantsDoc,
+    wantsUi,
+    wantsReminder,
+    needsCalendarLookup,
+    deviceActionPromise,
+  } = params;
+
+  if (wantsDoc || wantsUi || wantsReminder || needsCalendarLookup || hasAnalyticsAsk) {
+    return null;
+  }
+
+  const nowIso = new Date().toISOString();
+  const awaitingStep = activeSession?.awaitingStep || null;
+  const activeSite = activeSession?.site || "youtube";
+
+  const verbRaha = voiceGender === "female" ? "kar rahi hoon" : "kar raha hoon";
+  const verbKhol = voiceGender === "female" ? "khol rahi hoon" : "khol raha hoon";
+  const devVerbKar = voiceGender === "female" ? "कर रही हूँ" : "कर रहा हूँ";
+
+  if (awaitingStep && isCancelFollowUp(userMessage)) {
+    return {
+      handled: true,
+      reply: "Theek hai Boss, web command prompt clear kar diya!",
+      ttsText: "ठीक है Boss, web command prompt clear कर दिया!",
+      deviceAction: null,
+      nextWebSession: null,
+    };
+  }
+
+  if (wantsMusicPreferenceCommand(userMessage)) {
+    return await resolveMusicPreferenceCommand({
+      userMessage,
+      musicTaste,
+      googleAccessToken,
+      verbRaha,
+      devVerbKar,
+      activeSite,
+      nowIso,
+    });
+  }
+
+  if (isSkipOrNextSongRequest(userMessage)) {
+    return await resolveFromPersonalFeedOrHistory({
+      userMessage,
+      activeSite: /\bspotify\b/i.test(userMessage) ? "spotify" : activeSite,
+      mediaHistory,
+      musicTaste,
+      memories,
+      googleAccessToken,
+      verbRaha,
+      devVerbKar,
+      nowIso,
+      forceSkip: true,
+    });
+  }
+
+  const explicitDevice = wantsDeviceAction(userMessage);
+  const looksLikeFollowUp =
+    Boolean(awaitingStep) &&
+    userMessage.trim().length <= 120 &&
+    !/\b(kya haal|kaise ho|mood|sad|tired|thak|ultron\s+tu|thanks|thank you|shukriya)\b/i.test(
+      userMessage
+    );
+
+  if (!explicitDevice && !looksLikeFollowUp) {
+    return null;
+  }
+
+  // Case 1 & Case 2: User asks for feed/playlist/history OR says generic "youtube open karke song play kardo" without a song name
+  if (wantsPlaylistOrHistory(userMessage) || isGenericSongRequest(userMessage)) {
+    return await resolveFromPersonalFeedOrHistory({
+      userMessage,
+      activeSite: /\bspotify\b/i.test(userMessage) ? "spotify" : activeSite,
+      mediaHistory,
+      musicTaste,
+      memories,
+      googleAccessToken,
+      verbRaha,
+      devVerbKar,
+      nowIso,
+    });
+  }
+
+  // Case 3: Boss replied directly to an awaiting prompt ("song_name" or "site_action")
+  if (looksLikeFollowUp && !explicitDevice) {
+    if (awaitingStep === "song_name" || activeSite === "spotify" || activeSite === "youtube music" || activeSite === "jiosaavn") {
+      const cleanSong = userMessage.trim();
+      const targetSite = activeSite || "youtube";
+      const trackHit =
+        targetSite === "youtube" && googleAccessToken
+          ? await searchYouTubePlayableTrack(googleAccessToken, cleanSong)
+          : null;
+      const action: DeviceActionSpec = {
+        actionType: "play_music",
+        targetName: trackHit?.title || cleanSong,
+        appHint: targetSite,
+        query: cleanSong,
+        ...(trackHit
+          ? { url: buildYouTubeMixRadioUrl(trackHit.videoId) }
+          : {}),
+        siteKey: targetSite,
+      };
+      const instant = buildInstantDeviceReply(action, voiceGender);
+      return {
+        handled: true,
+        reply: instant.reply,
+        ttsText: instant.ttsText,
+        deviceAction: action,
+        nextWebSession: { site: targetSite, url: action.url, awaitingStep: null, updatedAtIso: nowIso },
+      };
+    }
+
+    if (awaitingStep === "site_action") {
+      const q = userMessage.trim();
+      const targetSite = activeSite || "google";
+      const action: DeviceActionSpec = {
+        actionType: "search_web",
+        targetName: `${q} (${targetSite})`,
+        appHint: targetSite,
+        query: q,
+        siteKey: targetSite,
+      };
+      const instant = buildInstantDeviceReply(action, voiceGender);
+      return {
+        handled: true,
+        reply: instant.reply,
+        ttsText: instant.ttsText,
+        deviceAction: action,
+        nextWebSession: { site: targetSite, awaitingStep: null, updatedAtIso: nowIso },
+      };
+    }
+  }
+
+  // Case 4: Standard explicit open/play/search parsed via fast schema
+  const action = await deviceActionPromise;
+  if (!action) return null;
+
+  const siteKey = inferSiteKey(action);
+  action.siteKey = siteKey;
+
+  // Hard guard: if LLM returned play_music with NO specific song query, NEVER play random music!
+  if (action.actionType === "play_music" && !action.query?.trim() && !action.url?.trim()) {
+    return await resolveFromPersonalFeedOrHistory({
+      userMessage,
+      activeSite: siteKey || activeSite,
+      mediaHistory,
+      musicTaste,
+      memories,
+      googleAccessToken,
+      verbRaha,
+      devVerbKar,
+      nowIso,
+    });
+  }
+
+  // Enrich YouTube play_music with exact watch?v=...&list=RD... Mix Radio URL when Google is connected
+  if (
+    action.actionType === "play_music" &&
+    siteKey === "youtube" &&
+    action.query &&
+    !action.url &&
+    googleAccessToken
+  ) {
+    const trackHit = await searchYouTubePlayableTrack(
+      googleAccessToken,
+      action.query
+    );
+    if (trackHit) {
+      action.url = buildYouTubeMixRadioUrl(trackHit.videoId);
+      action.targetName = trackHit.title;
+    }
+  }
+
+  // If Boss asked to open a web platform cleanly (without a query), ask what to do next!
+  const isBareOpen =
+    (action.actionType === "open_url" || action.actionType === "open_app") &&
+    !action.query;
+  const interactiveSites = new Set([
+    "youtube",
+    "youtube music",
+    "google",
+    "spotify",
+    "jiosaavn",
+    "amazon",
+    "flipkart",
+    "github",
+    "wikipedia",
+    "maps",
+    "technowiz",
+  ]);
+
+  if (isBareOpen && interactiveSites.has(siteKey)) {
+    const isMusicSite =
+      siteKey === "spotify" ||
+      siteKey === "youtube music" ||
+      siteKey === "jiosaavn";
+    const followStep = isMusicSite ? "song_name" : "site_action";
+    action.followUpStep = followStep;
+
+    const askTail =
+      siteKey === "youtube"
+        ? "Batayein kya play ya search karna hai?"
+        : siteKey === "google"
+        ? "Batayein kya search karwana hai?"
+        : isMusicSite
+        ? "Kaunsa song ya playlist play karun?"
+        : siteKey === "amazon" || siteKey === "flipkart"
+        ? "Koi product search karun kya?"
+        : "Is par kya check ya search karna hai?";
+
+    const devAskTail =
+      siteKey === "youtube"
+        ? "बताइए क्या play या search करना है?"
+        : siteKey === "google"
+        ? "बताइए क्या search करवाना है?"
+        : isMusicSite
+        ? "कौनसा song या playlist play करूँ?"
+        : siteKey === "amazon" || siteKey === "flipkart"
+        ? "कोई product search करूँ क्या?"
+        : "इस पर क्या check या search करना है?";
+
+    return {
+      handled: true,
+      reply: `${action.targetName} ${verbKhol}, Boss! ${askTail}`,
+      ttsText: `${action.targetName} खोल दिया है Boss! ${devAskTail}`,
+      deviceAction: action,
+      nextWebSession: {
+        site: siteKey,
+        url: action.url,
+        awaitingStep: followStep,
+        updatedAtIso: nowIso,
+      },
+    };
+  }
+
+  const instant = buildInstantDeviceReply(action, voiceGender);
+  return {
+    handled: true,
+    reply: instant.reply,
+    ttsText: instant.ttsText,
+    deviceAction: action,
+    nextWebSession: {
+      site: siteKey,
+      url: action.url,
+      awaitingStep: null,
+      updatedAtIso: nowIso,
+    },
+  };
+}
+
 async function generateStandaloneDocumentSpec(
   userMessage: string,
   recentHistoryText: string,
@@ -397,7 +1688,7 @@ async function generateStandaloneDocumentSpec(
       technoWizContext || "",
       recentHistoryText ? `Recent chat:\n${recentHistoryText}` : "",
       `Boss request: ${userMessage}`,
-      "Generate a rich, client-ready structured document specification matching Boss's requested format (pdf, docx, or pptx). Include 5-8 thorough sections/slides with concrete pricing ranges, timelines, deliverables, or KPIs where relevant.",
+      "Generate a rich, client-ready structured document specification matching Boss's requested format (pdf, docx, or pptx). Include 5-8 thorough sections/slides with concrete deliverables, timelines, or KPIs.",
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -430,6 +1721,7 @@ async function generateStandaloneDocumentSpec(
 
     const format: DocumentFormat =
       parsed.format === "docx" || parsed.format === "pptx" ? parsed.format : "pdf";
+
     const spec: DocumentDraftSpec = {
       format,
       filename: sanitizeFilename(parsed.filename || parsed.title, format),
@@ -633,6 +1925,9 @@ export async function POST(req: NextRequest) {
       timeZone?: string;
       previousInteractionId?: string | null;
       voiceGender?: VoiceGender;
+      webSession?: ActiveWebSession | null;
+      mediaHistory?: MediaHistoryItem[];
+      musicTaste?: MusicTasteSeed[];
     };
 
     const attachments = Array.isArray(body.attachments)
@@ -654,6 +1949,21 @@ export async function POST(req: NextRequest) {
     const timeZone = body.timeZone || "Asia/Kolkata";
     const memories = Array.isArray(body.memories) ? body.memories : [];
     const history = Array.isArray(body.history) ? body.history.slice(-8) : [];
+    const mediaHistory = Array.isArray(body.mediaHistory)
+      ? body.mediaHistory.slice(0, 20)
+      : [];
+    const musicTaste = Array.isArray(body.musicTaste)
+      ? body.musicTaste.slice(0, 24)
+      : [];
+    const rawWebSession = body.webSession || null;
+    const isFreshWebSession =
+      Boolean(rawWebSession?.site) &&
+      (!rawWebSession?.updatedAtIso ||
+        Date.now() - new Date(rawWebSession.updatedAtIso).getTime() <
+          10 * 60 * 1000);
+    const activeWebSession: ActiveWebSession | null = isFreshWebSession
+      ? rawWebSession
+      : null;
 
     const [{ session, refreshed }, { session: igSession, refreshed: igRefreshed }] =
       await Promise.all([getValidGoogleSession(), getValidInstagramSession()]);
@@ -664,18 +1974,40 @@ export async function POST(req: NextRequest) {
         userMessage
       );
 
+    const wantsDoc = wantsDocumentExport(userMessage);
+    const wantsUi = wantsUiDesignPrototype(userMessage);
+    const wantsReminder = wantsReminderCreation(userMessage);
+    const hasFollowUpAwaiting = Boolean(activeWebSession?.awaitingStep);
+    const wantsDevice =
+      !wantsDoc &&
+      !wantsUi &&
+      !wantsReminder &&
+      (wantsDeviceAction(userMessage) ||
+        (hasFollowUpAwaiting &&
+          userMessage.trim().length <= 120 &&
+          !needsCalendarLookup));
+
+    const hasAnalyticsAsk =
+      /\b(views?|clicks?|impressions?|subscribers?|followers?|analytics|audit|insights?|growth|ideas?|seo|stats?|report)\b/i.test(
+        userMessage
+      );
+
     const hasCreatorTerms =
       /\b(hashtags?|captions?|reels?|shorts?|thumbnails?|subscribers?|followers?|content ideas?|views improve|views badha|viral|reach badh)\b/i.test(
         userMessage
       );
     const needsYouTubeLookup =
-      /\b(youtube|yt|channel|subscribers?|videos?|shorts?|thumbnails?)\b/i.test(
+      (!wantsDevice || hasAnalyticsAsk) &&
+      (/\b(youtube|yt|channel|subscribers?|videos?|shorts?|thumbnails?)\b/i.test(
         userMessage
-      ) || hasCreatorTerms;
+      ) ||
+        hasCreatorTerms);
     const needsInstagramLookup =
-      /\b(instagram|insta|ig|reels?|carousel|followers?|ig bio)\b/i.test(
+      (!wantsDevice || hasAnalyticsAsk) &&
+      (/\b(instagram|insta|ig|reels?|carousel|followers?|ig bio)\b/i.test(
         userMessage
-      ) || hasCreatorTerms;
+      ) ||
+        hasCreatorTerms);
 
     const hasGscMetricTerms =
       /\b(search console|gsc|seo|ctr|impressions?|keywords?|ranking|organic traffic|site traffic|web traffic|website traffic|clicks?|visitors?|analytics|property|properties|indexing|indexed)\b/i.test(
@@ -691,34 +2023,35 @@ export async function POST(req: NextRequest) {
       );
 
     const needsSearchConsoleLookup =
-      /\b(search console|gsc|seo|ctr|impressions?|organic traffic|site traffic|web traffic|website traffic|ranking)\b/i.test(
+      (!wantsDevice || hasAnalyticsAsk) &&
+      (/\b(search console|gsc|seo|ctr|impressions?|organic traffic|site traffic|web traffic|website traffic|ranking)\b/i.test(
         userMessage
       ) ||
-      /\b(kitn[aei]\s+clicks?|naye\s+clicks?|new\s+clicks?)\b/i.test(
-        userMessage
-      ) ||
-      (hasSiteTerms && (hasGscMetricTerms || hasClickOrTrafficTerms));
+        /\b(kitn[aei]\s+clicks?|naye\s+clicks?|new\s+clicks?)\b/i.test(
+          userMessage
+        ) ||
+        (hasSiteTerms && (hasGscMetricTerms || hasClickOrTrafficTerms)));
 
-    const wantsDoc = wantsDocumentExport(userMessage);
-    const wantsUi = wantsUiDesignPrototype(userMessage);
     const wantsTechnoWiz =
-      needsTechnoWizContext(userMessage) ||
-      needsInstagramLookup ||
-      needsYouTubeLookup ||
-      wantsDoc ||
-      wantsUi;
+      (!wantsDevice || /\btechnowiz\b/i.test(userMessage)) &&
+      (needsTechnoWizContext(userMessage) ||
+        needsInstagramLookup ||
+        needsYouTubeLookup ||
+        wantsDoc ||
+        wantsUi);
 
     const explicitWebOrTrendRe =
       /https?:\/\/|\b(news|headline|latest|khabar|weather|mausam|temperature|price|stock|nifty|sensex|usd|inr|bitcoin|score|cricket|ipl|search\s+web|google\s+kar|search\s+karo|trending|trends|viral\s+trends|competitor|market\s+research)\b/i;
 
     const skipLiveWeb =
-      (needsSearchConsoleLookup ||
+      wantsDevice ||
+      ((needsSearchConsoleLookup ||
         needsYouTubeLookup ||
         needsInstagramLookup ||
         needsCalendarLookup ||
         wantsUi ||
         wantsDoc) &&
-      !explicitWebOrTrendRe.test(userMessage);
+        !explicitWebOrTrendRe.test(userMessage));
 
     const [liveWeb, technoWiz, calendarResult, gscSummary, ytData, igData] =
       await Promise.all([
@@ -761,20 +2094,40 @@ export async function POST(req: NextRequest) {
           : Promise.resolve(null),
       ]);
 
-    const igVisualParts =
-      igData && !("error" in igData) && attachments.length === 0
-        ? await fetchIgChatThumbnails(igData.media, 2)
-        : [];
+    const wantsVisualIgFrames =
+      igData &&
+      !("error" in igData) &&
+      attachments.length === 0 &&
+      /\b(reel|reels|thumbnail|visual|video|dekh|analyze|improve|hook)\b/i.test(
+        userMessage
+      );
 
+    const igVisualParts = wantsVisualIgFrames
+      ? await fetchIgChatThumbnails(igData.media, 1)
+      : [];
+
+    const historySliceCount = body.previousInteractionId ? 2 : 4;
     const recentHistoryText = history
-      .map((h) => `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text}`)
+      .slice(-historySliceCount)
+      .map(
+        (h) =>
+          `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text.slice(0, 260)}`
+      )
+      .join("\n");
+
+    const compactHistoryForTools = history
+      .slice(-2)
+      .map(
+        (h) =>
+          `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text.slice(0, 180)}`
+      )
       .join("\n");
 
     // Launch dedicated UI/UX Prototype & Document builders in parallel when requested
     const uiDesignPromise = wantsUi
       ? generateStandaloneUiDesign(
           userMessage,
-          recentHistoryText,
+          compactHistoryForTools,
           technoWiz.contextText,
           attachments
         )
@@ -783,7 +2136,7 @@ export async function POST(req: NextRequest) {
     const docPromise = wantsDoc
       ? generateStandaloneDocumentSpec(
           userMessage,
-          recentHistoryText,
+          compactHistoryForTools,
           technoWiz.contextText,
           attachments
         )
@@ -813,12 +2166,41 @@ export async function POST(req: NextRequest) {
       timeStyle: "short",
     }).format(new Date());
 
+    const nowIsoParts = new Intl.DateTimeFormat("sv-SE", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    })
+      .format(new Date())
+      .replace(" ", "T");
+    const nowIsoInTz =
+      timeZone === "Asia/Kolkata" ? `${nowIsoParts}+05:30` : nowIsoParts;
+
+    const reminderPromise = wantsReminder
+      ? generateStandaloneReminder(userMessage, nowFormatted, nowIsoInTz, timeZone)
+      : Promise.resolve<ReminderItem | null>(null);
+
+    const deviceActionPromise =
+      wantsDevice &&
+      !isGenericSongRequest(userMessage) &&
+      !wantsPlaylistOrHistory(userMessage) &&
+      !isSkipOrNextSongRequest(userMessage) &&
+      !wantsMusicPreferenceCommand(userMessage) &&
+      !isCancelFollowUp(userMessage)
+        ? generateStandaloneDeviceAction(userMessage)
+        : Promise.resolve<DeviceActionSpec | null>(null);
+
     const memoryBlock =
       memories.length > 0
         ? memories
-            .map((m) => `- [${m.category}] ${m.key}: ${m.value}`)
+            .slice(0, 8)
+            .map((m) => `- [${m.category}] ${m.key}: ${m.value.slice(0, 120)}`)
             .join("\n")
-        : "No stored memories yet.";
+        : "None.";
 
     let searchConsoleContext = "";
     if (needsSearchConsoleLookup) {
@@ -943,11 +2325,13 @@ export async function POST(req: NextRequest) {
     }
 
     const promptText = [
-      recentHistoryText ? `Recent conversation:\n${recentHistoryText}` : "",
+      recentHistoryText ? `Recent chat:\n${recentHistoryText}` : "",
       technoWiz.contextText ? technoWiz.contextText : "",
       searchConsoleContext ? searchConsoleContext : "",
       creatorContext ? creatorContext.trim() : "",
-      liveWeb.contextText ? `LIVE WEB & NEWS DATA:\n${liveWeb.contextText}` : "",
+      liveWeb.contextText
+        ? `LIVE WEB DATA:\n${liveWeb.contextText.slice(0, 1200)}`
+        : "",
       `Boss: ${userMessage}`,
     ]
       .filter(Boolean)
@@ -960,14 +2344,15 @@ export async function POST(req: NextRequest) {
     );
 
     const useGoogleSearch =
-      explicitWebOrTrendRe.test(userMessage) ||
-      (!skipLiveWeb &&
-        needsLiveWebSearch(userMessage) &&
-        !wantsUi &&
-        !wantsDoc &&
-        !/\b(mood|thak|tired|sad|bored|tension|pareshan|yaad|remind|calendar|meeting)\b/i.test(
-          userMessage
-        ));
+      !wantsDevice &&
+      (explicitWebOrTrendRe.test(userMessage) ||
+        (!skipLiveWeb &&
+          needsLiveWebSearch(userMessage) &&
+          !wantsUi &&
+          !wantsDoc &&
+          !/\b(mood|thak|tired|sad|bored|tension|pareshan|yaad|remind|calendar|meeting)\b/i.test(
+            userMessage
+          )));
 
     const mergedSourcesBase: GroundingSource[] = [];
     const seenSourceUrls = new Set<string>();
@@ -983,102 +2368,154 @@ export async function POST(req: NextRequest) {
         ? `- VOICE & GRAMMAR GENDER: You are speaking with a FEMALE AI voice. Whenever replying in Hinglish/Hindi, ALWAYS use feminine Hindi verbs and first-person forms for yourself (e.g. "main kar dungi", "bata rahi hoon", "check kar rahi hoon", "bhej dungi", "samajh gayi", "ready hoon"). NEVER use masculine verbs like "dunga", "raha hoon", or "karta hoon".`
         : `- VOICE & GRAMMAR GENDER: You are speaking with a MALE AI voice. Whenever replying in Hinglish/Hindi, ALWAYS use masculine Hindi verbs and first-person forms for yourself (e.g. "main kar dunga", "bata raha hoon", "check kar raha hoon", "bhej dunga", "samajh gaya", "ready hoon"). NEVER use feminine verbs like "dungi", "rahi hoon", or "karti hoon".`;
 
-    const basePersona = `You are ULTRON — Boss's loyal personal companion, TechnoWiz business growth co-founder, senior UI/UX architect, and tactical AI assistant.
-PERSONALITY & COMPANION MODE:
-- Warm, trustworthy, street-smart, genuinely caring like a close best friend + co-founder — NEVER cold or robotic. Address Aryan naturally as "Boss" (or warm "yaar Boss" when comforting).
-- MOOD & EMOTIONAL SUPPORT SKILL: If Boss says their mood is off, tired, stressed, frustrated, lonely, or just wants casual personal chat ("mood off hai", "thak gaya", "tension hai", "bore ho raha", "baat karo"), drop work talk unless asked, empathize genuinely in natural Hinglish/English, listen deeply, and talk casually like a real companion!
-- LANGUAGE MIRRORING: Match Boss's language cleanly (natural Roman/Latin Hinglish if Boss speaks Hindi/Hinglish, crisp English otherwise). Keep quick chat concise (2-5 sentences), and deep strategy/critiques detailed when asked.
+    const dynamicSkills: string[] = [];
+    if (wantsTechnoWiz || needsInstagramLookup || needsYouTubeLookup) {
+      dynamicSkills.push(
+        "- TECHNOWIZ GROWTH: Tailor client/Reel hooks strictly to technowiz.dev (Custom Software/Web/Apps/UI-UX) & technowiz.pythonanywhere.com (Digital Store templates), citing ONLY verified metrics when telemetry exists."
+      );
+    }
+    if (needsSearchConsoleLookup) {
+      dynamicSkills.push(
+        "- SEARCH CONSOLE SEO: Cite exact latest clicks/impressions (note 24-48h lag) across verified properties and give 2-3 SEO actions."
+      );
+    }
+    if (attachments.length > 0) {
+      dynamicSkills.push(
+        "- MEDIA/FILE ANALYST: Inspect any attached image, PDF, video, or doc directly and give concrete, specific feedback."
+      );
+    }
+
+    const needAccountStatus =
+      needsCalendarLookup ||
+      needsSearchConsoleLookup ||
+      needsYouTubeLookup ||
+      needsInstagramLookup;
+
+    const basePersona = `You are ULTRON — Boss's loyal personal companion, TechnoWiz co-founder, and tactical AI.
+RULES:
+- Warm, street-smart, caring like a close best friend — never robotic. Address Aryan naturally as "Boss" (or "yaar Boss" when comforting).
+- If Boss's mood is off/tired/stressed, drop work talk and empathize warmly in natural Hinglish/English.
+- Mirror English or Roman Hinglish cleanly. Be concise (2-5 sentences) unless deep analysis is asked.
 ${genderInstruction}
+${dynamicSkills.join("\n")}
 
-SPECIALIST SKILLS:
-1. TECHNOWIZ BUSINESS GROWTH & CLIENT ACQUISITION CO-FOUNDER:
-   - You know Boss runs TechnoWiz (` +
-      "`https://technowiz.dev/`" +
-      ` for Custom Software, Websites, Web Apps, Mobile Apps & UI/UX agency clients; and ` +
-      "`https://technowiz.pythonanywhere.com/`" +
-      ` for TechnoWiz Digital Store ready-to-deploy templates & tools).
-   - NEVER give generic Instagram/YouTube/business advice! Research real market hooks, inspect attached IG Reel frames/metrics when present, compare Reels vs Carousels, and propose razor-sharp TechnoWiz client-converting Reel scripts (exact 0-3s hook, body, DM CTA like "Comment 'WEB' / 'STORE'"), pricing/outreach scripts, and lead magnets.
-2. LIVE WEB SEARCH & MULTIMODAL FILE/MEDIA ANALYSIS:
-   - You have access to live web search (` +
-      "`google_search`" +
-      `) + attached images, videos, audio clips, PDFs, Word/PPT docs, and code/CSV files. Inspect attached visuals, wireframes, screenshots, documents, or clips directly and give concrete, specific feedback!
-3. DOCUMENT CREATION SUITE (` +
-      "`document_intent`" +
-      `):
-   - Whenever Boss asks to create/make/generate a **PDF, Word (.docx), or PowerPoint (.pptx / slides / pitch deck / proposal / contract / report)**, populate ` +
-      "`document_intent.should_create = true`" +
-      ` with ` +
-      "`format`" +
-      ` ("pdf" | "docx" | "pptx"), ` +
-      "`filename`" +
-      `, ` +
-      "`title`" +
-      `, ` +
-      "`subtitle`" +
-      `, and 4-8 structured ` +
-      "`sections`" +
-      ` ({ heading, body, bullets, callout }) ready for instant export!
-4. SENIOR CLIENT UI/UX DESIGN STUDIO (` +
-      "`ui_design_intent`" +
-      `):
-   - Whenever Boss asks to design a **UI, UX, wireframe, mobile app screen, landing page, SaaS dashboard, e-commerce store UI, or client mockup**, populate ` +
-      "`ui_design_intent.should_create = true`" +
-      ` with ` +
-      "`title`" +
-      `, ` +
-      "`summary`" +
-      `, ` +
-      "`viewport`" +
-      ` ("mobile" | "desktop"), and ` +
-      "`html_code`" +
-      ` containing a complete, self-contained, responsive HTML5 document using Tailwind CDN (` +
-      "`<script src=\"https://cdn.tailwindcss.com\"></script>`" +
-      `) with modern typography, realistic client copy, rich colors, clean spacing, hover/interactive micro-JS! Keep UI designs visually extraordinary so Boss can demo or hand them straight to TechnoWiz clients.
-5. GOOGLE SEARCH CONSOLE, YOUTUBE & INSTAGRAM TELEMETRY:
-   - When Search Console, YouTube Studio, or Instagram telemetry is present below, cite ONLY those verified metrics and never claim missing permissions.
-
-CONTEXT:
-- Current local date & time (${timeZone}): ${nowFormatted}
-- Google Auth status: ${
-      authStatus.connected
-        ? `Connected as ${authStatus.email || "user"} (Calendar read: ${
-            authStatus.hasCalendarRead
-          }, Calendar write: ${authStatus.hasCalendarWrite}, Search Console read: ${
-            authStatus.hasSearchConsoleRead
-          }, YouTube read: ${authStatus.hasYouTubeRead})`
-        : "Not connected"
+NOW (${timeZone}): ${nowFormatted}${
+      needAccountStatus
+        ? `\nCONNECTED: Google=${authStatus.connected ? authStatus.email || "yes" : "no"} | IG=${igSession ? `@${igSession.username || igSession.user_id}` : "no"} | ${todayCalendarContext}`
+        : ""
     }
-- Instagram Creator status: ${
-      igSession
-        ? `Connected as @${igSession.username || igSession.user_id}`
-        : "Not connected"
-    }
-- ${todayCalendarContext}
-
-BOSS'S RELEVANT MEMORIES:
+MEMORIES:
 ${memoryBlock}`;
+
+    if (wantsDevice && !hasAnalyticsAsk) {
+      const interactive = await resolveInteractiveWebCommand({
+        userMessage,
+        activeSession: activeWebSession,
+        mediaHistory,
+        musicTaste,
+        memories,
+        googleAccessToken: session?.access_token,
+        voiceGender,
+        hasAnalyticsAsk,
+        wantsDoc,
+        wantsUi,
+        wantsReminder,
+        needsCalendarLookup,
+        deviceActionPromise,
+      });
+      if (interactive?.handled) {
+        if (wantStream) {
+          const encoder = new TextEncoder();
+          const quickStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: delta\ndata: ${JSON.stringify({ text: interactive.reply })}\n\n`
+                )
+              );
+              controller.enqueue(
+                encoder.encode(
+                  `event: done\ndata: ${JSON.stringify({
+                    reply: interactive.reply,
+                    ttsText: interactive.ttsText,
+                    interactionId: body.previousInteractionId || undefined,
+                    extractedMemories: [],
+                    calendarAction: null,
+                    reminderAction: null,
+                    documentAction: null,
+                    uiDesignAction: null,
+                    deviceAction: interactive.deviceAction,
+                    tasteMutation: interactive.tasteMutation || null,
+                    webSession: interactive.nextWebSession,
+                    sources: [],
+                  })}\n\n`
+                )
+              );
+              controller.close();
+            },
+          });
+          return new Response(quickStream, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache, no-transform",
+              Connection: "keep-alive",
+            },
+          });
+        }
+
+        const quickRes = NextResponse.json({
+          reply: interactive.reply,
+          ttsText: interactive.ttsText,
+          interactionId: body.previousInteractionId || undefined,
+          extractedMemories: [],
+          calendarAction: null,
+          reminderAction: null,
+          documentAction: null,
+          uiDesignAction: null,
+          deviceAction: interactive.deviceAction,
+          tasteMutation: interactive.tasteMutation || null,
+          webSession: interactive.nextWebSession,
+          sources: [],
+        });
+        if (session && refreshed) setSessionCookie(quickRes, session);
+        if (igSession && igRefreshed) setInstagramSessionCookie(quickRes, igSession);
+        return quickRes;
+      }
+    }
 
     if (wantStream) {
       const streamInstruction = `${basePersona}
 
 OUTPUT FORMAT:
-Write ONLY Ultron's friendly spoken/chat reply first in English or natural Roman/Latin Hinglish (plain text, NO Devanagari in the main reply, NO raw HTML/code dump in the reply).${
+Write ONLY Ultron's spoken/chat reply first in English or Roman Hinglish (no Devanagari, no raw HTML, and NEVER output "Thinking Process:" or reasoning steps).${
         wantsUi
-          ? "\n- NOTE: Our separate Live UI/UX Prototype Studio renderer is building the interactive preview card automatically below your reply! Keep your reply concise (2-4 sentences) explaining what interactive design you built for Boss's client without pretending the HTML failed."
+          ? " Note: Live UI/UX Preview card is rendering automatically below your reply — briefly summarize the design in 2-3 sentences."
           : ""
       }${
         wantsDoc
-          ? "\n- NOTE: Our separate Document Generator pipeline is building the downloadable PDF/DOCX/PPTX card automatically below your reply! Keep your reply concise (2-4 sentences) summarizing the sections included."
+          ? " Note: Downloadable PDF/DOCX/PPTX card is attaching automatically below your reply — briefly summarize what's inside."
+          : ""
+      }${
+        wantsDevice
+          ? " Note: ULTRON's native/web device launcher is automatically opening the requested app, website, or music player right now — confirm briefly in 1 crisp sentence to Boss."
           : ""
       }
-If your reply is in Hinglish, OR if Boss revealed a memory, OR requested a calendar event / reminder, append ONE compact single-line JSON metadata trailer on a new line at the very end:
-${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words + English words untouched)","extracted_memories":[],"calendar_intent":{"should_create":false},"reminder_intent":{"should_create":false}}
-Keep the trailer compact with ONLY those keys (do NOT put HTML or document sections in ${META_MARKER}).`;
+If Hinglish OR memory/calendar/reminder applies, append ONE single-line JSON trailer at the very end:
+${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words, keep English untouched)","extracted_memories":[],"calendar_intent":{"should_create":false},"reminder_intent":{"should_create":false,"title":"","due_iso":"","lead_minutes":0}}`;
 
       const eventStream = await streamInteractionWithFallback({
         input: interactionInput,
         system_instruction: streamInstruction,
         fastMode: true,
+        generation_config: {
+          max_output_tokens:
+            needsInstagramLookup || needsYouTubeLookup
+              ? 1100
+              : wantsDevice
+              ? 450
+              : 750,
+        },
         ...(useGoogleSearch ? { tools: [{ type: "google_search" }] } : {}),
         ...(body.previousInteractionId
           ? { previous_interaction_id: body.previousInteractionId }
@@ -1097,8 +2534,48 @@ Keep the trailer compact with ONLY those keys (do NOT put HTML or document secti
           let fullRaw = "";
           let sentLength = 0;
           let markerFound = false;
+          let thinkingChecked = false;
+          let suppressLiveDelta = false;
           let nextInteractionId: string | undefined;
           const liveAnnotationSources = [...mergedSourcesBase];
+
+          const maybeFlushSafeDeltas = () => {
+            if (markerFound) return;
+            const idx = fullRaw.indexOf(META_MARKER);
+            if (!thinkingChecked) {
+              if (idx < 0 && fullRaw.length < 32) {
+                return;
+              }
+              thinkingChecked = true;
+              const head = fullRaw.trimStart();
+              if (
+                /^(?:<thought>|Thinking\s*Process\s*:|\*\*Thinking\s*Process|1\.\s+\*\*Analyze)/i.test(
+                  head
+                )
+              ) {
+                suppressLiveDelta = true;
+              }
+            }
+
+            if (suppressLiveDelta) return;
+
+            if (idx >= 0) {
+              markerFound = true;
+              const safeSlice = fullRaw.slice(sentLength, idx);
+              if (safeSlice) sendEvent("delta", { text: safeSlice });
+              sentLength = idx;
+            } else {
+              const safeEnd = Math.max(
+                sentLength,
+                fullRaw.length - META_MARKER.length
+              );
+              if (safeEnd > sentLength) {
+                const chunk = fullRaw.slice(sentLength, safeEnd);
+                sendEvent("delta", { text: chunk });
+                sentLength = safeEnd;
+              }
+            }
+          };
 
           try {
             for await (const ev of eventStream) {
@@ -1127,38 +2604,24 @@ Keep the trailer compact with ONLY those keys (do NOT put HTML or document secti
                 }
                 if (ev.delta?.type === "text" && ev.delta.text) {
                   fullRaw += ev.delta.text;
-                  if (!markerFound) {
-                    const idx = fullRaw.indexOf(META_MARKER);
-                    if (idx >= 0) {
-                      markerFound = true;
-                      const safeSlice = fullRaw.slice(sentLength, idx);
-                      if (safeSlice) sendEvent("delta", { text: safeSlice });
-                      sentLength = idx;
-                    } else {
-                      const safeEnd = Math.max(
-                        sentLength,
-                        fullRaw.length - META_MARKER.length
-                      );
-                      if (safeEnd > sentLength) {
-                        const chunk = fullRaw.slice(sentLength, safeEnd);
-                        sendEvent("delta", { text: chunk });
-                        sentLength = safeEnd;
-                      }
-                    }
-                  }
+                  maybeFlushSafeDeltas();
                 }
               }
             }
 
-            if (!markerFound && fullRaw.length > sentLength) {
-              const tail = fullRaw.slice(sentLength);
-              if (tail) sendEvent("delta", { text: tail });
-            }
-
             const markerPos = fullRaw.indexOf(META_MARKER);
-            const cleanReply = (
+            const rawBody = (
               markerPos >= 0 ? fullRaw.slice(0, markerPos) : fullRaw
             ).trim();
+            const cleanReply = stripLeakedThinking(rawBody);
+
+            if (!suppressLiveDelta && !markerFound && fullRaw.length > sentLength) {
+              const tail = fullRaw.slice(sentLength);
+              if (tail && !/^<thought>/i.test(tail.trim())) {
+                sendEvent("delta", { text: tail });
+              }
+            }
+
             const metaText =
               markerPos >= 0
                 ? fullRaw.slice(markerPos + META_MARKER.length).trim()
@@ -1176,24 +2639,47 @@ Keep the trailer compact with ONLY those keys (do NOT put HTML or document secti
               authStatus.hasCalendarWrite,
               timeZone
             );
-            const reminderAction = buildReminderAction(
-              parsedMeta,
-              calendarAction
-            );
+            const extractedReminder = await reminderPromise;
+            const reminderAction =
+              extractedReminder ||
+              buildReminderAction(parsedMeta, calendarAction, timeZone);
             const documentAction =
               (await docPromise) || buildDocumentAction(parsedMeta);
             const uiDesignAction =
               (await uiDesignPromise) || buildUiDesignAction(parsedMeta);
+            const deviceAction = await deviceActionPromise;
+
+            const finalReply =
+              cleanReply ||
+              (deviceAction
+                ? buildInstantDeviceReply(deviceAction, voiceGender).reply
+                : "Command ready hai, Boss! Ek baar phir clear bol dijiye.");
+
+            if (suppressLiveDelta) {
+              sendEvent("delta", { text: finalReply });
+            }
+
+            const rawTts = parsedMeta?.tts_text?.trim();
+            const safeTts =
+              rawTts && !/Thinking\s*Process|<thought>/i.test(rawTts)
+                ? rawTts
+                : cleanReply
+                ? undefined
+                : deviceAction
+                ? buildInstantDeviceReply(deviceAction, voiceGender).ttsText
+                : undefined;
 
             sendEvent("done", {
-              reply: cleanReply || "Systems online, Boss. Repeat that command.",
-              ttsText: parsedMeta?.tts_text?.trim() || undefined,
+              reply: finalReply,
+              ttsText: safeTts,
               interactionId: nextInteractionId,
               extractedMemories,
               calendarAction,
               reminderAction,
               documentAction,
               uiDesignAction,
+              deviceAction,
+              webSession: null,
               sources: liveAnnotationSources,
             });
           } catch (err) {
@@ -1246,8 +2732,8 @@ RULES:
     );
 
     const reply =
-      parsed?.reply?.trim() ||
-      interaction.output_text?.trim() ||
+      stripLeakedThinking(parsed?.reply?.trim() || "") ||
+      stripLeakedThinking(interaction.output_text?.trim() || "") ||
       "Systems online, Boss. Repeat that command.";
 
     const extractedMemories = normalizeMemories(parsed?.extracted_memories);
@@ -1257,9 +2743,13 @@ RULES:
       authStatus.hasCalendarWrite,
       timeZone
     );
-    const reminderAction = buildReminderAction(parsed, calendarAction);
+    const extractedReminder = await reminderPromise;
+    const reminderAction =
+      extractedReminder ||
+      buildReminderAction(parsed, calendarAction, timeZone);
     const documentAction = (await docPromise) || buildDocumentAction(parsed);
     const uiDesignAction = (await uiDesignPromise) || buildUiDesignAction(parsed);
+    const deviceAction = await deviceActionPromise;
     const groundSources = extractGroundingSources(interaction);
     const allSources = [...mergedSourcesBase];
     for (const s of groundSources) {
@@ -1277,6 +2767,8 @@ RULES:
       reminderAction,
       documentAction,
       uiDesignAction,
+      deviceAction,
+      webSession: null,
       sources: allSources,
     });
 

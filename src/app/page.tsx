@@ -16,8 +16,11 @@ import {
   Mic,
   MicOff,
   Paperclip,
+  Play,
   Radio,
   Send,
+  SkipForward,
+  Smartphone,
   Square,
   Sun,
   Trash2,
@@ -31,12 +34,16 @@ import { UiDesignPreviewCard } from "@/components/UiDesignPreviewCard";
 import { UltronCore, type CoreState } from "@/components/UltronCore";
 import { VoiceGenderToggle } from "@/components/VoiceGenderToggle";
 import {
+  applyMusicTasteMutation,
   createMemoryId,
   loadChatHistory,
+  loadMediaHistory,
   loadMeetings,
   loadMemories,
+  loadMusicTaste,
   loadVoiceGender,
   mergeExtractedMemories,
+  recordMediaFromDeviceAction,
   saveChatHistory,
   saveMeetings,
   saveMemories,
@@ -45,6 +52,8 @@ import {
 } from "@/lib/memory";
 import {
   consumePendingNativeBgCommand,
+  consumePendingNativeLaunchAction,
+  executeDeviceAction,
   getNativeBackgroundListenActive,
   isAndroidApkRuntime,
   startGoogleOAuthLogin,
@@ -53,15 +62,18 @@ import {
 } from "@/lib/native-bridge";
 import { syncReminderToCloud } from "@/lib/push-client";
 import type {
+  ActiveWebSession,
   AttachmentKind,
   CalendarDraft,
   ChatAttachment,
   ChatMessage,
+  DeviceActionSpec,
   DocumentDraftSpec,
   GroundingSource,
   MeetingSummary,
   MemoryCategory,
   MemoryItem,
+  MusicTasteMutation,
   ReminderItem,
   UiDesignSpec,
 } from "@/lib/types";
@@ -106,6 +118,9 @@ export default function UltronHomePage() {
   const [secureContextOk, setSecureContextOk] = useState(true);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [interactionId, setInteractionId] = useState<string | null>(null);
+  const [activeWebSession, setActiveWebSession] =
+    useState<ActiveWebSession | null>(null);
+  const activeWebSessionRef = useRef<ActiveWebSession | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -147,11 +162,12 @@ export default function UltronHomePage() {
         typeof window === "undefined" ? true : Boolean(window.isSecureContext);
       setSpeechSupported(hasSpeech);
       setSecureContextOk(isSecure);
-      if (!isSecure) {
-        setWakeWordEnabled(false);
-      }
       const isApk = isAndroidApkRuntime();
       setAndroidRuntime(isApk);
+      if (!isSecure || isApk || isMobileBrowser()) {
+        // Prevent mobile WebView/Chrome from repeatedly chiming the system mic beep on startup
+        setWakeWordEnabled(false);
+      }
       if (isApk) {
         void getNativeBackgroundListenActive().then((active) => {
           setBgListenActive(active);
@@ -168,6 +184,13 @@ export default function UltronHomePage() {
             }, 350);
           }
         });
+        void consumePendingNativeLaunchAction().then((action) => {
+          if (action === "quick_listen") {
+            setTimeout(() => {
+              if (!busyRef.current) startActiveMicRef.current();
+            }, 350);
+          }
+        });
       }
     });
     const onBgVoiceCommand = (ev: Event) => {
@@ -180,7 +203,21 @@ export default function UltronHomePage() {
         startActiveMicRef.current();
       }
     };
+    const onQuickListen = () => {
+      if (!busyRef.current) {
+        startActiveMicRef.current();
+      }
+    };
     window.addEventListener("ultron-bg-voice-command", onBgVoiceCommand);
+    window.addEventListener("ultron-quick-listen", onQuickListen);
+    if (
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("quickListen") === "1"
+    ) {
+      setTimeout(() => {
+        if (!busyRef.current) startActiveMicRef.current();
+      }, 450);
+    }
     const onReminderFired = (ev: Event) => {
       const custom = ev as CustomEvent<{
         item: ReminderItem;
@@ -216,6 +253,7 @@ export default function UltronHomePage() {
     window.addEventListener("ultron-call-active", onCallActive);
     return () => {
       window.removeEventListener("ultron-bg-voice-command", onBgVoiceCommand);
+      window.removeEventListener("ultron-quick-listen", onQuickListen);
       window.removeEventListener("ultron-reminder-fired", onReminderFired);
       window.removeEventListener("ultron-call-active", onCallActive);
       stopSpeaking();
@@ -421,6 +459,9 @@ export default function UltronHomePage() {
               text: m.text,
             })),
             memories: relevantMemories,
+            webSession: activeWebSessionRef.current,
+            mediaHistory: loadMediaHistory().slice(0, 12),
+            musicTaste: loadMusicTaste(),
             timeZone,
             voiceGender: loadVoiceGender(),
             previousInteractionId: interactionId,
@@ -447,6 +488,9 @@ export default function UltronHomePage() {
           reminderAction?: ReminderItem | null;
           documentAction?: DocumentDraftSpec | null;
           uiDesignAction?: UiDesignSpec | null;
+          deviceAction?: DeviceActionSpec | null;
+          tasteMutation?: MusicTasteMutation | null;
+          webSession?: ActiveWebSession | null;
           sources?: GroundingSource[];
         };
 
@@ -520,6 +564,23 @@ export default function UltronHomePage() {
           void syncReminderToCloud(donePayload.reminderAction);
         }
 
+        if (donePayload?.tasteMutation) {
+          applyMusicTasteMutation(donePayload.tasteMutation);
+        }
+
+        if (donePayload?.deviceAction) {
+          const action = donePayload.deviceAction;
+          void executeDeviceAction(action).then((execRes) => {
+            recordMediaFromDeviceAction(action, execRes.resolvedUrl);
+          });
+        }
+
+        if (donePayload && "webSession" in donePayload) {
+          const nextSess = donePayload.webSession ?? null;
+          activeWebSessionRef.current = nextSess;
+          setActiveWebSession(nextSess);
+        }
+
         const finalText =
           donePayload?.reply || streamedText.trim() || "Systems ready, Boss.";
 
@@ -533,6 +594,7 @@ export default function UltronHomePage() {
           reminderAction: donePayload?.reminderAction || null,
           documentAction: donePayload?.documentAction || null,
           uiDesignAction: donePayload?.uiDesignAction || null,
+          deviceAction: donePayload?.deviceAction || null,
           savedMemoriesCount: savedCount,
         };
 
@@ -1044,7 +1106,10 @@ export default function UltronHomePage() {
           !busyRef.current &&
           !activeRecRef.current
         ) {
-          restartTimer = setTimeout(spawnWakeRecognizer, 25);
+          restartTimer = setTimeout(
+            spawnWakeRecognizer,
+            isMobileBrowser() ? 1500 : 25
+          );
         }
       };
 
@@ -1818,6 +1883,27 @@ export default function UltronHomePage() {
 
       {/* TEXT INPUT COMMAND BAR + MULTIMODAL ATTACHMENTS */}
       <div className="w-full space-y-2">
+        {activeWebSession?.awaitingStep && (
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 text-[11px] font-mono text-cyan-200">
+            <span className="truncate">
+              {activeWebSession.awaitingStep === "song_name"
+                ? `🎵 ${activeWebSession.site.toUpperCase()} ready — song ka naam boliye ya "playlist / history se chalao"`
+                : `🌐 ${activeWebSession.site.toUpperCase()} active — boliye kya play ya search karna hai`}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                activeWebSessionRef.current = null;
+                setActiveWebSession(null);
+              }}
+              className="text-zinc-400 hover:text-white cursor-pointer shrink-0"
+              aria-label="Clear active web session"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {pendingAttachments.length > 0 && (
           <div className="flex flex-wrap gap-2">
             {pendingAttachments.map((att) => (
@@ -2028,6 +2114,64 @@ export default function UltronHomePage() {
                       minute: "2-digit",
                     })}
                     )
+                  </div>
+                )}
+
+                {msg.deviceAction && (
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-500/35 bg-cyan-500/10 px-3 py-2 text-[11px] font-mono text-cyan-100">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {msg.deviceAction.actionType === "play_music" ? (
+                        <Play className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      ) : msg.deviceAction.actionType === "open_app" ? (
+                        <Smartphone className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      ) : (
+                        <ExternalLink className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {msg.deviceAction.actionType === "play_music"
+                          ? "Playing"
+                          : msg.deviceAction.actionType === "open_app"
+                          ? "App Launch"
+                          : msg.deviceAction.actionType === "search_web"
+                          ? "Web Search"
+                          : "Opened"}
+                        :{" "}
+                        <strong className="text-white">
+                          {msg.deviceAction.targetName}
+                        </strong>
+                        {msg.deviceAction.appHint
+                          ? ` (${msg.deviceAction.appHint})`
+                          : ""}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {msg.deviceAction.actionType === "play_music" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void sendMessageRef.current("next song chalao", false);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-600/70 bg-black/60 px-2.5 py-1 text-[10px] uppercase tracking-wider text-zinc-200 hover:border-cyan-400/60 hover:text-cyan-100 transition cursor-pointer shrink-0"
+                        >
+                          <SkipForward className="w-2.5 h-2.5" />
+                          Next Mix
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (msg.deviceAction) {
+                            void executeDeviceAction(msg.deviceAction);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/50 bg-cyan-500/20 px-2.5 py-1 text-[10px] uppercase tracking-wider text-cyan-100 hover:bg-cyan-500/35 transition cursor-pointer shrink-0"
+                      >
+                        <ExternalLink className="w-2.5 h-2.5" />
+                        {msg.deviceAction.actionType === "play_music"
+                          ? "Play / Open"
+                          : "Open Now"}
+                      </button>
+                    </div>
                   </div>
                 )}
 

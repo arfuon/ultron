@@ -18,6 +18,7 @@ public final class AlarmStore {
     private static final String KEY_CUSTOM_NAME = "custom_ringtone_name";
     private static final String KEY_BG_LISTEN_ACTIVE = "bg_listen_active";
     private static final String KEY_PENDING_BG_COMMAND = "pending_bg_command";
+    private static final String KEY_PENDING_LAUNCH_ACTION = "pending_launch_action";
 
     public static final String RINGTONE_MODE_PHONE = "phone";
     public static final String RINGTONE_MODE_ULTRON = "ultron";
@@ -164,6 +165,20 @@ public final class AlarmStore {
         if (!p.contains(KEY_PENDING_BG_COMMAND)) return null;
         String val = p.getString(KEY_PENDING_BG_COMMAND, "");
         p.edit().remove(KEY_PENDING_BG_COMMAND).apply();
+        return val;
+    }
+
+    public static synchronized void setPendingLaunchAction(Context context, String action) {
+        if (action == null || action.isEmpty()) return;
+        prefs(context).edit().putString(KEY_PENDING_LAUNCH_ACTION, action).apply();
+    }
+
+    public static synchronized String consumePendingLaunchAction(Context context) {
+        SharedPreferences p = prefs(context);
+        String val = p.getString(KEY_PENDING_LAUNCH_ACTION, null);
+        if (val != null) {
+            p.edit().remove(KEY_PENDING_LAUNCH_ACTION).apply();
+        }
         return val;
     }
 }

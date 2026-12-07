@@ -8,6 +8,8 @@ import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     private static final String APP_ORIGIN = "https://ultron-seven-beta.vercel.app";
+    public static final String ACTION_QUICK_LISTEN = "com.ultron.assistant.ACTION_QUICK_LISTEN";
+    public static final String EXTRA_QUICK_LISTEN = "ultron_quick_listen";
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -25,6 +27,23 @@ public class MainActivity extends BridgeActivity {
 
     private void handleIncomingIntent(Intent intent, boolean isWarmNewIntent) {
         if (intent == null) return;
+
+        // 0. Quick Settings Tile / Home Launcher Shortcut triggers
+        if (ACTION_QUICK_LISTEN.equals(intent.getAction())
+                || intent.getBooleanExtra(EXTRA_QUICK_LISTEN, false)) {
+            if (isWarmNewIntent && getBridge() != null && getBridge().getWebView() != null) {
+                AlarmStore.consumePendingLaunchAction(this);
+                getBridge().getWebView().post(() ->
+                    getBridge().getWebView().evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('ultron-quick-listen'));",
+                        null
+                    )
+                );
+            } else {
+                AlarmStore.setPendingLaunchAction(this, "quick_listen");
+            }
+            return;
+        }
 
         // 1. Handle Google OAuth handoff deep link: com.ultron.assistant://auth?token=...&returnTo=...
         Uri data = intent.getData();
