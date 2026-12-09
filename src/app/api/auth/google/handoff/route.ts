@@ -13,7 +13,8 @@ interface HandoffPayload {
 export async function GET(req: NextRequest) {
   const token = req.nextUrl.searchParams.get("token");
   const returnTo = req.nextUrl.searchParams.get("returnTo") || "/google";
-  const safeReturnTo = returnTo.startsWith("/") ? returnTo : "/google";
+  const safeReturnTo =
+    returnTo.startsWith("/") && !returnTo.startsWith("//") ? returnTo : "/google";
 
   if (!token) {
     return NextResponse.redirect(

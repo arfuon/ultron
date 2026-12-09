@@ -51,7 +51,10 @@ public class MainActivity extends BridgeActivity {
             String token = data.getQueryParameter("token");
             String returnTo = data.getQueryParameter("returnTo");
             if (token != null && !token.isEmpty()) {
-                String safeReturn = (returnTo != null && returnTo.startsWith("/")) ? returnTo : "/google";
+                String safeReturn =
+                    (returnTo != null && returnTo.startsWith("/") && !returnTo.startsWith("//"))
+                        ? returnTo
+                        : "/google";
                 final String handoffUrl =
                     APP_ORIGIN +
                     "/api/auth/google/handoff?token=" + Uri.encode(token) +

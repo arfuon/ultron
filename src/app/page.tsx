@@ -229,6 +229,12 @@ export default function UltronHomePage() {
               if (item.reminderAction) {
                 upsertReminder(item.reminderAction);
               }
+              if (item.deviceAction) {
+                recordMediaFromDeviceAction(
+                  item.deviceAction,
+                  item.deviceAction.url || ""
+                );
+              }
             }
             if (addedMsgs.length > 0) {
               setMessages((prev) => {

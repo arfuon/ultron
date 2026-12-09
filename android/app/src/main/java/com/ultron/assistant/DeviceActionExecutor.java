@@ -290,6 +290,9 @@ public final class DeviceActionExecutor {
             return new ActionResult(false, "", false, null);
         }
         String cleanUrl = url.trim();
+        if (!cleanUrl.contains("://") && cleanUrl.contains(".")) {
+            cleanUrl = "https://" + cleanUrl;
+        }
         Intent viewIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(cleanUrl));
         viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 
@@ -504,6 +507,24 @@ public final class DeviceActionExecutor {
                         fallbackUrl = "https://www.amazon.in/s?k=" + enc;
                     } else {
                         fallbackUrl = "https://www.google.com/search?q=" + enc;
+                    }
+                } else if ("open_url".equals(actionType)) {
+                    if (lowerApp.contains("music.youtube") || lowerApp.contains("youtube music") || lowerApp.contains("yt music")) {
+                        fallbackUrl = "https://music.youtube.com/";
+                    } else if (lowerApp.contains("youtube") || lowerApp.contains("revanced")) {
+                        fallbackUrl = "https://www.youtube.com/";
+                    } else if (lowerApp.contains("spotify")) {
+                        fallbackUrl = "https://open.spotify.com/";
+                    } else if (lowerApp.contains("maps")) {
+                        fallbackUrl = "https://maps.google.com/";
+                    } else if (lowerApp.contains("github")) {
+                        fallbackUrl = "https://github.com/";
+                    } else if (lowerApp.contains("technowiz")) {
+                        fallbackUrl = "https://technowiz.dev/";
+                    } else if (lowerApp.contains("google")) {
+                        fallbackUrl = "https://www.google.com/";
+                    } else if (targetName.contains(".") && !targetName.contains(" ")) {
+                        fallbackUrl = "https://" + targetName.trim();
                     }
                 }
             } catch (Exception ignored) {}

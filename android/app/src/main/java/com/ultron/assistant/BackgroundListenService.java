@@ -29,6 +29,7 @@ import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import java.io.BufferedReader;
@@ -104,6 +105,9 @@ public class BackgroundListenService extends Service {
     private volatile boolean allowBargeInDuringTts = false;
     private volatile String lastSpokenLower = "";
     private volatile int directRetryCount = 0;
+    private volatile String lastUtteranceId = "";
+    private volatile Runnable pendingTtsCallback = null;
+    private Runnable pendingTtsTimeout = null;
     private AudioFocusRequest duckFocusRequest = null;
     private long lastRingAnnouncedAtMs = 0L;
     private Runnable pendingRingRunnable = null;
@@ -124,7 +128,43 @@ public class BackgroundListenService extends Service {
             if (ttsReady && tts != null) {
                 try {
                     tts.setLanguage(Locale.forLanguageTag("en-IN"));
+                    tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                        @Override public void onStart(String utteranceId) {}
+
+                        @Override
+                        public void onDone(String utteranceId) {
+                            firePendingTtsCallbackIfMatched(utteranceId);
+                        }
+
+                        @Override
+                        @SuppressWarnings("deprecation")
+                        public void onError(String utteranceId) {
+                            firePendingTtsCallbackIfMatched(utteranceId);
+                        }
+
+                        @Override
+                        public void onError(String utteranceId, int errorCode) {
+                            firePendingTtsCallbackIfMatched(utteranceId);
+                        }
+                    });
                 } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    private void firePendingTtsCallbackIfMatched(String utteranceId) {
+        if (mainHandler == null) return;
+        mainHandler.post(() -> {
+            if (utteranceId == null || utteranceId.equals(lastUtteranceId)) {
+                if (pendingTtsTimeout != null) {
+                    mainHandler.removeCallbacks(pendingTtsTimeout);
+                    pendingTtsTimeout = null;
+                }
+                Runnable cb = pendingTtsCallback;
+                pendingTtsCallback = null;
+                if (cb != null) {
+                    cb.run();
+                }
             }
         });
     }
@@ -219,6 +259,12 @@ public class BackgroundListenService extends Service {
     private void stopTts() {
         allowBargeInDuringTts = false;
         lastSpokenLower = "";
+        lastUtteranceId = "";
+        pendingTtsCallback = null;
+        if (mainHandler != null && pendingTtsTimeout != null) {
+            mainHandler.removeCallbacks(pendingTtsTimeout);
+            pendingTtsTimeout = null;
+        }
         if (tts != null) {
             try {
                 tts.stop();
@@ -625,6 +671,7 @@ public class BackgroundListenService extends Service {
         }
 
         try {
+            final String[] lastDirectPartial = new String[] { "" };
             recognizer = SpeechRecognizer.createSpeechRecognizer(this);
             recognizer.setRecognitionListener(new RecognitionListener() {
                 @Override public void onReadyForSpeech(Bundle params) {}
@@ -652,6 +699,18 @@ public class BackgroundListenService extends Service {
                         return;
                     }
                     if (directCommandMode) {
+                        String fallbackCmd = lastDirectPartial[0] != null ? lastDirectPartial[0].trim() : "";
+                        if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                                && fallbackCmd.length() >= 2) {
+                            String stripped = extractWakeTail(fallbackCmd);
+                            if (stripped != null && !stripped.isEmpty()) {
+                                fallbackCmd = stripped;
+                            }
+                            directRetryCount = 0;
+                            consecutiveMisses = 0;
+                            executeCommandInBackground(fallbackCmd);
+                            return;
+                        }
                         if ((error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
                                 || error == SpeechRecognizer.ERROR_AUDIO)
                                 && directRetryCount == 0) {
@@ -703,7 +762,15 @@ public class BackgroundListenService extends Service {
 
                 @Override
                 public void onPartialResults(Bundle partialResults) {
-                    // Wait for final onResults so "Hey Ultron open WhatsApp" never gets truncated mid-sentence
+                    if (directCommandMode && partialResults != null) {
+                        ArrayList<String> partial = partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (partial != null && !partial.isEmpty() && partial.get(0) != null) {
+                            String txt = partial.get(0).trim();
+                            if (!txt.isEmpty()) {
+                                lastDirectPartial[0] = txt;
+                            }
+                        }
+                    }
                 }
 
                 @Override public void onEvent(int eventType, Bundle params) {}
@@ -712,11 +779,11 @@ public class BackgroundListenService extends Service {
             Intent recIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLang);
-            recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+            recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, directCommandMode);
             recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
-            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, directCommandMode ? 4500L : 1400L);
-            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 2200L : 1100L);
-            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 1800L : 900L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, directCommandMode ? 1500L : 1400L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 1200L : 1350L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 900L : 1000L);
             final SpeechRecognizer activeRec = recognizer;
             if (btJustSwitched && mainHandler != null) {
                 mainHandler.postDelayed(() -> {
@@ -936,11 +1003,11 @@ public class BackgroundListenService extends Service {
             return;
         }
 
-        // Boss only said "Hey Ultron" — acknowledge briefly then allow audio HAL to settle before capturing command
+        // Boss only said "Hey Ultron" — acknowledge briefly and wait reliably for TTS onDone before opening mic
         speakText("Haan Boss?");
         waitUntilTtsDoneAndRun(() -> {
             if (shouldListen && !isDestroyed && mainHandler != null) {
-                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 380L);
+                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 220L);
             } else {
                 isExecutingCommand = false;
             }
@@ -948,34 +1015,50 @@ public class BackgroundListenService extends Service {
     }
 
     private void speakText(String text) {
-        if (!ttsReady || tts == null || text == null || text.trim().isEmpty()) return;
+        if (!ttsReady || tts == null || text == null || text.trim().isEmpty()) {
+            lastUtteranceId = "";
+            return;
+        }
         String clean = text
             .replaceAll("[*`#_>~]+", " ")
             .replaceAll("https?://\\S+", " ")
             .replaceAll("\\s+", " ")
             .trim();
-        if (clean.isEmpty()) return;
+        if (clean.isEmpty()) {
+            lastUtteranceId = "";
+            return;
+        }
         lastSpokenLower = clean.toLowerCase(Locale.ROOT);
+        String uttId = "ultron_bg_reply_" + System.currentTimeMillis();
+        lastUtteranceId = uttId;
         try {
-            tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "ultron_bg_reply_" + System.currentTimeMillis());
-        } catch (Exception ignored) {}
+            tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, uttId);
+        } catch (Exception ignored) {
+            lastUtteranceId = "";
+        }
     }
 
     private void waitUntilTtsDoneAndRun(Runnable action) {
         if (mainHandler == null) return;
-        final long startMs = System.currentTimeMillis();
-        Runnable check = new Runnable() {
-            @Override
-            public void run() {
-                boolean speaking = tts != null && tts.isSpeaking();
-                if (!speaking || System.currentTimeMillis() - startMs > 6000L) {
-                    action.run();
-                } else {
-                    mainHandler.postDelayed(this, 180L);
-                }
+        if (pendingTtsTimeout != null) {
+            mainHandler.removeCallbacks(pendingTtsTimeout);
+            pendingTtsTimeout = null;
+        }
+        if (!ttsReady || tts == null || lastUtteranceId == null || lastUtteranceId.isEmpty()) {
+            pendingTtsCallback = null;
+            mainHandler.post(action);
+            return;
+        }
+        pendingTtsCallback = action;
+        pendingTtsTimeout = () -> {
+            pendingTtsTimeout = null;
+            Runnable cb = pendingTtsCallback;
+            pendingTtsCallback = null;
+            if (cb != null) {
+                cb.run();
             }
         };
-        mainHandler.postDelayed(check, 350L);
+        mainHandler.postDelayed(pendingTtsTimeout, 4500L);
     }
 
     private boolean tryLocalFastAppLaunch(String rawCmd) {
@@ -989,11 +1072,11 @@ public class BackgroundListenService extends Service {
         }
 
         String candidate = lower
-            .replaceAll("\\b(open|the|app|please|pls|plz|karo|kro|kardo|krdo|kar|do|kholo|khol|kholke|launch|start|bhai|yaar|boss|ultron)\\b", " ")
+            .replaceAll("\\b(open|the|app|please|pls|plz|hey|ok|okay|haan|ha|ji|zara|ek|baar|karo|kro|kardo|krdo|kar|do|kholo|khol|kholke|launch|start|bhai|yaar|boss|ultron)\\b", " ")
             .replaceAll("\\s+", " ")
             .trim();
-        // Voice STT often hears "what's app" or "whatapp" for WhatsApp
-        if ("what's app".equals(candidate) || "whats app".equals(candidate)) {
+        // Voice STT often hears "what's app", "whats app", or "what app" for WhatsApp
+        if ("what's app".equals(candidate) || "whats app".equals(candidate) || "what app".equals(candidate)) {
             candidate = "whatsapp";
         }
         if (candidate.isEmpty()) return false;
@@ -1471,6 +1554,7 @@ public class BackgroundListenService extends Service {
             mainHandler.removeCallbacksAndMessages(null);
         }
         stopVadMonitor();
+        stopTts();
         destroyRecognizer();
         if (networkExecutor != null) {
             networkExecutor.shutdownNow();

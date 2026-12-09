@@ -34,6 +34,9 @@ public class RidingCallReceiver extends BroadcastReceiver {
             }
         } else if (TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state)
                 || TelephonyManager.EXTRA_STATE_IDLE.equals(state)) {
+            if (!AlarmStore.isBgListenActive(context)) {
+                return;
+            }
             svcIntent.setAction(BackgroundListenService.ACTION_PHONE_ENDED);
         } else {
             return;
