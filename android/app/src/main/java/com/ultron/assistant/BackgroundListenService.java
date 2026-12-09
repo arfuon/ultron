@@ -61,6 +61,8 @@ import org.vosk.Recognizer;
 public class BackgroundListenService extends Service {
     public static final String ACTION_START_LISTEN = "com.ultron.assistant.ACTION_START_BG_LISTEN";
     public static final String ACTION_STOP_LISTEN = "com.ultron.assistant.ACTION_STOP_BG_LISTEN";
+    public static final String ACTION_PAUSE_LISTEN = "com.ultron.assistant.ACTION_PAUSE_BG_LISTEN";
+    public static final String ACTION_RESUME_LISTEN = "com.ultron.assistant.ACTION_RESUME_BG_LISTEN";
     public static final String ACTION_LISTEN_NOW = "com.ultron.assistant.ACTION_BG_LISTEN_NOW";
     public static final String ACTION_PHONE_RINGING = "com.ultron.assistant.ACTION_RIDING_PHONE_RINGING";
     public static final String ACTION_PHONE_ENDED = "com.ultron.assistant.ACTION_RIDING_PHONE_ENDED";
@@ -79,10 +81,10 @@ public class BackgroundListenService extends Service {
 
     // High-pass wind-filtered PCM VAD + speech-band ZCR so bike wind & rumble never spam-trigger Google mic chimes
     private static final int SAMPLE_RATE = 16000;
-    private static final int VAD_HP_RMS_THRESHOLD_NORMAL = 1250;
-    private static final int VAD_HP_RMS_THRESHOLD_RIDING = 1000;
-    private static final int VAD_HP_RMS_THRESHOLD_SPEAKER_MUSIC = 2150;
-    private static final double VAD_HP_RATIO_MIN = 0.24;
+    private static final int VAD_HP_RMS_THRESHOLD_NORMAL = 650;
+    private static final int VAD_HP_RMS_THRESHOLD_RIDING = 500;
+    private static final int VAD_HP_RMS_THRESHOLD_SPEAKER_MUSIC = 1200;
+    private static final double VAD_HP_RATIO_MIN = 0.16;
     private static final double VAD_ZCR_MIN = 0.030;
     private static final double VAD_ZCR_MAX = 0.36;
     private static final int VAD_REQUIRED_CONSECUTIVE_FRAMES = 4;
@@ -110,6 +112,7 @@ public class BackgroundListenService extends Service {
     private TextToSpeech tts;
     private volatile boolean ttsReady = false;
     private volatile boolean shouldListen = false;
+    private volatile boolean pausedForUiMic = false;
     private volatile boolean isDestroyed = false;
     private volatile boolean vadRunning = false;
     private volatile boolean isExecutingCommand = false;
@@ -246,8 +249,34 @@ public class BackgroundListenService extends Service {
             return START_STICKY;
         }
 
+        if (intent != null && ACTION_PAUSE_LISTEN.equals(intent.getAction())) {
+            ensureForegroundStarted();
+            pausedForUiMic = true;
+            if (mainHandler != null) {
+                mainHandler.removeCallbacks(startVadRunnable);
+            }
+            stopVadMonitor();
+            stopTts();
+            destroyRecognizer();
+            isExecutingCommand = false;
+            updateNotificationStatus();
+            return START_STICKY;
+        }
+
+        if (intent != null && ACTION_RESUME_LISTEN.equals(intent.getAction())) {
+            ensureForegroundStarted();
+            pausedForUiMic = false;
+            if (AlarmStore.isBgListenActive(this)) {
+                shouldListen = true;
+                scheduleNextVadMonitor(250L);
+            }
+            updateNotificationStatus();
+            return START_STICKY;
+        }
+
         if (intent != null && ACTION_LISTEN_NOW.equals(intent.getAction())) {
             ensureForegroundStarted();
+            pausedForUiMic = false;
             shouldListen = true;
             stopVadMonitor();
             stopTts();
@@ -265,9 +294,11 @@ public class BackgroundListenService extends Service {
         }
 
         ensureForegroundStarted();
+        pausedForUiMic = false;
         AlarmStore.setBgListenActive(this, true);
         shouldListen = true;
-        scheduleNextVadMonitor(400L);
+        scheduleNextVadMonitor(350L);
+        updateNotificationStatus();
         return START_STICKY;
     }
 
@@ -455,17 +486,29 @@ public class BackgroundListenService extends Service {
             modelLoaderExecutor = Executors.newSingleThreadExecutor();
         }
         voskLoading = true;
+        updateNotificationStatus();
         modelLoaderExecutor.execute(() -> {
             try {
                 File modelDir = new File(getFilesDir(), VOSK_ASSET_DIR);
                 File marker = new File(modelDir, "am/final.mdl");
-                if (!marker.exists()) {
-                    copyAssetDir(getAssets(), VOSK_ASSET_DIR, modelDir);
+                if (!marker.exists() || marker.length() < 100_000L) {
+                    deleteRecursively(modelDir);
+                    File tempDir = new File(getFilesDir(), VOSK_ASSET_DIR + ".tmp");
+                    deleteRecursively(tempDir);
+                    copyAssetDir(getAssets(), VOSK_ASSET_DIR, tempDir);
+                    File tempMarker = new File(tempDir, "am/final.mdl");
+                    if (!tempMarker.exists() || tempMarker.length() < 100_000L) {
+                        deleteRecursively(tempDir);
+                        downloadAndExtractVoskZip(tempDir);
+                    }
+                    File verifiedMarker = new File(tempDir, "am/final.mdl");
+                    if (verifiedMarker.exists() && verifiedMarker.length() >= 100_000L) {
+                        tempDir.renameTo(modelDir);
+                    } else {
+                        deleteRecursively(tempDir);
+                    }
                 }
-                if (!marker.exists()) {
-                    downloadAndExtractVoskZip(modelDir);
-                }
-                if (marker.exists() && !isDestroyed) {
+                if (marker.exists() && marker.length() >= 100_000L && !isDestroyed) {
                     Model loaded = new Model(modelDir.getAbsolutePath());
                     if (isDestroyed) {
                         loaded.close();
@@ -476,7 +519,36 @@ public class BackgroundListenService extends Service {
             } catch (Exception ignored) {
             } finally {
                 voskLoading = false;
+                updateNotificationStatus();
             }
+        });
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) return;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File c : children) {
+                    deleteRecursively(c);
+                }
+            }
+        }
+        try {
+            file.delete();
+        } catch (Exception ignored) {}
+    }
+
+    private void updateNotificationStatus() {
+        if (isDestroyed || mainHandler == null) return;
+        mainHandler.post(() -> {
+            if (isDestroyed) return;
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (nm != null && AlarmStore.isBgListenActive(this)) {
+                    nm.notify(NOTIFICATION_ID, buildNotification());
+                }
+            } catch (Exception ignored) {}
         });
     }
 
@@ -618,7 +690,7 @@ public class BackgroundListenService extends Service {
 
     @SuppressLint("MissingPermission")
     private void startSilentVadMonitor() {
-        if (!shouldListen || isDestroyed || vadRunning) return;
+        if (!shouldListen || pausedForUiMic || isDestroyed || vadRunning) return;
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             stopSelfCleanly();
@@ -646,11 +718,11 @@ public class BackgroundListenService extends Service {
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
                 );
-                // 50ms chunks (800 shorts @ 16kHz) for low-latency pre-roll + Vosk feeding
+                // Use normal AudioSource.MIC so voice at arm's length isn't attenuated by VOICE_RECOGNITION's disabled AGC
                 int chunkShorts = 800;
                 int bufShorts = Math.max(chunkShorts * 4, minBuf / 2);
                 recorder = new AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MediaRecorder.AudioSource.MIC,
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -659,7 +731,7 @@ public class BackgroundListenService extends Service {
                 if (recorder.getState() != AudioRecord.STATE_INITIALIZED) {
                     recorder.release();
                     recorder = new AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
                         SAMPLE_RATE,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
@@ -778,12 +850,12 @@ public class BackgroundListenService extends Service {
                     // Primary Offline Vosk Mode (zero ding-dong chimes, zero missed syllables)
                     if (voskRec != null) {
                         double gateHpRms = ridingNow
-                            ? 520.0
-                            : (musicOnSpeaker ? 1450.0 : 620.0);
+                            ? 180.0
+                            : (musicOnSpeaker ? 850.0 : 220.0);
                         boolean speechFrame = hpRms >= gateHpRms
-                            && hpRatio >= 0.20
-                            && zcr >= 0.024
-                            && zcr <= 0.38;
+                            && hpRatio >= 0.12
+                            && zcr >= 0.020
+                            && zcr <= 0.42;
 
                         if (speechFrame && !voskFeeding) {
                             // Flush prior ring-buffer frames (excluding current frame at ringHead-1) so word start isn't clipped
@@ -1880,10 +1952,18 @@ public class BackgroundListenService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
+        String statusSub = pausedForUiMic
+            ? "Paused while In-App Mic is active"
+            : (voskModel != null
+                ? "Offline Wake Ready — Say \"Hey Ultron\""
+                : (voskLoading
+                    ? "Loading offline wake engine..."
+                    : "Say \"Hey Ultron\" or tap Speak Command"));
+
         return new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("ULTRON Silent Ear Active")
-            .setContentText("Say \"Hey Ultron\" or tap Speak Command")
+            .setContentText(statusSub)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(contentPi)

@@ -62,7 +62,9 @@ import {
   hasNativeOverlayPermission,
   isAndroidApkRuntime,
   openNativeOverlaySettings,
+  pauseNativeBackgroundListen,
   requestNativeRidingPermissions,
+  resumeNativeBackgroundListen,
   setNativeRidingMode,
   startGoogleOAuthLogin,
   startNativeBackgroundListen,
@@ -163,6 +165,7 @@ export default function UltronHomePage() {
   const spokenTextRef = useRef("");
   const chatAbortRef = useRef<AbortController | null>(null);
   const speechInterruptedRef = useRef(false);
+  const bgPausedForUiRef = useRef(false);
   const sendMessageRef = useRef<
     (text: string, fromVoice?: boolean) => Promise<void>
   >(async () => {});
@@ -813,6 +816,10 @@ export default function UltronHomePage() {
 
       stopSpeaking();
       const hadWake = stopWakeListener();
+      if (androidRuntime && bgListenActive) {
+        bgPausedForUiRef.current = true;
+        void pauseNativeBackgroundListen();
+      }
       if (activeMicCleanupRef.current) {
         activeMicCleanupRef.current();
         activeMicCleanupRef.current = null;
@@ -957,7 +964,8 @@ export default function UltronHomePage() {
         }
       };
 
-      const startDelayMs = hadWake ? (mobile ? 200 : 40) : 0;
+      const startDelayMs =
+        androidRuntime && bgListenActive ? 160 : hadWake ? (mobile ? 200 : 40) : 0;
       setTimeout(() => {
         if (activeRecRef.current !== rec) return;
         void startRecognitionWithBoost(rec, () => activeRecRef.current !== rec)
@@ -978,8 +986,19 @@ export default function UltronHomePage() {
           });
       }, startDelayMs);
     },
-    [coreState, speechLang, stopWakeListener]
+    [androidRuntime, bgListenActive, coreState, speechLang, stopWakeListener]
   );
+
+  useEffect(() => {
+    if (!androidRuntime || !bgListenActive || !bgPausedForUiRef.current) return;
+    if (
+      !meetingActive &&
+      (coreState === "idle" || coreState === "wake_listening")
+    ) {
+      bgPausedForUiRef.current = false;
+      void resumeNativeBackgroundListen();
+    }
+  }, [androidRuntime, bgListenActive, coreState, meetingActive]);
 
   useEffect(() => {
     startActiveMicRef.current = (onFinalCaptured, isFollowUp) =>
@@ -1394,6 +1413,10 @@ export default function UltronHomePage() {
 
     stopSpeaking();
     stopWakeListener();
+    if (androidRuntime && bgListenActive) {
+      bgPausedForUiRef.current = true;
+      void pauseNativeBackgroundListen();
+    }
     activeRecRef.current?.abort();
     setStatusError(null);
     setLatestMeeting(null);

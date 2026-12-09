@@ -460,6 +460,36 @@ public class UltronAlarmPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void pauseBackgroundListen(PluginCall call) {
+        Context ctx = getContext();
+        if (AlarmStore.isBgListenActive(ctx)) {
+            try {
+                Intent serviceIntent = new Intent(ctx, BackgroundListenService.class);
+                serviceIntent.setAction(BackgroundListenService.ACTION_PAUSE_LISTEN);
+                ctx.startService(serviceIntent);
+            } catch (Exception ignored) {}
+        }
+        JSObject ret = new JSObject();
+        ret.put("paused", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void resumeBackgroundListen(PluginCall call) {
+        Context ctx = getContext();
+        if (AlarmStore.isBgListenActive(ctx)) {
+            try {
+                Intent serviceIntent = new Intent(ctx, BackgroundListenService.class);
+                serviceIntent.setAction(BackgroundListenService.ACTION_RESUME_LISTEN);
+                ContextCompat.startForegroundService(ctx, serviceIntent);
+            } catch (Exception ignored) {}
+        }
+        JSObject ret = new JSObject();
+        ret.put("resumed", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void getBackgroundListenStatus(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("active", AlarmStore.isBgListenActive(getContext()));

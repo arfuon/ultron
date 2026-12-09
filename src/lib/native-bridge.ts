@@ -91,6 +91,8 @@ interface UltronAlarmPlugin {
     speechLang?: string;
   }): Promise<{ active: boolean; error?: string }>;
   stopBackgroundListen(): Promise<{ active: boolean }>;
+  pauseBackgroundListen?: () => Promise<{ paused: boolean }>;
+  resumeBackgroundListen?: () => Promise<{ resumed: boolean }>;
   getBackgroundListenStatus(): Promise<{ active: boolean }>;
   consumePendingBgCommand(): Promise<{ command?: string | null }>;
   consumePendingLaunchAction(): Promise<{ action?: string | null }>;
@@ -250,6 +252,26 @@ export async function stopNativeBackgroundListen(): Promise<boolean> {
     return Boolean(res?.active);
   } catch {
     return false;
+  }
+}
+
+export async function pauseNativeBackgroundListen(): Promise<void> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin?.pauseBackgroundListen) return;
+  try {
+    await plugin.pauseBackgroundListen();
+  } catch {
+    // Ignore pause race
+  }
+}
+
+export async function resumeNativeBackgroundListen(): Promise<void> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin?.resumeBackgroundListen) return;
+  try {
+    await plugin.resumeBackgroundListen();
+  } catch {
+    // Ignore resume race
   }
 }
 
