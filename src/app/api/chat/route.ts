@@ -498,7 +498,88 @@ RULES:
   }
 }
 
-function wantsDeviceAction(text: string): boolean {
+function inferRecentPlatformFromHistory(
+  history: ChatTurnInput[],
+  activeSession: ActiveWebSession | null,
+  userMessage = ""
+): string {
+  const detectInText = (txt: string): string | null => {
+    const t = txt.toLowerCase();
+    if (/\b(revanced|re\s*vanced|rvx)\b/i.test(t)) {
+      return /\bmusic\b/i.test(t) ? "youtube music" : "youtube revanced";
+    }
+    if (/\b(youtube\s*music|yt\s*music|ytmusic)\b/i.test(t)) return "youtube music";
+    if (/\b(spotify|spotfy)\b/i.test(t)) return "spotify";
+    if (/\b(jiosaavn|saavn)\b/i.test(t)) return "jiosaavn";
+    if (/\b(youtube|youutbe|youtbe|utube)\b/i.test(t)) return "youtube";
+    if (/\bgoogle\s*maps|maps\b/i.test(t)) return "maps";
+    return null;
+  };
+
+  const direct = detectInText(userMessage);
+  if (direct) return direct;
+
+  if (activeSession?.site) {
+    const normalizedSess = activeSession.site.toLowerCase().trim();
+    if (normalizedSess) return normalizedSess;
+  }
+
+  for (let i = history.length - 1; i >= Math.max(0, history.length - 6); i--) {
+    const found = detectInText(history[i]?.text || "");
+    if (found) return found;
+  }
+  return "youtube";
+}
+
+function wasMusicPromptedOrDiscussedRecently(
+  history: ChatTurnInput[],
+  activeSession: ActiveWebSession | null
+): boolean {
+  if (activeSession?.awaitingStep === "song_name") return true;
+  if (
+    activeSession?.site &&
+    /youtube|spotify|music|jiosaavn|revanced/i.test(activeSession.site)
+  ) {
+    return true;
+  }
+  const recent = history.slice(-6);
+  return recent.some((h) =>
+    /\b(song|songs|music|gaana|gaane|gana|track|playlist|mix\s*radio|youtube|revanced|spotify|singer|artist|bajau|bajao|chalao|play)\b/i.test(
+      h.text || ""
+    )
+  );
+}
+
+function wasUltronAskingForSong(
+  history: ChatTurnInput[],
+  activeSession: ActiveWebSession | null
+): boolean {
+  if (activeSession?.awaitingStep === "song_name") return true;
+  for (let i = history.length - 1; i >= Math.max(0, history.length - 4); i--) {
+    const turn = history[i];
+    if (turn?.role === "assistant") {
+      return /\b(kaunsa\s*song|song\s*(?:ka|ya\s*singer\s*ka)\s*naam|kaunsa\s*gaana|which\s*song|kya\s*play\s*(?:ya\s*search|karun)|play\s*karun\s*\?)\b/i.test(
+        turn.text || ""
+      );
+    }
+  }
+  return false;
+}
+
+function isGenericFollowUpPlayRequest(text: string): boolean {
+  if (isGenericSongRequest(text)) return true;
+  const trimmed = text.trim();
+  if (trimmed.length > 90) return false;
+  return /^(?:please\s+|bhai\s+|yaar\s+|boss\s+|haan\s+|ha\s+|ok\s+|okay\s+|arey?\s+|acha\s+|toh\s+|phir\s+|fir\s+)*(?:play\s*(?:karo|kro|kardo|krdo|kar\s*do|it)?|chalao|chala\s*do|bajao|baja\s*do|sunao|suna\s*do|lagao|laga\s*do|koi\s*bhi(?:\s+(?:song|gaana|ek|play|chalao|baja\s*do|laga\s*do)){0,3}|kuch\s*bhi(?:\s+(?:play|chalao|baja\s*do|laga\s*do)){0,2}|apne\s*(?:hisab|hisaab|pasand)\s*se(?:\s+(?:play|chalao|baja\s*do)){0,2}|khud\s*(?:se\s*)?(?:play|chalao|baja\s*do)|song\s+play\s*(?:karo|kro|kardo|krdo))[,!.\s]*$/i.test(
+    trimmed
+  );
+}
+
+function wantsDeviceAction(
+  text: string,
+  history: ChatTurnInput[] = [],
+  activeSession: ActiveWebSession | null = null
+): boolean {
   const lower = text.toLowerCase();
   if (
     wantsUiDesignPrototype(text) ||
@@ -506,6 +587,25 @@ function wantsDeviceAction(text: string): boolean {
     wantsReminderCreation(text)
   ) {
     return false;
+  }
+
+  if (
+    wasMusicPromptedOrDiscussedRecently(history, activeSession) &&
+    isGenericFollowUpPlayRequest(text)
+  ) {
+    return true;
+  }
+
+  if (
+    (history.length > 0 || Boolean(activeSession?.site)) &&
+    /\b(usko|use|usi\s*ko|woh\s*wala|wo\s*wala|wahi|yeh\s*wala|ye\s*wala|same|is\s*par|ispe|it)\b/i.test(
+      lower
+    ) &&
+    /\b(open|kholo?|launch|play|chalao|chala\s*do|bajao|lagao|search|dikhao)\b/i.test(
+      lower
+    )
+  ) {
+    return true;
   }
 
   const hasOpenOrPlayVerb =
@@ -740,14 +840,24 @@ const DEVICE_ACTION_SCHEMA = {
 };
 
 async function generateStandaloneDeviceAction(
-  userMessage: string
+  userMessage: string,
+  recentHistoryText = "",
+  activeSession: ActiveWebSession | null = null
 ): Promise<DeviceActionSpec | null> {
   try {
-    const prompt = `Extract device/web/music command from Boss's request:
+    const contextLines = [
+      activeSession?.site ? `Active app/site context: ${activeSession.site}` : "",
+      recentHistoryText ? `Recent conversation:\n${recentHistoryText}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const prompt = `${contextLines ? `${contextLines}\n\n` : ""}Extract device/web/music command from Boss's current request:
 "${userMessage}"
 
 Rules:
-- play_music: Boss wants to play a song, music, mood mix, video, or artist (e.g. "spotify se kesariya chalao", "youtube pe lofi bajao", "revanced mein arijit singh play karo"). If Boss says "revanced" / "re vanced" / "youtube revanced" / "rvx", set app_hint to "youtube revanced" (or "revanced music" for ReVanced Music). CRITICAL: NEVER invent, guess, or make up a random song, artist, or playlist name if Boss did not specify one! If Boss only said generic "song play karo", "gaana chalao", "revanced open karke song play karo", or "youtube open karke song play kardo" without naming any song/artist, set query to "" (empty string) and app_hint to the requested app ('youtube revanced' / 'youtube' / 'spotify').
+- Use Recent conversation & Active app/site context if Boss uses follow-ups like "play it", "song play karo", "usko kholo", "woh wala chalao", or omits the platform/song mentioned just earlier.
+- play_music: Boss wants to play a song, music, mood mix, video, or artist (e.g. "spotify se kesariya chalao", "youtube pe lofi bajao", "revanced mein arijit singh play karo"). If Boss says "revanced" / "re vanced" / "youtube revanced" / "rvx" (or recently discussed it), set app_hint to "youtube revanced" (or "revanced music" for ReVanced Music). CRITICAL: NEVER invent, guess, or make up a random song, artist, or playlist name if neither Boss's message nor Recent conversation named one! If no song/artist was specified anywhere, set query to "" (empty string) and app_hint to the requested or active app ('youtube revanced' / 'youtube' / 'spotify').
 - open_app: Boss asks to open any Android/custom app (e.g. "youtube revanced kholo", "revanced open karo", "mx player kholo", "brave open karo", "whatsapp kholo", "instagram open karo", "spotify khol do", "youtube kholo", "camera kholo", "settings open karo"). Set app_hint cleanly to the exact app name.
 - open_url: Boss asks to open a website or domain. If Boss explicitly specifies a domain (e.g. "technos.dev", "github.com", "google.com"), use that exact https:// URL. If Boss refers to his own brand/company site ("meri website", "technowiz", "techno website", "techno based website", "techno site"), use "https://technowiz.dev/" with target_name "technowiz.dev". Do NOT return vague labels like "techno based website" with app_hint "chrome".
 - search_web: Boss explicitly says to search something on YouTube/Google/Maps (e.g. "youtube par react tutorial search karo", "google pe best CRM search karo"). Set app_hint + clean query.
@@ -947,6 +1057,7 @@ function isGenericSongRequest(text: string): boolean {
 
 async function resolveFromPersonalFeedOrHistory(params: {
   userMessage: string;
+  history: ChatTurnInput[];
   activeSite: string;
   mediaHistory: MediaHistoryItem[];
   musicTaste: MusicTasteSeed[];
@@ -957,9 +1068,11 @@ async function resolveFromPersonalFeedOrHistory(params: {
   nowIso: string;
   forceSkip?: boolean;
   ridingMode?: boolean;
+  alreadyAskedForSong?: boolean;
 }): Promise<InteractiveWebResolution> {
   const {
     userMessage,
+    history,
     activeSite,
     mediaHistory,
     musicTaste,
@@ -970,6 +1083,7 @@ async function resolveFromPersonalFeedOrHistory(params: {
     nowIso,
     forceSkip = false,
     ridingMode = false,
+    alreadyAskedForSong = false,
   } = params;
 
   const lowerMsg = userMessage.toLowerCase();
@@ -992,13 +1106,18 @@ async function resolveFromPersonalFeedOrHistory(params: {
   const wantsYoutubeOpen =
     /\b(youtube|youutbe|youtbe|utube|yt|revanced|rvx)\b/i.test(lowerMsg) &&
     /\b(open|khol|kholo|kholke|karke|krke)\b/i.test(lowerMsg);
-  const prefersRevancedHint = /\b(revanced|re\s*vanced|rvx)\b/i.test(lowerMsg);
-  const resolvedYtAppHint =
-    activeSite === "spotify"
-      ? "spotify"
-      : prefersRevancedHint
-      ? "youtube revanced"
-      : "youtube";
+  const prefersRevancedHint =
+    /\b(revanced|re\s*vanced|rvx)\b/i.test(lowerMsg) ||
+    activeSite === "youtube revanced";
+  const resolvedYtAppHint = prefersRevancedHint
+    ? "youtube revanced"
+    : activeSite === "spotify"
+    ? "spotify"
+    : activeSite === "youtube music"
+    ? "youtube music"
+    : activeSite === "jiosaavn"
+    ? "jiosaavn"
+    : "youtube";
 
   const ytContext =
     googleAccessToken && !forceSkip && !wantsOnlyFeedPage
@@ -1009,9 +1128,34 @@ async function resolveFromPersonalFeedOrHistory(params: {
   const recentMusic = mediaHistory.filter(
     (m) => m.kind === "music" || m.kind === "video"
   );
+  const hasRecentMusicConversation =
+    alreadyAskedForSong ||
+    wasMusicPromptedOrDiscussedRecently(history, {
+      site: activeSite,
+      awaitingStep: alreadyAskedForSong ? "song_name" : null,
+      updatedAtIso: nowIso,
+    });
+  const explicitKoiBhiOrAuto =
+    /\b(koi\s*bhi|kuch\s*bhi|apne\s*(?:hisab|hisaab|pasand)|khud\s*se|surprise|random)\b/i.test(
+      lowerMsg
+    );
 
-  // Skip / Next song command OR Feed song play OR Riding Mode generic "song play karo" -> Immediately play rotated Mix Radio!
-  if (forceSkip || (wantsFeed && !wantsOnlyFeedPage) || (ridingMode && !wantsPlaylist && !wantsHistory && !wantsLiked)) {
+  // Play personal vibe Mix Radio immediately when:
+  // - skipping track, OR Feed play, OR Riding Mode,
+  // - OR Boss says "koi bhi / apne hisab se",
+  // - OR Boss already asked for songs on a previous turn / we already asked "Kaunsa song bajau?"!
+  if (
+    forceSkip ||
+    (wantsFeed && !wantsOnlyFeedPage) ||
+    (ridingMode && !wantsPlaylist && !wantsHistory && !wantsLiked) ||
+    (explicitKoiBhiOrAuto && !wantsPlaylist && !wantsHistory && !wantsLiked) ||
+    (hasRecentMusicConversation &&
+      !wantsYoutubeOpen &&
+      !wantsPlaylist &&
+      !wantsHistory &&
+      !wantsLiked &&
+      isGenericFollowUpPlayRequest(userMessage))
+  ) {
     const effectiveTaste =
       Array.isArray(musicTaste) && musicTaste.length > 0
         ? musicTaste
@@ -1097,11 +1241,15 @@ async function resolveFromPersonalFeedOrHistory(params: {
     if (playlistNames.length > 0) {
       return {
         handled: true,
-        reply: `${wantsYoutubeOpen ? "YouTube khol diya hai, Boss! " : ""}Kaunsa song bajau? Song ka naam boliye — ya boliye ${playlistNames.join(" / ")} playlist chalao, ya "YT Music feed kholo"!`,
-        ttsText: `कौनसा song बजाऊँ Boss? Song का नाम बोलिए, या बोलिए अपनी playlist चलाओ, या YT Music feed खोलो!`,
+        reply: `${
+          wantsYoutubeOpen
+            ? `${resolvedYtAppHint === "youtube revanced" ? "YouTube ReVanced" : "YouTube"} khol diya hai, Boss! `
+            : ""
+        }Kaunsa song bajau? Song ka naam boliye — ya dubara "song play kardo" / ${playlistNames.join(" / ")} bol dein!`,
+        ttsText: `कौनसा song बजाऊँ Boss? Song का नाम बोलिए, या बोलिए अपनी playlist चलाओ, या फिर song play कर दो!`,
         deviceAction: openAction,
         nextWebSession: {
-          site: activeSite || "youtube",
+          site: resolvedYtAppHint || activeSite || "youtube",
           url: wantsYoutubeOpen ? "https://www.youtube.com/" : undefined,
           awaitingStep: "song_name",
           updatedAtIso: nowIso,
@@ -1112,11 +1260,15 @@ async function resolveFromPersonalFeedOrHistory(params: {
     if (recentMusic.length > 0) {
       return {
         handled: true,
-        reply: `${wantsYoutubeOpen ? "YouTube khol diya hai, Boss! " : ""}Kaunsa song play karun? Naam boliye — ya aapka recent song "${recentMusic[0].title}" dubara chalau, ya "YT Music feed kholo"!`,
+        reply: `${
+          wantsYoutubeOpen
+            ? `${resolvedYtAppHint === "youtube revanced" ? "YouTube ReVanced" : "YouTube"} khol diya hai, Boss! `
+            : ""
+        }Kaunsa song play karun? Naam boliye — ya aapka recent song "${recentMusic[0].title}" chalau, ya "koi bhi play kardo" bol dein!`,
         ttsText: `कौनसा song play करूँ Boss? Song का नाम बोलिए, या आपका recent song चलाऊँ!`,
         deviceAction: openAction,
         nextWebSession: {
-          site: activeSite || "youtube",
+          site: resolvedYtAppHint || activeSite || "youtube",
           url: wantsYoutubeOpen ? "https://www.youtube.com/" : undefined,
           awaitingStep: "song_name",
           updatedAtIso: nowIso,
@@ -1126,11 +1278,15 @@ async function resolveFromPersonalFeedOrHistory(params: {
 
     return {
       handled: true,
-      reply: `${wantsYoutubeOpen ? "YouTube khol diya hai, Boss! " : ""}Kaunsa song bajau? Song ya singer ka naam boliye (ya boliye "YT Music feed kholo" aapke live YouTube feed ke liye)!`,
+      reply: `${
+        wantsYoutubeOpen
+          ? `${resolvedYtAppHint === "youtube revanced" ? "YouTube ReVanced" : "YouTube"} khol diya hai, Boss! `
+          : ""
+      }Kaunsa song bajau? Song ya singer ka naam boliye (ya "koi bhi chalao" bol dein, main aapki vibe se play kar dungi)!`,
       ttsText: `कौनसा song बजाऊँ Boss? Song या singer का नाम बोलिए!`,
       deviceAction: openAction,
       nextWebSession: {
-        site: activeSite || "youtube",
+        site: resolvedYtAppHint || activeSite || "youtube",
         url: wantsYoutubeOpen ? "https://www.youtube.com/" : undefined,
         awaitingStep: "song_name",
         updatedAtIso: nowIso,
@@ -1501,6 +1657,7 @@ async function resolveMusicPreferenceCommand(params: {
 
 async function resolveInteractiveWebCommand(params: {
   userMessage: string;
+  history: ChatTurnInput[];
   activeSession: ActiveWebSession | null;
   mediaHistory: MediaHistoryItem[];
   musicTaste: MusicTasteSeed[];
@@ -1517,6 +1674,7 @@ async function resolveInteractiveWebCommand(params: {
 }): Promise<InteractiveWebResolution | null> {
   const {
     userMessage,
+    history,
     activeSession,
     mediaHistory,
     musicTaste,
@@ -1538,7 +1696,13 @@ async function resolveInteractiveWebCommand(params: {
 
   const nowIso = new Date().toISOString();
   const awaitingStep = activeSession?.awaitingStep || null;
-  const activeSite = activeSession?.site || "youtube";
+  const inferredSite = inferRecentPlatformFromHistory(
+    history,
+    activeSession,
+    userMessage
+  );
+  const activeSite = activeSession?.site || inferredSite || "youtube";
+  const alreadyAskedSong = wasUltronAskingForSong(history, activeSession);
 
   const verbRaha = voiceGender === "female" ? "kar rahi hoon" : "kar raha hoon";
   const verbKhol = voiceGender === "female" ? "khol rahi hoon" : "khol raha hoon";
@@ -1636,7 +1800,8 @@ async function resolveInteractiveWebCommand(params: {
   if (isSkipOrNextSongRequest(userMessage)) {
     return await resolveFromPersonalFeedOrHistory({
       userMessage,
-      activeSite: /\bspotify\b/i.test(userMessage) ? "spotify" : activeSite,
+      history,
+      activeSite: inferredSite || activeSite,
       mediaHistory,
       musicTaste,
       memories,
@@ -1645,12 +1810,13 @@ async function resolveInteractiveWebCommand(params: {
       devVerbKar,
       nowIso,
       forceSkip: true,
+      alreadyAskedForSong: alreadyAskedSong,
     });
   }
 
-  const explicitDevice = wantsDeviceAction(userMessage);
+  const explicitDevice = wantsDeviceAction(userMessage, history, activeSession);
   const looksLikeFollowUp =
-    Boolean(awaitingStep) &&
+    (Boolean(awaitingStep) || alreadyAskedSong) &&
     userMessage.trim().length <= 120 &&
     !/\b(kya haal|kaise ho|mood|sad|tired|thak|ultron\s+tu|thanks|thank you|shukriya)\b/i.test(
       userMessage
@@ -1660,11 +1826,17 @@ async function resolveInteractiveWebCommand(params: {
     return null;
   }
 
-  // Case 1 & Case 2: User asks for feed/playlist/history OR says generic "youtube open karke song play kardo" without a song name
-  if (wantsPlaylistOrHistory(userMessage) || isGenericSongRequest(userMessage)) {
+  // Case 1 & Case 2: Generic song/feed/playlist/history play OR conversational follow-up like "song play kardo" after discussing YouTube
+  if (
+    wantsPlaylistOrHistory(userMessage) ||
+    isGenericSongRequest(userMessage) ||
+    (wasMusicPromptedOrDiscussedRecently(history, activeSession) &&
+      isGenericFollowUpPlayRequest(userMessage))
+  ) {
     return await resolveFromPersonalFeedOrHistory({
       userMessage,
-      activeSite: /\bspotify\b/i.test(userMessage) ? "spotify" : activeSite,
+      history,
+      activeSite: inferredSite || activeSite,
       mediaHistory,
       musicTaste,
       memories,
@@ -1673,16 +1845,17 @@ async function resolveInteractiveWebCommand(params: {
       devVerbKar,
       nowIso,
       ridingMode,
+      alreadyAskedForSong: alreadyAskedSong,
     });
   }
 
-  // Case 3: Boss replied directly to an awaiting prompt ("song_name" or "site_action")
+  // Case 3: Boss replied directly to an awaiting prompt ("song_name" or "site_action") with a concrete song/query
   if (looksLikeFollowUp && !explicitDevice) {
-    if (awaitingStep === "song_name" || activeSite === "spotify" || activeSite === "youtube music" || activeSite === "jiosaavn") {
+    if (awaitingStep === "song_name" || alreadyAskedSong || activeSite === "spotify" || activeSite === "youtube music" || activeSite === "jiosaavn") {
       const cleanSong = userMessage.trim();
-      const targetSite = activeSite || "youtube";
+      const targetSite = inferredSite || activeSite || "youtube";
       const trackHit =
-        targetSite === "youtube" && googleAccessToken
+        (targetSite === "youtube" || targetSite === "youtube revanced") && googleAccessToken
           ? await searchYouTubePlayableTrack(googleAccessToken, cleanSong)
           : null;
       const action: DeviceActionSpec = {
@@ -1737,7 +1910,8 @@ async function resolveInteractiveWebCommand(params: {
   if (action.actionType === "play_music" && !action.query?.trim() && !action.url?.trim()) {
     return await resolveFromPersonalFeedOrHistory({
       userMessage,
-      activeSite: siteKey || activeSite,
+      history,
+      activeSite: action.appHint || siteKey || inferredSite || activeSite,
       mediaHistory,
       musicTaste,
       memories,
@@ -1745,6 +1919,7 @@ async function resolveInteractiveWebCommand(params: {
       verbRaha,
       devVerbKar,
       nowIso,
+      alreadyAskedForSong: alreadyAskedSong,
     });
   }
 
@@ -1820,7 +1995,7 @@ async function resolveInteractiveWebCommand(params: {
       ttsText: `${action.targetName} खोल दिया है Boss! ${devAskTail}`,
       deviceAction: action,
       nextWebSession: {
-        site: siteKey,
+        site: action.appHint || siteKey,
         url: action.url,
         awaitingStep: followStep,
         updatedAtIso: nowIso,
@@ -2144,12 +2319,14 @@ export async function POST(req: NextRequest) {
     const wantsDoc = wantsDocumentExport(userMessage);
     const wantsUi = wantsUiDesignPrototype(userMessage);
     const wantsReminder = wantsReminderCreation(userMessage);
-    const hasFollowUpAwaiting = Boolean(activeWebSession?.awaitingStep);
+    const hasFollowUpAwaiting =
+      Boolean(activeWebSession?.awaitingStep) ||
+      wasUltronAskingForSong(history, activeWebSession);
     const wantsDevice =
       !wantsDoc &&
       !wantsUi &&
       !wantsReminder &&
-      (wantsDeviceAction(userMessage) ||
+      (wantsDeviceAction(userMessage, history, activeWebSession) ||
         (hasFollowUpAwaiting &&
           userMessage.trim().length <= 120 &&
           !needsCalendarLookup));
@@ -2273,7 +2450,7 @@ export async function POST(req: NextRequest) {
       ? await fetchIgChatThumbnails(igData.media, 1)
       : [];
 
-    const historySliceCount = body.previousInteractionId ? 2 : 4;
+    const historySliceCount = 6;
     const recentHistoryText = history
       .slice(-historySliceCount)
       .map(
@@ -2353,7 +2530,7 @@ export async function POST(req: NextRequest) {
 
     const deviceActionPromise =
       wantsDevice &&
-      !isGenericSongRequest(userMessage) &&
+      !isGenericFollowUpPlayRequest(userMessage) &&
       !wantsPlaylistOrHistory(userMessage) &&
       !isSkipOrNextSongRequest(userMessage) &&
       !getMediaTransportCommand(userMessage) &&
@@ -2361,7 +2538,11 @@ export async function POST(req: NextRequest) {
       !parseCallContactIntent(userMessage) &&
       !wantsMusicPreferenceCommand(userMessage) &&
       !isCancelFollowUp(userMessage)
-        ? generateStandaloneDeviceAction(userMessage)
+        ? generateStandaloneDeviceAction(
+            userMessage,
+            recentHistoryText,
+            activeWebSession
+          )
         : Promise.resolve<DeviceActionSpec | null>(null);
 
     const memoryBlock =
@@ -2494,8 +2675,16 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const sessionSummaryHint =
+      activeWebSession?.site || mediaHistory[0]?.title
+        ? `SESSION CONTEXT: Active App/Site=${activeWebSession?.site || "none"}${
+            mediaHistory[0]?.title ? ` | Last Played Media=${mediaHistory[0].title}` : ""
+          }`
+        : "";
+
     const promptText = [
       recentHistoryText ? `Recent chat:\n${recentHistoryText}` : "",
+      sessionSummaryHint,
       technoWiz.contextText ? technoWiz.contextText : "",
       searchConsoleContext ? searchConsoleContext : "",
       creatorContext ? creatorContext.trim() : "",
@@ -2564,6 +2753,7 @@ export async function POST(req: NextRequest) {
     const basePersona = `You are ULTRON — Boss's loyal personal companion, TechnoWiz co-founder, and tactical AI.
 RULES:
 - Warm, street-smart, caring like a close best friend — never robotic. Address Aryan naturally as "Boss" (or "yaar Boss" when comforting).
+- CONVERSATION CONTINUITY: Always build directly on Recent chat and Session Context. Reference the ongoing topic/app/platform naturally instead of answering in isolation, and NEVER pretend to take an action (like "song play kar rahi hoon") unless ULTRON's action launcher is actually running it.
 - If Boss's mood is off/tired/stressed, drop work talk and empathize warmly in natural Hinglish/English.
 - Mirror English or Roman Hinglish cleanly. Be concise (2-5 sentences) unless deep analysis is asked.
 ${genderInstruction}
@@ -2580,6 +2770,7 @@ ${memoryBlock}`;
     if (wantsDevice && !hasAnalyticsAsk) {
       const interactive = await resolveInteractiveWebCommand({
         userMessage,
+        history,
         activeSession: activeWebSession,
         mediaHistory,
         musicTaste,
@@ -2850,7 +3041,7 @@ ${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words, keep E
               documentAction,
               uiDesignAction,
               deviceAction,
-              webSession: null,
+              webSession: activeWebSession,
               sources: liveAnnotationSources,
             });
           } catch (err) {
@@ -2939,7 +3130,7 @@ RULES:
       documentAction,
       uiDesignAction,
       deviceAction,
-      webSession: null,
+      webSession: activeWebSession,
       sources: allSources,
     });
 

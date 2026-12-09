@@ -21,6 +21,10 @@ public final class AlarmStore {
     private static final String KEY_PENDING_LAUNCH_ACTION = "pending_launch_action";
     private static final String KEY_PENDING_BG_HISTORY = "pending_bg_history_json";
     private static final String KEY_RIDING_MODE_ACTIVE = "riding_mode_active";
+    private static final String KEY_BG_CHAT_HISTORY = "bg_chat_history_json";
+    private static final String KEY_BG_WEB_SESSION = "bg_web_session_json";
+    private static final String KEY_BG_INTERACTION_ID = "bg_interaction_id";
+    private static final String KEY_BG_MEDIA_HISTORY = "bg_media_history_json";
 
     public static final String RINGTONE_MODE_PHONE = "phone";
     public static final String RINGTONE_MODE_ULTRON = "ultron";
@@ -212,5 +216,98 @@ public final class AlarmStore {
 
     public static synchronized boolean isRidingModeActive(Context context) {
         return prefs(context).getBoolean(KEY_RIDING_MODE_ACTIVE, false);
+    }
+
+    public static synchronized void appendBgChatTurn(Context context, String userText, String assistantText) {
+        SharedPreferences p = prefs(context);
+        try {
+            JSONArray arr = new JSONArray(p.getString(KEY_BG_CHAT_HISTORY, "[]"));
+            if (userText != null && !userText.trim().isEmpty()) {
+                JSONObject u = new JSONObject();
+                u.put("role", "user");
+                u.put("text", userText.trim());
+                arr.put(u);
+            }
+            if (assistantText != null && !assistantText.trim().isEmpty()) {
+                JSONObject a = new JSONObject();
+                a.put("role", "assistant");
+                a.put("text", assistantText.trim());
+                arr.put(a);
+            }
+            while (arr.length() > 10) {
+                arr.remove(0);
+            }
+            p.edit().putString(KEY_BG_CHAT_HISTORY, arr.toString()).apply();
+        } catch (JSONException ignored) {}
+    }
+
+    public static synchronized JSONArray getBgChatHistory(Context context) {
+        try {
+            return new JSONArray(prefs(context).getString(KEY_BG_CHAT_HISTORY, "[]"));
+        } catch (JSONException e) {
+            return new JSONArray();
+        }
+    }
+
+    public static synchronized void setBgWebSession(Context context, JSONObject session) {
+        SharedPreferences p = prefs(context);
+        if (session == null) {
+            p.edit().remove(KEY_BG_WEB_SESSION).apply();
+        } else {
+            p.edit().putString(KEY_BG_WEB_SESSION, session.toString()).apply();
+        }
+    }
+
+    public static synchronized JSONObject getBgWebSession(Context context) {
+        String raw = prefs(context).getString(KEY_BG_WEB_SESSION, null);
+        if (raw == null || raw.trim().isEmpty()) return null;
+        try {
+            return new JSONObject(raw);
+        } catch (JSONException e) {
+            return null;
+        }
+    }
+
+    public static synchronized void setBgInteractionId(Context context, String id) {
+        SharedPreferences p = prefs(context);
+        if (id == null || id.trim().isEmpty()) return;
+        p.edit().putString(KEY_BG_INTERACTION_ID, id.trim()).apply();
+    }
+
+    public static synchronized String getBgInteractionId(Context context) {
+        return prefs(context).getString(KEY_BG_INTERACTION_ID, "");
+    }
+
+    public static synchronized void recordBgMedia(Context context, JSONObject deviceAction) {
+        if (deviceAction == null) return;
+        String type = deviceAction.optString("actionType", "");
+        if (!"play_music".equals(type)) return;
+        SharedPreferences p = prefs(context);
+        try {
+            JSONArray arr = new JSONArray(p.getString(KEY_BG_MEDIA_HISTORY, "[]"));
+            JSONObject item = new JSONObject();
+            item.put("id", "bg_m_" + System.currentTimeMillis());
+            item.put("title", deviceAction.optString("targetName", "Track"));
+            item.put("query", deviceAction.optString("query", deviceAction.optString("targetName", "")));
+            item.put("appHint", deviceAction.optString("appHint", "youtube"));
+            item.put("url", deviceAction.optString("url", ""));
+            item.put("kind", "music");
+            item.put("playedAtIso", String.valueOf(System.currentTimeMillis()));
+
+            JSONArray next = new JSONArray();
+            next.put(item);
+            for (int i = 0; i < arr.length() && next.length() < 10; i++) {
+                next.put(arr.get(i));
+            }
+            p.edit().putString(KEY_BG_MEDIA_HISTORY, next.toString()).apply();
+        } catch (JSONException ignored) {}
+    }
+
+    public static synchronized JSONArray getBgMediaHistory(Context context) {
+        try {
+            return new JSONArray(prefs(context).getString(KEY_BG_MEDIA_HISTORY, "[]"));
+        } catch (JSONException e) {
+            return new JSONArray();
+        }
     }
 }

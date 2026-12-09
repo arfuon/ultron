@@ -42,6 +42,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 public class BackgroundListenService extends Service {
@@ -899,6 +900,30 @@ public class BackgroundListenService extends Service {
             logEntry.put("deviceAction", act);
             logEntry.put("timestamp", System.currentTimeMillis());
             AlarmStore.appendPendingBgHistory(this, logEntry);
+            AlarmStore.appendBgChatTurn(this, rawCmd, reply);
+
+            String normLabel = appLabel.toLowerCase(Locale.ROOT);
+            if (normLabel.contains("youtube") || normLabel.contains("revanced") || normLabel.contains("rvx")
+                    || normLabel.contains("spotify") || normLabel.contains("saavn")
+                    || normLabel.contains("google") || normLabel.contains("maps")) {
+                JSONObject sess = new JSONObject();
+                String site = (normLabel.contains("revanced") || normLabel.contains("rvx"))
+                    ? (normLabel.contains("music") ? "youtube music" : "youtube revanced")
+                    : normLabel.contains("music")
+                    ? "youtube music"
+                    : normLabel.contains("spotify")
+                    ? "spotify"
+                    : normLabel.contains("saavn")
+                    ? "jiosaavn"
+                    : normLabel.contains("maps")
+                    ? "maps"
+                    : normLabel.contains("google")
+                    ? "google"
+                    : "youtube";
+                sess.put("site", site);
+                sess.put("awaitingStep", "song_name");
+                AlarmStore.setBgWebSession(this, sess);
+            }
         } catch (Exception ignored) {}
 
         if (mainHandler != null) {
@@ -1047,8 +1072,11 @@ public class BackgroundListenService extends Service {
         }
 
         networkExecutor.execute(() -> {
+            JSONObject replyResult = new JSONObject();
             String replyText = "";
             String speakableText = "";
+            String nextInteractionId = "";
+            JSONObject nextWebSession = null;
             JSONObject deviceActionObj = null;
             JSONObject reminderActionObj = null;
 
@@ -1068,6 +1096,23 @@ public class BackgroundListenService extends Service {
                 payload.put("timeZone", TimeZone.getDefault().getID());
                 payload.put("ridingMode", AlarmStore.isRidingModeActive(this));
 
+                JSONArray bgHistory = AlarmStore.getBgChatHistory(this);
+                if (bgHistory.length() > 0) {
+                    payload.put("history", bgHistory);
+                }
+                String prevId = AlarmStore.getBgInteractionId(this);
+                if (prevId != null && !prevId.isEmpty()) {
+                    payload.put("previousInteractionId", prevId);
+                }
+                JSONObject savedSess = AlarmStore.getBgWebSession(this);
+                if (savedSess != null) {
+                    payload.put("webSession", savedSess);
+                }
+                JSONArray bgMedia = AlarmStore.getBgMediaHistory(this);
+                if (bgMedia.length() > 0) {
+                    payload.put("mediaHistory", bgMedia);
+                }
+
                 byte[] bodyBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
                 try (OutputStream os = conn.getOutputStream()) {
                     os.write(bodyBytes);
@@ -1082,12 +1127,16 @@ public class BackgroundListenService extends Service {
                             sb.append(line);
                         }
                     }
-                    JSONObject json = new JSONObject(sb.toString());
-                    replyText = json.optString("reply", "").trim();
-                    speakableText = json.optString("ttsText", "").trim();
+                    replyResult = new JSONObject(sb.toString());
+                    replyText = replyResult.optString("reply", "").trim();
+                    speakableText = replyResult.optString("ttsText", "").trim();
                     if (speakableText.isEmpty()) speakableText = replyText;
-                    deviceActionObj = json.optJSONObject("deviceAction");
-                    reminderActionObj = json.optJSONObject("reminderAction");
+                    nextInteractionId = replyResult.optString("interactionId", "").trim();
+                    if (replyResult.has("webSession") && !replyResult.isNull("webSession")) {
+                        nextWebSession = replyResult.optJSONObject("webSession");
+                    }
+                    deviceActionObj = replyResult.optJSONObject("deviceAction");
+                    reminderActionObj = replyResult.optJSONObject("reminderAction");
                 }
                 conn.disconnect();
             } catch (Exception ignored) {}
@@ -1098,6 +1147,19 @@ public class BackgroundListenService extends Service {
             final String finalSpeak = !speakableText.isEmpty() ? speakableText : finalReply;
             final JSONObject finalDeviceAction = deviceActionObj;
             final JSONObject finalReminderAction = reminderActionObj;
+
+            if (!nextInteractionId.isEmpty()) {
+                AlarmStore.setBgInteractionId(this, nextInteractionId);
+            }
+            if (nextWebSession != null) {
+                AlarmStore.setBgWebSession(this, nextWebSession);
+            }
+            if (finalDeviceAction != null) {
+                AlarmStore.recordBgMedia(this, finalDeviceAction);
+            }
+            if (!replyText.isEmpty()) {
+                AlarmStore.appendBgChatTurn(this, cmd, finalReply);
+            }
 
             // Schedule native alarm immediately if a reminder was created
             if (finalReminderAction != null) {
