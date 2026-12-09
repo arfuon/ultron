@@ -1899,10 +1899,10 @@ public class BackgroundListenService extends Service {
             }
             neuralSpeaking = true;
             mp.start();
-        } catch (Exception ignored) {
+        } catch (Exception playErr) {
             neuralPlayer = null;
             if (deleteAfterPlay) {
-                try { audioFile.delete(); } catch (Exception ignored) {}
+                try { audioFile.delete(); } catch (Exception deleteErr) {}
             }
             speakWithAndroidTtsFallback(fallbackCleanText, uttId);
         }
