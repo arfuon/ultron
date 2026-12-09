@@ -10,11 +10,15 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.NoiseSuppressor;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -66,11 +70,14 @@ public class BackgroundListenService extends Service {
     private static final int SAMPLE_RATE = 16000;
     private static final int VAD_HP_RMS_THRESHOLD_NORMAL = 1250;
     private static final int VAD_HP_RMS_THRESHOLD_RIDING = 1000;
+    private static final int VAD_HP_RMS_THRESHOLD_SPEAKER_MUSIC = 2150;
     private static final double VAD_HP_RATIO_MIN = 0.24;
     private static final double VAD_ZCR_MIN = 0.030;
     private static final double VAD_ZCR_MAX = 0.36;
     private static final int VAD_REQUIRED_CONSECUTIVE_FRAMES = 4;
+    private static final int VAD_REQUIRED_FRAMES_SPEAKER_MUSIC = 5;
     private static final long COOLDOWN_AFTER_MISS_MS = 2200L;
+    private static final long COOLDOWN_AFTER_SPEAKER_MUSIC_MISS_MS = 7000L;
 
     private static final Pattern WAKE_PATTERN = Pattern.compile(
         "(?iu)^(?:.*?\\b)?(?:hey\\s+|he\\s+|hi\\s+|hello\\s+|ok\\s+|okay\\s+|yo\\s+|sun\\s+|suno\\s+|oye\\s+|bhai\\s+)?(?:ultron|ultorn|ultran|ultro|ultrom|ultram|altron|altran|altram|eltron|oltron|oltran|alltron|electron|old\\s+tron|all\\s+tron|hello\\s+tron|alt\\s+run|ultra\\s+on|ultra\\s+one|अल्ट्रॉन|अल्त्रों|अल्ट्रोन|अल्ट्रान|अल्टरन|ओल्ट्रॉन|एल्ट्रॉन)\\b[,:.!?\\s]*(.*)$"
@@ -96,6 +103,8 @@ public class BackgroundListenService extends Service {
     private volatile boolean btScoActive = false;
     private volatile boolean allowBargeInDuringTts = false;
     private volatile String lastSpokenLower = "";
+    private volatile int directRetryCount = 0;
+    private AudioFocusRequest duckFocusRequest = null;
     private long lastRingAnnouncedAtMs = 0L;
     private Runnable pendingRingRunnable = null;
     private int consecutiveMisses = 0;
@@ -267,10 +276,6 @@ public class BackgroundListenService extends Service {
                 }
             }
             if (am == null) return false;
-            boolean ridingActive = AlarmStore.isRidingModeActive(this);
-            // Keep listening while music plays through Bluetooth/wired headset or during Riding Mode;
-            // only pause for loudspeaker playback when no headset is attached.
-            if (am.isMusicActive() && !headsetConnected && !ridingActive) return true;
             int mode = am.getMode();
             if (!btScoActive && (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION)) {
                 return true;
@@ -281,16 +286,54 @@ public class BackgroundListenService extends Service {
         }
     }
 
-    private void enableBluetoothMicIfConnected() {
-        if (btScoActive) return;
+    private void requestTransientDuckFocus() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (duckFocusRequest == null) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                    duckFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(attrs)
+                        .setAcceptsDelayedFocusGain(false)
+                        .build();
+                }
+                am.requestAudioFocus(duckFocusRequest);
+            } else {
+                @SuppressWarnings("deprecation")
+                int res = am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void abandonTransientDuckFocus() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (duckFocusRequest != null) {
+                    am.abandonAudioFocusRequest(duckFocusRequest);
+                }
+            } else {
+                @SuppressWarnings("deprecation")
+                int res = am.abandonAudioFocus(null);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private boolean enableBluetoothMicIfConnected() {
+        if (btScoActive) return false;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
                     != PackageManager.PERMISSION_GRANTED) {
-            return;
+            return false;
         }
         try {
             AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-            if (am == null || !isHeadsetConnected(am)) return;
+            if (am == null || !isHeadsetConnected(am)) return false;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 AudioDeviceInfo preferred = null;
                 for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
@@ -305,15 +348,18 @@ public class BackgroundListenService extends Service {
                 }
                 if (preferred != null && am.setCommunicationDevice(preferred)) {
                     btScoActive = true;
+                    return true;
                 }
             } else if (am.isBluetoothScoAvailableOffCall()) {
                 am.setMode(AudioManager.MODE_IN_COMMUNICATION);
                 am.startBluetoothSco();
                 am.setBluetoothScoOn(true);
                 btScoActive = true;
+                return true;
             }
         } catch (SecurityException ignored) {
         } catch (Exception ignored) {}
+        return false;
     }
 
     private void releaseBluetoothMic() {
@@ -369,6 +415,8 @@ public class BackgroundListenService extends Service {
 
         vadThread = new Thread(() -> {
             AudioRecord recorder = null;
+            AcousticEchoCanceler aec = null;
+            NoiseSuppressor ns = null;
             try {
                 int minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
@@ -400,9 +448,24 @@ public class BackgroundListenService extends Service {
                     return;
                 }
 
+                try {
+                    int sessionId = recorder.getAudioSessionId();
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        aec = AcousticEchoCanceler.create(sessionId);
+                        if (aec != null) aec.setEnabled(true);
+                    }
+                    if (NoiseSuppressor.isAvailable()) {
+                        ns = NoiseSuppressor.create(sessionId);
+                        if (ns != null) ns.setEnabled(true);
+                    }
+                } catch (Exception ignored) {}
+
+                AudioManager vadAm = (AudioManager) getSystemService(AUDIO_SERVICE);
                 short[] pcm = new short[bufShorts];
                 recorder.startRecording();
                 int hotFrames = 0;
+                int loopCount = 0;
+                boolean musicOnSpeaker = false;
                 double prevSample = 0.0;
                 double prevHp = 0.0;
 
@@ -414,6 +477,13 @@ public class BackgroundListenService extends Service {
                         prevHp = 0.0;
                         continue;
                     }
+                    if (loopCount % 8 == 0 && vadAm != null) {
+                        musicOnSpeaker = vadAm.isMusicActive()
+                            && !isHeadsetConnected(vadAm)
+                            && !AlarmStore.isRidingModeActive(this);
+                    }
+                    loopCount++;
+
                     int read = recorder.read(pcm, 0, pcm.length);
                     if (read <= 0) {
                         Thread.sleep(60L);
@@ -440,9 +510,14 @@ public class BackgroundListenService extends Service {
                     double hpRms = Math.sqrt((double) sumHpSq / read);
                     double zcr = (double) zeroCrossings / read;
                     double hpRatio = rawRms > 1.0 ? (hpRms / rawRms) : 0.0;
-                    double minHpRms = AlarmStore.isRidingModeActive(this)
+
+                    boolean ridingNow = AlarmStore.isRidingModeActive(this);
+                    double minHpRms = ridingNow
                         ? VAD_HP_RMS_THRESHOLD_RIDING
-                        : VAD_HP_RMS_THRESHOLD_NORMAL;
+                        : (musicOnSpeaker ? VAD_HP_RMS_THRESHOLD_SPEAKER_MUSIC : VAD_HP_RMS_THRESHOLD_NORMAL);
+                    int requiredFrames = musicOnSpeaker
+                        ? VAD_REQUIRED_FRAMES_SPEAKER_MUSIC
+                        : VAD_REQUIRED_CONSECUTIVE_FRAMES;
 
                     boolean looksLikeSpeech = hpRms >= minHpRms
                         && hpRatio >= VAD_HP_RATIO_MIN
@@ -451,7 +526,7 @@ public class BackgroundListenService extends Service {
 
                     if (looksLikeSpeech) {
                         hotFrames++;
-                        if (hotFrames >= VAD_REQUIRED_CONSECUTIVE_FRAMES) {
+                        if (hotFrames >= requiredFrames) {
                             vadRunning = false;
                             break;
                         }
@@ -464,6 +539,12 @@ public class BackgroundListenService extends Service {
             } catch (Exception ignored) {
                 vadRunning = false;
             } finally {
+                if (aec != null) {
+                    try { aec.release(); } catch (Exception ignored) {}
+                }
+                if (ns != null) {
+                    try { ns.release(); } catch (Exception ignored) {}
+                }
                 if (recorder != null) {
                     try {
                         if (recorder.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
@@ -476,8 +557,12 @@ public class BackgroundListenService extends Service {
                 }
             }
 
-            if (shouldListen && !isDestroyed && !vadRunning && !isAudioBusy() && mainHandler != null) {
-                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(false, false), 120L);
+            if (shouldListen && !isDestroyed && !vadRunning && mainHandler != null) {
+                if (!isAudioBusy()) {
+                    mainHandler.postDelayed(() -> startSpeechRecognitionOnce(false, false), 120L);
+                } else {
+                    scheduleNextVadMonitor(1000L);
+                }
             }
         }, "UltronSilentVad");
         vadThread.setDaemon(true);
@@ -522,10 +607,21 @@ public class BackgroundListenService extends Service {
         }
 
         final boolean bargeInSession = allowBargeInDuringTts && (tts != null && tts.isSpeaking());
+        final boolean isFreshDirect = directCommandMode && directRetryCount == 0;
+        if (!directCommandMode) {
+            directRetryCount = 0;
+        }
 
         destroyRecognizer();
-        if (directCommandMode || incomingCallChoiceMode) {
-            enableBluetoothMicIfConnected();
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (directCommandMode || incomingCallChoiceMode || (am != null && am.isMusicActive())) {
+                requestTransientDuckFocus();
+            }
+        } catch (Exception ignored) {}
+        boolean btJustSwitched = false;
+        if ((isFreshDirect || incomingCallChoiceMode) && directRetryCount == 0) {
+            btJustSwitched = enableBluetoothMicIfConnected();
         }
 
         try {
@@ -556,11 +652,14 @@ public class BackgroundListenService extends Service {
                         return;
                     }
                     if (directCommandMode) {
-                        if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                                || error == SpeechRecognizer.ERROR_AUDIO) {
-                            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 600L);
+                        if ((error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                                || error == SpeechRecognizer.ERROR_AUDIO)
+                                && directRetryCount == 0) {
+                            directRetryCount = 1;
+                            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 500L);
                             return;
                         }
+                        directRetryCount = 0;
                         speakText("Awaaz clear nahi aayi Boss, dobara Hey Ultron boliyega.");
                         isExecutingCommand = false;
                         scheduleNextVadMonitor(3500L);
@@ -568,12 +667,16 @@ public class BackgroundListenService extends Service {
                     }
                     isExecutingCommand = false;
                     consecutiveMisses = Math.min(3, consecutiveMisses + 1);
-                    long backoffMs = COOLDOWN_AFTER_MISS_MS + (consecutiveMisses * 1800L);
+                    AudioManager errAm = (AudioManager) getSystemService(AUDIO_SERVICE);
+                    boolean musicPlayingOnSpeaker = errAm != null && errAm.isMusicActive() && !isHeadsetConnected(errAm);
+                    long baseCooldown = musicPlayingOnSpeaker ? COOLDOWN_AFTER_SPEAKER_MUSIC_MISS_MS : COOLDOWN_AFTER_MISS_MS;
+                    long backoffMs = baseCooldown + (consecutiveMisses * 1800L);
                     scheduleNextVadMonitor(backoffMs);
                 }
 
                 @Override
                 public void onResults(Bundle results) {
+                    directRetryCount = 0;
                     if (incomingCallChoiceMode) {
                         handleIncomingCallSpeechChoice(results);
                         destroyRecognizer();
@@ -590,7 +693,10 @@ public class BackgroundListenService extends Service {
                         }
                         isExecutingCommand = false;
                         consecutiveMisses = Math.min(3, consecutiveMisses + 1);
-                        long backoffMs = COOLDOWN_AFTER_MISS_MS + (consecutiveMisses * 1800L);
+                        AudioManager resAm = (AudioManager) getSystemService(AUDIO_SERVICE);
+                        boolean musicPlayingOnSpeaker = resAm != null && resAm.isMusicActive() && !isHeadsetConnected(resAm);
+                        long baseCooldown = musicPlayingOnSpeaker ? COOLDOWN_AFTER_SPEAKER_MUSIC_MISS_MS : COOLDOWN_AFTER_MISS_MS;
+                        long backoffMs = baseCooldown + (consecutiveMisses * 1800L);
                         scheduleNextVadMonitor(backoffMs);
                     }
                 }
@@ -611,7 +717,18 @@ public class BackgroundListenService extends Service {
             recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, directCommandMode ? 4500L : 1400L);
             recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 2200L : 1100L);
             recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 1800L : 900L);
-            recognizer.startListening(recIntent);
+            final SpeechRecognizer activeRec = recognizer;
+            if (btJustSwitched && mainHandler != null) {
+                mainHandler.postDelayed(() -> {
+                    if (!isDestroyed && recognizer == activeRec) {
+                        try {
+                            activeRec.startListening(recIntent);
+                        } catch (Exception ignored) {}
+                    }
+                }, 280L);
+            } else {
+                activeRec.startListening(recIntent);
+            }
         } catch (Exception e) {
             destroyRecognizer();
             incomingCallPromptActive = false;
@@ -753,6 +870,8 @@ public class BackgroundListenService extends Service {
                 stopTts();
                 long now = System.currentTimeMillis();
                 if (now - lastWakeAtMs < 3500L) {
+                    isExecutingCommand = false;
+                    if (shouldListen && !isDestroyed) scheduleNextVadMonitor(1000L);
                     return true;
                 }
                 lastWakeAtMs = now;
@@ -1269,6 +1388,7 @@ public class BackgroundListenService extends Service {
     }
 
     private void destroyRecognizer() {
+        abandonTransientDuckFocus();
         releaseBluetoothMic();
         if (recognizer != null) {
             try {
