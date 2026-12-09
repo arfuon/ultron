@@ -463,6 +463,7 @@ public class UltronAlarmPlugin extends Plugin {
     public void pauseBackgroundListen(PluginCall call) {
         Context ctx = getContext();
         if (AlarmStore.isBgListenActive(ctx)) {
+            BackgroundListenService.pauseForUiMicBlocking();
             try {
                 Intent serviceIntent = new Intent(ctx, BackgroundListenService.class);
                 serviceIntent.setAction(BackgroundListenService.ACTION_PAUSE_LISTEN);

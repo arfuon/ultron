@@ -816,10 +816,6 @@ export default function UltronHomePage() {
 
       stopSpeaking();
       const hadWake = stopWakeListener();
-      if (androidRuntime && bgListenActive) {
-        bgPausedForUiRef.current = true;
-        void pauseNativeBackgroundListen();
-      }
       if (activeMicCleanupRef.current) {
         activeMicCleanupRef.current();
         activeMicCleanupRef.current = null;
@@ -943,6 +939,7 @@ export default function UltronHomePage() {
         if (!busyRef.current) {
           setLiveTranscript("");
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+          resumeBgIfStuck();
         }
       };
 
@@ -961,14 +958,33 @@ export default function UltronHomePage() {
         } else if (!busyRef.current && !handled) {
           setLiveTranscript("");
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+          resumeBgIfStuck();
         }
       };
 
-      const startDelayMs =
-        androidRuntime && bgListenActive ? 160 : hadWake ? (mobile ? 200 : 40) : 0;
-      setTimeout(() => {
-        if (activeRecRef.current !== rec) return;
-        void startRecognitionWithBoost(rec, () => activeRecRef.current !== rec)
+      function resumeBgIfStuck() {
+        if (bgPausedForUiRef.current && androidRuntime && bgListenActive && !meetingActiveRef.current) {
+          bgPausedForUiRef.current = false;
+          void resumeNativeBackgroundListen();
+        }
+      }
+
+      const startDelayMs = hadWake ? (mobile ? 200 : 40) : 0;
+      const launchMicAfterPause = async () => {
+        if (androidRuntime && bgListenActive) {
+          bgPausedForUiRef.current = true;
+          await pauseNativeBackgroundListen();
+        }
+        if (startDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, startDelayMs));
+        }
+        if (activeRecRef.current !== rec) {
+          if (!activeRecRef.current && !busyRef.current) {
+            resumeBgIfStuck();
+          }
+          return;
+        }
+        startRecognitionWithBoost(rec, () => activeRecRef.current !== rec)
           .then(({ cleanup, boosted }) => {
             usedBoost = boosted;
             if (activeRecRef.current === rec) {
@@ -983,8 +999,13 @@ export default function UltronHomePage() {
             setStatusError(
               err instanceof Error ? err.message : "Unable to access microphone"
             );
+            if (!busyRef.current) {
+              setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+              resumeBgIfStuck();
+            }
           });
-      }, startDelayMs);
+      };
+      void launchMicAfterPause();
     },
     [androidRuntime, bgListenActive, coreState, speechLang, stopWakeListener]
   );
@@ -1415,7 +1436,6 @@ export default function UltronHomePage() {
     stopWakeListener();
     if (androidRuntime && bgListenActive) {
       bgPausedForUiRef.current = true;
-      void pauseNativeBackgroundListen();
     }
     activeRecRef.current?.abort();
     setStatusError(null);
@@ -1476,7 +1496,13 @@ export default function UltronHomePage() {
     };
 
     meetingActiveRef.current = true;
-    spawnMeetingRecognizer();
+    if (androidRuntime && bgListenActive) {
+      void pauseNativeBackgroundListen().then(() => {
+        if (meetingActiveRef.current) spawnMeetingRecognizer();
+      });
+    } else {
+      spawnMeetingRecognizer();
+    }
   };
 
   const stopAndSummarizeMeeting = async () => {

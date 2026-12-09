@@ -105,9 +105,13 @@ public class BackgroundListenService extends Service {
 
     private Handler mainHandler;
     private ExecutorService networkExecutor;
+    private static volatile BackgroundListenService activeInstance = null;
+    private volatile AudioRecord activeVadRecorder = null;
     private ExecutorService modelLoaderExecutor;
     private volatile Model voskModel = null;
     private volatile boolean voskLoading = false;
+    private volatile String lastVoskError = "";
+    private volatile String lastVoskHeardDebug = "";
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
     private volatile boolean ttsReady = false;
@@ -136,6 +140,7 @@ public class BackgroundListenService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         mainHandler = new Handler(Looper.getMainLooper());
         networkExecutor = Executors.newSingleThreadExecutor();
         modelLoaderExecutor = Executors.newSingleThreadExecutor();
@@ -514,9 +519,13 @@ public class BackgroundListenService extends Service {
                         loaded.close();
                     } else {
                         voskModel = loaded;
+                        lastVoskError = "";
                     }
+                } else {
+                    lastVoskError = "Model files missing";
                 }
-            } catch (Exception ignored) {
+            } catch (Throwable t) {
+                lastVoskError = t.getClass().getSimpleName();
             } finally {
                 voskLoading = false;
                 updateNotificationStatus();
@@ -652,9 +661,12 @@ public class BackgroundListenService extends Service {
                 rawTokens[i - 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "")
             );
             boolean shortUtterance = rawTokens.length <= 2;
-            boolean isVoskUltra = ("ultra".equals(clean) || "alton".equals(clean) || "elton".equals(clean))
+            boolean isVoskApprox = ("ultra".equals(clean) || "alton".equals(clean) || "elton".equals(clean)
+                    || "alter".equals(clean) || "altar".equals(clean) || "atron".equals(clean)
+                    || "utron".equals(clean) || "otron".equals(clean)
+                    || (hasPrefix && ("tron".equals(clean) || "iron".equals(clean) || "alone".equals(clean) || "turn".equals(clean) || "ron".equals(clean))))
                 && (hasPrefix || shortUtterance);
-            if (isVoskUltra) {
+            if (isVoskApprox) {
                 StringBuilder sb = new StringBuilder();
                 for (int k = i + 1; k < rawTokens.length; k++) {
                     if (sb.length() > 0) sb.append(' ');
@@ -666,7 +678,10 @@ public class BackgroundListenService extends Service {
                 String nextClean = rawTokens[i + 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "");
                 String pair = clean + nextClean;
                 if ("allturn".equals(pair) || "illturn".equals(pair) || "atrun".equals(pair)
-                        || "atron".equals(pair) || "eltron".equals(pair) || "ultron".equals(pair)) {
+                        || "atron".equals(pair) || "eltron".equals(pair) || "ultron".equals(pair)
+                        || "alteron".equals(pair) || "altaron".equals(pair) || "allrun".equals(pair)
+                        || "hellorun".equals(pair) || "helloturn".equals(pair) || "oilon".equals(pair)
+                        || "holdon".equals(pair) && hasPrefix) {
                     StringBuilder sb = new StringBuilder();
                     for (int k = i + 2; k < rawTokens.length; k++) {
                         if (sb.length() > 0) sb.append(' ');
@@ -679,12 +694,33 @@ public class BackgroundListenService extends Service {
         return null;
     }
 
+    public static void pauseForUiMicBlocking() {
+        BackgroundListenService svc = activeInstance;
+        if (svc == null) return;
+        svc.pausedForUiMic = true;
+        if (svc.mainHandler != null) {
+            svc.mainHandler.removeCallbacks(svc.startVadRunnable);
+            svc.mainHandler.post(svc::destroyRecognizer);
+        }
+        svc.stopVadMonitor();
+        svc.updateNotificationStatus();
+    }
+
     private void stopVadMonitor() {
         vadRunning = false;
+        AudioRecord recToStop = activeVadRecorder;
+        if (recToStop != null) {
+            try {
+                recToStop.stop();
+            } catch (Exception ignored) {}
+        }
         Thread t = vadThread;
         vadThread = null;
         if (t != null) {
             t.interrupt();
+            try {
+                t.join(260L);
+            } catch (InterruptedException ignored) {}
         }
     }
 
@@ -765,6 +801,7 @@ public class BackgroundListenService extends Service {
 
                 AudioManager vadAm = (AudioManager) getSystemService(AUDIO_SERVICE);
                 short[] pcm = new short[chunkShorts];
+                activeVadRecorder = recorder;
                 recorder.startRecording();
                 int hotFrames = 0;
                 int loopCount = 0;
@@ -849,13 +886,10 @@ public class BackgroundListenService extends Service {
 
                     // Primary Offline Vosk Mode (zero ding-dong chimes, zero missed syllables)
                     if (voskRec != null) {
-                        double gateHpRms = ridingNow
-                            ? 180.0
-                            : (musicOnSpeaker ? 850.0 : 220.0);
-                        boolean speechFrame = hpRms >= gateHpRms
-                            && hpRatio >= 0.12
-                            && zcr >= 0.020
-                            && zcr <= 0.42;
+                        // Do NOT filter out deep "Ul-" formants with hpRatio/ZCR unless music is blasting on speaker
+                        boolean speechFrame = musicOnSpeaker
+                            ? (hpRms >= 550.0 && hpRatio >= 0.10)
+                            : (rawRms >= 140.0 || hpRms >= 90.0);
 
                         if (speechFrame && !voskFeeding) {
                             // Flush prior ring-buffer frames (excluding current frame at ringHead-1) so word start isn't clipped
@@ -880,6 +914,10 @@ public class BackgroundListenService extends Service {
                             );
 
                             if (!heard.isEmpty()) {
+                                if (isFinal) {
+                                    lastVoskHeardDebug = heard;
+                                    updateNotificationStatus();
+                                }
                                 // Check headset TTS barge-in ("stop" / "ruko" / "bas") while ULTRON talks
                                 if (allowBargeInDuringTts && headsetNow && tts != null && tts.isSpeaking()) {
                                     String cleanH = heard.toLowerCase(Locale.ROOT).trim();
@@ -907,6 +945,8 @@ public class BackgroundListenService extends Service {
 
                                 String matchedTail = extractWakeTailForVosk(heard);
                                 if (matchedTail != null) {
+                                    lastVoskHeardDebug = heard;
+                                    updateNotificationStatus();
                                     if (!matchedTail.isEmpty() && SILENT_INTERRUPT_PATTERN.matcher(matchedTail).matches()) {
                                         if (mainHandler != null) mainHandler.post(this::stopTts);
                                         voskRec.reset();
@@ -946,6 +986,21 @@ public class BackgroundListenService extends Service {
                             }
 
                             if (voskHangoverChunks <= 0) {
+                                // Flush final Kaldi lattice before resetting — short single words ("Ultron") often only appear here!
+                                try {
+                                    String finalHeard = parseVoskHeardText(voskRec.getFinalResult(), true);
+                                    if (!finalHeard.isEmpty()) {
+                                        lastVoskHeardDebug = finalHeard;
+                                        updateNotificationStatus();
+                                        String finalTail = extractWakeTailForVosk(finalHeard);
+                                        if (finalTail != null) {
+                                            voskWakeMatched = true;
+                                            voskWakeCmd = finalTail.length() >= 4 ? finalTail : "";
+                                            vadRunning = false;
+                                            break;
+                                        }
+                                    }
+                                } catch (Exception ignored) {}
                                 if (postWakeWaitingTail) {
                                     voskWakeMatched = true;
                                     voskWakeCmd = pendingWakeTail.length() >= 4 ? pendingWakeTail : "";
@@ -987,6 +1042,9 @@ public class BackgroundListenService extends Service {
             } catch (Exception ignored) {
                 vadRunning = false;
             } finally {
+                if (activeVadRecorder == recorder) {
+                    activeVadRecorder = null;
+                }
                 if (voskRec != null) {
                     try { voskRec.close(); } catch (Exception ignored) {}
                 }
@@ -1955,10 +2013,14 @@ public class BackgroundListenService extends Service {
         String statusSub = pausedForUiMic
             ? "Paused while In-App Mic is active"
             : (voskModel != null
-                ? "Offline Wake Ready — Say \"Hey Ultron\""
+                ? ("Offline Wake Ready" + (lastVoskHeardDebug != null && !lastVoskHeardDebug.isEmpty()
+                    ? " (Heard: \"" + lastVoskHeardDebug + "\")"
+                    : " — Say \"Hey Ultron\""))
                 : (voskLoading
                     ? "Loading offline wake engine..."
-                    : "Say \"Hey Ultron\" or tap Speak Command"));
+                    : (!lastVoskError.isEmpty()
+                        ? "Fallback VAD (" + lastVoskError + ") — Say \"Hey Ultron\""
+                        : "Say \"Hey Ultron\" or tap Speak Command")));
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -1975,6 +2037,9 @@ public class BackgroundListenService extends Service {
     @Override
     public void onDestroy() {
         isDestroyed = true;
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         shouldListen = false;
         AlarmStore.setBgListenActive(this, false);
         if (mainHandler != null) {
