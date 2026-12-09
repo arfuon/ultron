@@ -2256,10 +2256,79 @@ async function fetchIgChatThumbnails(
   return out;
 }
 
+async function transcribeVoiceCommandAudio(
+  audioBase64: string,
+  mimeType = "audio/wav",
+  fallbackHint = ""
+): Promise<{ onlyWake: boolean; command: string }> {
+  const cleanB64 = audioBase64.replace(/^data:[^;]+;base64,/, "").trim();
+  if (!cleanB64) {
+    const cleanHint = fallbackHint.trim();
+    return { onlyWake: !cleanHint, command: cleanHint };
+  }
+
+  try {
+    const result = await createInteractionWithFallback({
+      input: [
+        {
+          type: "text",
+          text:
+            "Listen carefully to this short Indian English / Hinglish / Hindi voice audio directed to AI assistant ULTRON. " +
+            "Transcribe what the user actually said cleanly in natural Roman Hinglish/English (transliterate Hindi words to natural Roman Hinglish, keep song/app/person names accurate). " +
+            "Strip any leading wake phrase like 'Hey Ultron', 'Ultron', 'Ok Ultron', 'Suno Ultron'. " +
+            "If the user ONLY spoke the wake word ('Ultron' / 'Hey Ultron') or silence/noise with no follow-up command, set is_wake_only=true and command=''." +
+            (fallbackHint.trim()
+              ? ` Rough local phonetic hint (may contain errors): "${fallbackHint.trim()}".`
+              : ""),
+        },
+        {
+          type: "audio",
+          data: cleanB64,
+          mime_type: mimeType || "audio/wav",
+        },
+      ],
+      fastMode: true,
+      generation_config: {
+        thinking_level: "minimal",
+        max_output_tokens: 100,
+      },
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            is_wake_only: { type: "boolean" },
+            command: { type: "string" },
+          },
+          required: ["is_wake_only", "command"],
+        },
+      },
+    });
+
+    const parsed = safeParseJsonFromText<{
+      is_wake_only?: boolean;
+      command?: string;
+    }>(result.output_text);
+
+    const cmd = (parsed?.command || "").trim();
+    const wakeOnly = Boolean(parsed?.is_wake_only) || !cmd;
+    if (wakeOnly) {
+      return { onlyWake: true, command: "" };
+    }
+    return { onlyWake: false, command: cmd };
+  } catch {
+    const cleanHint = fallbackHint.trim();
+    return { onlyWake: !cleanHint, command: cleanHint };
+  }
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as {
       message?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
       history?: ChatTurnInput[];
       memories?: MemoryItem[];
       attachments?: ChatAttachment[];
@@ -2275,7 +2344,27 @@ export async function POST(req: NextRequest) {
     const attachments = Array.isArray(body.attachments)
       ? body.attachments.slice(0, 4)
       : [];
-    const rawMsg = body.message?.trim() || "";
+    let rawMsg = body.message?.trim() || "";
+    let transcribedCommand: string | undefined;
+
+    if (body.audioBase64 && body.audioBase64.trim().length > 20) {
+      const stt = await transcribeVoiceCommandAudio(
+        body.audioBase64,
+        body.audioMimeType || "audio/wav",
+        rawMsg
+      );
+      if (stt.onlyWake) {
+        return NextResponse.json({
+          onlyWake: true,
+          transcript: "",
+          reply: "Haan Boss?",
+          ttsText: "Haan Boss?",
+        });
+      }
+      rawMsg = stt.command;
+      transcribedCommand = stt.command;
+    }
+
     if (!rawMsg && attachments.length === 0) {
       return NextResponse.json(
         { error: "Message or attachment is required" },
@@ -2829,6 +2918,7 @@ ${memoryBlock}`;
         const quickRes = NextResponse.json({
           reply: interactive.reply,
           ttsText: interactive.ttsText,
+          ...(transcribedCommand ? { transcript: transcribedCommand } : {}),
           interactionId: body.previousInteractionId || undefined,
           extractedMemories: [],
           calendarAction: null,
@@ -3123,6 +3213,7 @@ RULES:
 
     const res = NextResponse.json({
       reply,
+      ...(transcribedCommand ? { transcript: transcribedCommand } : {}),
       interactionId: interaction.id,
       extractedMemories,
       calendarAction,

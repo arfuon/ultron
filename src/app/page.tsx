@@ -252,6 +252,13 @@ export default function UltronHomePage() {
         const onVisChange = () => {
           if (document.visibilityState === "visible") {
             void syncBgState();
+          } else if (
+            document.visibilityState === "hidden" &&
+            bgPausedForUiRef.current &&
+            !meetingActiveRef.current
+          ) {
+            bgPausedForUiRef.current = false;
+            void resumeNativeBackgroundListen();
           }
         };
         document.addEventListener("visibilitychange", onVisChange);
@@ -963,15 +970,15 @@ export default function UltronHomePage() {
       };
 
       function resumeBgIfStuck() {
-        if (bgPausedForUiRef.current && androidRuntime && bgListenActive && !meetingActiveRef.current) {
+        if (bgPausedForUiRef.current && androidRuntime && !meetingActiveRef.current) {
           bgPausedForUiRef.current = false;
           void resumeNativeBackgroundListen();
         }
       }
 
-      const startDelayMs = hadWake ? (mobile ? 200 : 40) : 0;
+      const startDelayMs = hadWake ? (mobile ? 200 : 40) : androidRuntime ? 120 : 0;
       const launchMicAfterPause = async () => {
-        if (androidRuntime && bgListenActive) {
+        if (androidRuntime) {
           bgPausedForUiRef.current = true;
           await pauseNativeBackgroundListen();
         }
@@ -1007,11 +1014,11 @@ export default function UltronHomePage() {
       };
       void launchMicAfterPause();
     },
-    [androidRuntime, bgListenActive, coreState, speechLang, stopWakeListener]
+    [androidRuntime, coreState, speechLang, stopWakeListener]
   );
 
   useEffect(() => {
-    if (!androidRuntime || !bgListenActive || !bgPausedForUiRef.current) return;
+    if (!androidRuntime || !bgPausedForUiRef.current) return;
     if (
       !meetingActive &&
       (coreState === "idle" || coreState === "wake_listening")
@@ -1019,7 +1026,7 @@ export default function UltronHomePage() {
       bgPausedForUiRef.current = false;
       void resumeNativeBackgroundListen();
     }
-  }, [androidRuntime, bgListenActive, coreState, meetingActive]);
+  }, [androidRuntime, coreState, meetingActive]);
 
   useEffect(() => {
     startActiveMicRef.current = (onFinalCaptured, isFollowUp) =>

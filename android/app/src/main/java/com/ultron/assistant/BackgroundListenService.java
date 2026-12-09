@@ -17,9 +17,10 @@ import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.MediaPlayer;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
-import android.media.audiofx.NoiseSuppressor;
+import android.media.audiofx.AutomaticGainControl;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -31,9 +32,11 @@ import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.util.Base64;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -45,10 +48,12 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -76,6 +81,7 @@ public class BackgroundListenService extends Service {
     private static final int NOTIFICATION_ID = 44099;
     private static final int ACTION_NOTIF_ID = 44105;
     private static final String CHAT_ENDPOINT = "https://ultron-seven-beta.vercel.app/api/chat";
+    private static final String TTS_ENDPOINT = "https://ultron-seven-beta.vercel.app/api/tts";
     private static final String VOSK_ASSET_DIR = "vosk-model-en-in";
     private static final String VOSK_MODEL_ZIP_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip";
 
@@ -105,6 +111,7 @@ public class BackgroundListenService extends Service {
 
     private Handler mainHandler;
     private ExecutorService networkExecutor;
+    private ExecutorService ttsExecutor;
     private static volatile BackgroundListenService activeInstance = null;
     private volatile AudioRecord activeVadRecorder = null;
     private ExecutorService modelLoaderExecutor;
@@ -114,6 +121,9 @@ public class BackgroundListenService extends Service {
     private volatile String lastVoskHeardDebug = "";
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
+    private MediaPlayer neuralPlayer;
+    private volatile boolean neuralSpeaking = false;
+    private final AtomicInteger ttsGeneration = new AtomicInteger(0);
     private volatile boolean ttsReady = false;
     private volatile boolean shouldListen = false;
     private volatile boolean pausedForUiMic = false;
@@ -134,7 +144,7 @@ public class BackgroundListenService extends Service {
     private int consecutiveMisses = 0;
     private Thread vadThread;
     private long lastWakeAtMs = 0L;
-    private String voiceGender = "male";
+    private volatile String voiceGender = "male";
     private String speechLang = "en-IN";
 
     @Override
@@ -143,9 +153,12 @@ public class BackgroundListenService extends Service {
         activeInstance = this;
         mainHandler = new Handler(Looper.getMainLooper());
         networkExecutor = Executors.newSingleThreadExecutor();
+        ttsExecutor = Executors.newSingleThreadExecutor();
         modelLoaderExecutor = Executors.newSingleThreadExecutor();
+        voiceGender = AlarmStore.getBgVoiceGender(this);
         ensureNotificationChannels();
         ensureVoskModelAsync();
+        precacheWakeAckAsync();
         tts = new TextToSpeech(this, status -> {
             ttsReady = (status == TextToSpeech.SUCCESS);
             if (ttsReady && tts != null) {
@@ -256,6 +269,7 @@ public class BackgroundListenService extends Service {
 
         if (intent != null && ACTION_PAUSE_LISTEN.equals(intent.getAction())) {
             ensureForegroundStarted();
+            shouldListen = false;
             pausedForUiMic = true;
             if (mainHandler != null) {
                 mainHandler.removeCallbacks(startVadRunnable);
@@ -293,9 +307,15 @@ public class BackgroundListenService extends Service {
 
         if (intent != null) {
             String g = intent.getStringExtra(EXTRA_VOICE_GENDER);
-            if (g != null && !g.isEmpty()) voiceGender = g;
+            if (g != null && !g.isEmpty()) {
+                voiceGender = "female".equalsIgnoreCase(g) ? "female" : "male";
+                AlarmStore.setBgVoiceGender(this, voiceGender);
+                precacheWakeAckAsync();
+            }
             String l = intent.getStringExtra(EXTRA_SPEECH_LANG);
             if (l != null && !l.isEmpty()) speechLang = l;
+        } else {
+            voiceGender = AlarmStore.getBgVoiceGender(this);
         }
 
         ensureForegroundStarted();
@@ -307,6 +327,37 @@ public class BackgroundListenService extends Service {
         return START_STICKY;
     }
 
+    public static void updateVoiceGender(String gender) {
+        BackgroundListenService svc = activeInstance;
+        if (svc == null || svc.isDestroyed) return;
+        String safe = "female".equalsIgnoreCase(gender) ? "female" : "male";
+        if (!safe.equals(svc.voiceGender)) {
+            svc.voiceGender = safe;
+            svc.precacheWakeAckAsync();
+        }
+    }
+
+    private void releaseActiveSpeechOutputs() {
+        ttsGeneration.incrementAndGet();
+        neuralSpeaking = false;
+        if (neuralPlayer != null) {
+            try {
+                neuralPlayer.setOnCompletionListener(null);
+                neuralPlayer.setOnErrorListener(null);
+                if (neuralPlayer.isPlaying()) {
+                    neuralPlayer.stop();
+                }
+                neuralPlayer.release();
+            } catch (Exception ignored) {}
+            neuralPlayer = null;
+        }
+        if (tts != null) {
+            try {
+                tts.stop();
+            } catch (Exception ignored) {}
+        }
+    }
+
     private void stopTts() {
         allowBargeInDuringTts = false;
         lastSpokenLower = "";
@@ -316,11 +367,11 @@ public class BackgroundListenService extends Service {
             mainHandler.removeCallbacks(pendingTtsTimeout);
             pendingTtsTimeout = null;
         }
-        if (tts != null) {
-            try {
-                tts.stop();
-            } catch (Exception ignored) {}
-        }
+        releaseActiveSpeechOutputs();
+    }
+
+    private boolean isUltronSpeaking() {
+        return neuralSpeaking || (tts != null && tts.isSpeaking());
     }
 
     private void stopSelfCleanly() {
@@ -366,7 +417,7 @@ public class BackgroundListenService extends Service {
         try {
             AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
             boolean headsetConnected = isHeadsetConnected(am);
-            if (tts != null && tts.isSpeaking()) {
+            if (isUltronSpeaking()) {
                 // On headset/earphones, allow silent VAD to listen for user barge-in ("Ruko" / "Stop" / "Hey Ultron")
                 if (!(allowBargeInDuringTts && headsetConnected)) {
                     return true;
@@ -646,6 +697,15 @@ public class BackgroundListenService extends Service {
         }
     }
 
+    private static boolean isWakePrefixTokenForVosk(String clean) {
+        return isWakePrefixToken(clean)
+            || "a".equals(clean) || "eh".equals(clean) || "oh".equals(clean) || "the".equals(clean);
+    }
+
+    private static boolean isStrongVoskPrefix(String prevClean) {
+        return isWakePrefixToken(prevClean);
+    }
+
     private static String extractWakeTailForVosk(String heard) {
         String tail = extractWakeTail(heard);
         if (tail != null) return tail;
@@ -657,15 +717,26 @@ public class BackgroundListenService extends Service {
         for (int i = 0; i < rawTokens.length; i++) {
             String clean = rawTokens[i].toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "");
             if (clean.isEmpty()) continue;
-            boolean hasPrefix = i > 0 && isWakePrefixToken(
-                rawTokens[i - 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "")
-            );
+            String prevClean = i > 0
+                ? rawTokens[i - 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "")
+                : "";
+            boolean hasStrongPrefix = !prevClean.isEmpty() && isStrongVoskPrefix(prevClean);
+            boolean hasLoosePrefix = !prevClean.isEmpty() && isWakePrefixTokenForVosk(prevClean);
             boolean shortUtterance = rawTokens.length <= 2;
-            boolean isVoskApprox = ("ultra".equals(clean) || "alton".equals(clean) || "elton".equals(clean)
-                    || "alter".equals(clean) || "altar".equals(clean) || "atron".equals(clean)
-                    || "utron".equals(clean) || "otron".equals(clean)
-                    || (hasPrefix && ("tron".equals(clean) || "iron".equals(clean) || "alone".equals(clean) || "turn".equals(clean) || "ron".equals(clean))))
-                && (hasPrefix || shortUtterance);
+
+            boolean isVoskApprox =
+                ("electron".equals(clean) || "neutron".equals(clean) || "patron".equals(clean)
+                        || "alton".equals(clean) || "elton".equals(clean) || "aaron".equals(clean)
+                        || "aron".equals(clean) || "atron".equals(clean) || "utron".equals(clean)
+                        || "otron".equals(clean) || "ultran".equals(clean) || "ultram".equals(clean)
+                        || "oltron".equals(clean))
+                    || (("ultra".equals(clean) || "alter".equals(clean) || "altar".equals(clean)
+                            || "ron".equals(clean) || "iron".equals(clean) || "alone".equals(clean))
+                        && (hasLoosePrefix || shortUtterance))
+                    || (("tron".equals(clean) || "turn".equals(clean) || "gone".equals(clean)
+                            || "run".equals(clean))
+                        && hasStrongPrefix);
+
             if (isVoskApprox) {
                 StringBuilder sb = new StringBuilder();
                 for (int k = i + 1; k < rawTokens.length; k++) {
@@ -677,11 +748,20 @@ public class BackgroundListenService extends Service {
             if (i + 1 < rawTokens.length) {
                 String nextClean = rawTokens[i + 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "");
                 String pair = clean + nextClean;
-                if ("allturn".equals(pair) || "illturn".equals(pair) || "atrun".equals(pair)
-                        || "atron".equals(pair) || "eltron".equals(pair) || "ultron".equals(pair)
-                        || "alteron".equals(pair) || "altaron".equals(pair) || "allrun".equals(pair)
-                        || "hellorun".equals(pair) || "helloturn".equals(pair) || "oilon".equals(pair)
-                        || "holdon".equals(pair) && hasPrefix) {
+                boolean unconditionalPair =
+                    "illgone".equals(pair) || "allturn".equals(pair) || "illturn".equals(pair)
+                        || "illrun".equals(pair) || "atrun".equals(pair) || "atron".equals(pair)
+                        || "eltron".equals(pair) || "ultron".equals(pair) || "alteron".equals(pair)
+                        || "altaron".equals(pair) || "alltron".equals(pair) || "oldtron".equals(pair)
+                        || "hellotron".equals(pair) || "hellorun".equals(pair) || "helloturn".equals(pair)
+                        || "ultraon".equals(pair) || "ultraone".equals(pair) || "altwrong".equals(pair)
+                        || "oldgone".equals(pair) || "oldwrong".equals(pair) || "aregone".equals(pair)
+                        || "orgone".equals(pair) || "oilon".equals(pair);
+                boolean shortOrPrefixedPair =
+                    ("allgone".equals(pair) || "allwrong".equals(pair) || "allrun".equals(pair)
+                            || "outon".equals(pair) || "iwon".equals(pair) || "alldone".equals(pair))
+                        && (hasLoosePrefix || rawTokens.length <= 3);
+                if (unconditionalPair || shortOrPrefixedPair || ("holdon".equals(pair) && hasStrongPrefix)) {
                     StringBuilder sb = new StringBuilder();
                     for (int k = i + 2; k < rawTokens.length; k++) {
                         if (sb.length() > 0) sb.append(' ');
@@ -697,10 +777,15 @@ public class BackgroundListenService extends Service {
     public static void pauseForUiMicBlocking() {
         BackgroundListenService svc = activeInstance;
         if (svc == null) return;
+        svc.shouldListen = false;
         svc.pausedForUiMic = true;
+        svc.isExecutingCommand = false;
         if (svc.mainHandler != null) {
             svc.mainHandler.removeCallbacks(svc.startVadRunnable);
-            svc.mainHandler.post(svc::destroyRecognizer);
+            svc.mainHandler.post(() -> {
+                svc.stopTts();
+                svc.destroyRecognizer();
+            });
         }
         svc.stopVadMonitor();
         svc.updateNotificationStatus();
@@ -719,7 +804,7 @@ public class BackgroundListenService extends Service {
         if (t != null) {
             t.interrupt();
             try {
-                t.join(260L);
+                t.join(800L);
             } catch (InterruptedException ignored) {}
         }
     }
@@ -743,11 +828,14 @@ public class BackgroundListenService extends Service {
         vadThread = new Thread(() -> {
             AudioRecord recorder = null;
             AcousticEchoCanceler aec = null;
-            NoiseSuppressor ns = null;
+            AutomaticGainControl agc = null;
             Recognizer voskRec = null;
             boolean voskWakeMatched = false;
             boolean voskWasBargeIn = false;
             String voskWakeCmd = "";
+            int postWakeSpeechChunks = 0;
+            ArrayList<short[]> utterancePcm = new ArrayList<>();
+            final int MAX_UTTERANCE_CHUNKS = 150;
             try {
                 int minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
@@ -787,9 +875,9 @@ public class BackgroundListenService extends Service {
                         aec = AcousticEchoCanceler.create(sessionId);
                         if (aec != null) aec.setEnabled(true);
                     }
-                    if (NoiseSuppressor.isAvailable()) {
-                        ns = NoiseSuppressor.create(sessionId);
-                        if (ns != null) ns.setEnabled(true);
+                    if (AutomaticGainControl.isAvailable()) {
+                        agc = AutomaticGainControl.create(sessionId);
+                        if (agc != null) agc.setEnabled(true);
                     }
                 } catch (Exception ignored) {}
 
@@ -809,6 +897,7 @@ public class BackgroundListenService extends Service {
                 boolean headsetNow = false;
                 double prevSample = 0.0;
                 double prevHp = 0.0;
+                double smoothGain = 1.0;
 
                 boolean voskFeeding = false;
                 int voskHangoverChunks = 0;
@@ -824,9 +913,12 @@ public class BackgroundListenService extends Service {
                         ringCount = 0;
                         prevSample = 0.0;
                         prevHp = 0.0;
+                        smoothGain = 1.0;
                         voskFeeding = false;
                         voskHangoverChunks = 0;
                         postWakeWaitingTail = false;
+                        postWakeSpeechChunks = 0;
+                        utterancePcm.clear();
                         if (voskRec != null) {
                             try { voskRec.reset(); } catch (Exception ignored) {}
                         }
@@ -849,16 +941,13 @@ public class BackgroundListenService extends Service {
                     }
 
                     int read = recorder.read(pcm, 0, pcm.length);
+                    if (!vadRunning || pausedForUiMic || !shouldListen || isDestroyed) {
+                        break;
+                    }
                     if (read <= 0) {
                         Thread.sleep(50L);
                         continue;
                     }
-
-                    // Store copy in circular ring buffer
-                    System.arraycopy(pcm, 0, ringBuf[ringHead], 0, read);
-                    ringLens[ringHead] = read;
-                    ringHead = (ringHead + 1) % PRE_ROLL_CHUNKS;
-                    if (ringCount < PRE_ROLL_CHUNKS) ringCount++;
 
                     long sumRawSq = 0;
                     long sumHpSq = 0;
@@ -882,32 +971,67 @@ public class BackgroundListenService extends Service {
                     double zcr = (double) zeroCrossings / read;
                     double hpRatio = rawRms > 1.0 ? (hpRms / rawRms) : 0.0;
 
+                    // Adaptive smooth pre-gain so arm's-length "Ul-" onsets stay clear without clipping
+                    if (!musicOnSpeaker && rawRms >= 65.0) {
+                        double targetGain = rawRms < 2400.0 ? Math.min(4.2, 2400.0 / Math.max(120.0, rawRms)) : 1.0;
+                        smoothGain = 0.65 * smoothGain + 0.35 * targetGain;
+                    } else if (musicOnSpeaker) {
+                        smoothGain = 1.0;
+                    } else {
+                        smoothGain = 0.85 * smoothGain + 0.15;
+                    }
+
+                    short[] feedPcm = new short[read];
+                    if (smoothGain > 1.05) {
+                        for (int i = 0; i < read; i++) {
+                            int scaled = (int) Math.round(pcm[i] * smoothGain);
+                            feedPcm[i] = (short) Math.max(-32767, Math.min(32767, scaled));
+                        }
+                    } else {
+                        System.arraycopy(pcm, 0, feedPcm, 0, read);
+                    }
+
+                    // Store boosted copy in circular ring buffer
+                    System.arraycopy(feedPcm, 0, ringBuf[ringHead], 0, read);
+                    ringLens[ringHead] = read;
+                    ringHead = (ringHead + 1) % PRE_ROLL_CHUNKS;
+                    if (ringCount < PRE_ROLL_CHUNKS) ringCount++;
+
                     boolean ridingNow = AlarmStore.isRidingModeActive(this);
 
                     // Primary Offline Vosk Mode (zero ding-dong chimes, zero missed syllables)
                     if (voskRec != null) {
-                        // Do NOT filter out deep "Ul-" formants with hpRatio/ZCR unless music is blasting on speaker
                         boolean speechFrame = musicOnSpeaker
                             ? (hpRms >= 550.0 && hpRatio >= 0.10)
-                            : (rawRms >= 140.0 || hpRms >= 90.0);
+                            : (rawRms >= 95.0 || hpRms >= 60.0);
 
                         if (speechFrame && !voskFeeding) {
-                            // Flush prior ring-buffer frames (excluding current frame at ringHead-1) so word start isn't clipped
+                            utterancePcm.clear();
+                            postWakeSpeechChunks = 0;
+                            // Flush prior ring-buffer frames (excluding current frame) so word start isn't clipped
                             int startIdx = (ringHead - ringCount + PRE_ROLL_CHUNKS) % PRE_ROLL_CHUNKS;
                             for (int c = 0; c < ringCount - 1; c++) {
                                 int idx = (startIdx + c) % PRE_ROLL_CHUNKS;
                                 voskRec.acceptWaveForm(ringBuf[idx], ringLens[idx]);
+                                if (utterancePcm.size() < MAX_UTTERANCE_CHUNKS) {
+                                    short[] copy = new short[ringLens[idx]];
+                                    System.arraycopy(ringBuf[idx], 0, copy, 0, ringLens[idx]);
+                                    utterancePcm.add(copy);
+                                }
                             }
                             voskFeeding = true;
-                            voskHangoverChunks = 26; // 1.3s hangover after speech drops
+                            voskHangoverChunks = 18; // 900ms hangover after speech drops
                         } else if (speechFrame) {
-                            voskHangoverChunks = 26;
+                            voskHangoverChunks = 18;
                         } else if (voskFeeding) {
                             voskHangoverChunks--;
                         }
 
                         if (voskFeeding) {
-                            boolean isFinal = voskRec.acceptWaveForm(pcm, read);
+                            if (utterancePcm.size() < MAX_UTTERANCE_CHUNKS) {
+                                utterancePcm.add(feedPcm);
+                            }
+                            boolean isFinal = voskRec.acceptWaveForm(feedPcm, read);
                             String heard = parseVoskHeardText(
                                 isFinal ? voskRec.getResult() : voskRec.getPartialResult(),
                                 isFinal
@@ -919,7 +1043,7 @@ public class BackgroundListenService extends Service {
                                     updateNotificationStatus();
                                 }
                                 // Check headset TTS barge-in ("stop" / "ruko" / "bas") while ULTRON talks
-                                if (allowBargeInDuringTts && headsetNow && tts != null && tts.isSpeaking()) {
+                                if (allowBargeInDuringTts && headsetNow && isUltronSpeaking()) {
                                     String cleanH = heard.toLowerCase(Locale.ROOT).trim();
                                     if (SILENT_INTERRUPT_PATTERN.matcher(heard).matches()
                                             && !(cleanH.length() <= 5 && lastSpokenLower.contains(cleanH))) {
@@ -927,6 +1051,7 @@ public class BackgroundListenService extends Service {
                                         voskRec.reset();
                                         voskFeeding = false;
                                         postWakeWaitingTail = false;
+                                        utterancePcm.clear();
                                         continue;
                                     }
                                     Matcher bm = BARGE_IN_RESUME_PATTERN.matcher(heard);
@@ -952,6 +1077,7 @@ public class BackgroundListenService extends Service {
                                         voskRec.reset();
                                         voskFeeding = false;
                                         postWakeWaitingTail = false;
+                                        utterancePcm.clear();
                                         continue;
                                     }
                                     pendingWakeTail = matchedTail;
@@ -959,12 +1085,7 @@ public class BackgroundListenService extends Service {
                                         postWakeWaitingTail = true;
                                         postWakeChunks = 0;
                                         postWakeQuietChunks = 0;
-                                    }
-                                    if (isFinal && matchedTail.length() >= 4) {
-                                        voskWakeMatched = true;
-                                        voskWakeCmd = matchedTail;
-                                        vadRunning = false;
-                                        break;
+                                        postWakeSpeechChunks = 0;
                                     }
                                 }
                             }
@@ -975,11 +1096,12 @@ public class BackgroundListenService extends Service {
                                     postWakeQuietChunks++;
                                 } else {
                                     postWakeQuietChunks = 0;
+                                    postWakeSpeechChunks++;
                                 }
-                                // Wait briefly (300ms silence or max 750ms) in case Boss spoke command right after "Hey Ultron"
-                                if (postWakeQuietChunks >= 6 || postWakeChunks >= 15) {
+                                // Stop 350ms after speech ends, or max 4.5s if Boss spoke a full one-breath command
+                                if (postWakeQuietChunks >= 7 || postWakeChunks >= 90) {
                                     voskWakeMatched = true;
-                                    voskWakeCmd = pendingWakeTail.length() >= 4 ? pendingWakeTail : "";
+                                    voskWakeCmd = pendingWakeTail.length() >= 3 ? pendingWakeTail : "";
                                     vadRunning = false;
                                     break;
                                 }
@@ -995,7 +1117,7 @@ public class BackgroundListenService extends Service {
                                         String finalTail = extractWakeTailForVosk(finalHeard);
                                         if (finalTail != null) {
                                             voskWakeMatched = true;
-                                            voskWakeCmd = finalTail.length() >= 4 ? finalTail : "";
+                                            voskWakeCmd = finalTail.length() >= 3 ? finalTail : "";
                                             vadRunning = false;
                                             break;
                                         }
@@ -1003,12 +1125,13 @@ public class BackgroundListenService extends Service {
                                 } catch (Exception ignored) {}
                                 if (postWakeWaitingTail) {
                                     voskWakeMatched = true;
-                                    voskWakeCmd = pendingWakeTail.length() >= 4 ? pendingWakeTail : "";
+                                    voskWakeCmd = pendingWakeTail.length() >= 3 ? pendingWakeTail : "";
                                     vadRunning = false;
                                     break;
                                 }
                                 voskRec.reset();
                                 voskFeeding = false;
+                                utterancePcm.clear();
                             }
                         }
                         continue;
@@ -1051,8 +1174,8 @@ public class BackgroundListenService extends Service {
                 if (aec != null) {
                     try { aec.release(); } catch (Exception ignored) {}
                 }
-                if (ns != null) {
-                    try { ns.release(); } catch (Exception ignored) {}
+                if (agc != null) {
+                    try { agc.release(); } catch (Exception ignored) {}
                 }
                 if (recorder != null) {
                     try {
@@ -1066,10 +1189,16 @@ public class BackgroundListenService extends Service {
                 }
             }
 
-            if (shouldListen && !isDestroyed && !vadRunning && mainHandler != null) {
+            if (shouldListen && !pausedForUiMic && !isDestroyed && !vadRunning && mainHandler != null) {
                 if (voskWakeMatched) {
                     final String wakeCmdFinal = voskWakeCmd;
                     final boolean wasBargeIn = voskWasBargeIn;
+                    final boolean hasAudioPayload = !wasBargeIn
+                        && (!wakeCmdFinal.isEmpty() || postWakeSpeechChunks >= 5)
+                        && utterancePcm.size() >= 10;
+                    final String wavB64Final = hasAudioPayload
+                        ? pcmChunksToWavBase64(utterancePcm, SAMPLE_RATE)
+                        : null;
                     mainHandler.post(() -> {
                         if (!shouldListen || isDestroyed) return;
                         if (wasBargeIn && wakeCmdFinal.isEmpty()) {
@@ -1077,6 +1206,8 @@ public class BackgroundListenService extends Service {
                             stopTts();
                             isExecutingCommand = true;
                             mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 160L);
+                        } else if (wavB64Final != null && !wavB64Final.isEmpty()) {
+                            onWakeWithAudio(wavB64Final, wakeCmdFinal);
                         } else {
                             onWakeDetected(wakeCmdFinal);
                         }
@@ -1118,8 +1249,8 @@ public class BackgroundListenService extends Service {
     }
 
     private void startSpeechRecognitionOnce(boolean directCommandMode, boolean incomingCallChoiceMode) {
+        if (pausedForUiMic || isDestroyed) return;
         if (!shouldListen && !incomingCallChoiceMode) return;
-        if (isDestroyed) return;
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             if (!incomingCallChoiceMode) stopSelfCleanly();
             return;
@@ -1129,7 +1260,7 @@ public class BackgroundListenService extends Service {
             return;
         }
 
-        final boolean bargeInSession = allowBargeInDuringTts && (tts != null && tts.isSpeaking());
+        final boolean bargeInSession = allowBargeInDuringTts && isUltronSpeaking();
         final boolean isFreshDirect = directCommandMode && directRetryCount == 0;
         if (!directCommandMode) {
             directRetryCount = 0;
@@ -1188,11 +1319,13 @@ public class BackgroundListenService extends Service {
                             executeCommandInBackground(fallbackCmd);
                             return;
                         }
-                        if ((error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                        if ((error == SpeechRecognizer.ERROR_NO_MATCH
+                                || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                                || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
                                 || error == SpeechRecognizer.ERROR_AUDIO)
                                 && directRetryCount == 0) {
                             directRetryCount = 1;
-                            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 500L);
+                            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 350L);
                             return;
                         }
                         directRetryCount = 0;
@@ -1429,7 +1562,7 @@ public class BackgroundListenService extends Service {
                 return true;
             }
 
-            boolean canBargeInNow = bargeInSession || (tts != null && tts.isSpeaking());
+            boolean canBargeInNow = bargeInSession || isUltronSpeaking();
             if (canBargeInNow) {
                 String cleanHeard = trimmed.toLowerCase(Locale.ROOT).replaceAll("[.!?]+$", "").trim();
                 String spoken = lastSpokenLower != null ? lastSpokenLower : "";
@@ -1480,38 +1613,313 @@ public class BackgroundListenService extends Service {
             return;
         }
 
-        // Boss only said "Hey Ultron" — acknowledge briefly and wait reliably for TTS onDone before opening mic
+        // Boss only said "Hey Ultron" — play cached neural "Haan Boss?" then open Google SpeechRecognizer
         speakText("Haan Boss?");
         waitUntilTtsDoneAndRun(() -> {
             if (shouldListen && !isDestroyed && mainHandler != null) {
-                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 220L);
+                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 300L);
             } else {
                 isExecutingCommand = false;
             }
         });
     }
 
+    private void onWakeWithAudio(String audioWavBase64, String hintText) {
+        stopVadMonitor();
+        stopTts();
+        destroyRecognizer();
+        isExecutingCommand = true;
+        sendCommandToChatApi(hintText != null ? hintText.trim() : "", audioWavBase64);
+    }
+
+    private static String pcmChunksToWavBase64(List<short[]> chunks, int sampleRate) {
+        if (chunks == null || chunks.isEmpty()) return null;
+        int totalSamples = 0;
+        for (short[] c : chunks) {
+            if (c != null) totalSamples += c.length;
+        }
+        if (totalSamples < 800) return null;
+
+        int dataSize = totalSamples * 2;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(44 + dataSize);
+        try {
+            writeWavHeader(out, dataSize, sampleRate);
+            byte[] buf = new byte[1600];
+            for (short[] c : chunks) {
+                if (c == null) continue;
+                int bLen = c.length * 2;
+                if (buf.length < bLen) buf = new byte[bLen];
+                for (int i = 0; i < c.length; i++) {
+                    short s = c[i];
+                    buf[i * 2] = (byte) (s & 0xff);
+                    buf[i * 2 + 1] = (byte) ((s >> 8) & 0xff);
+                }
+                out.write(buf, 0, bLen);
+            }
+            return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static void writeWavHeader(OutputStream out, int dataSize, int sampleRate) throws Exception {
+        int byteRate = sampleRate * 2;
+        int chunkSize = 36 + dataSize;
+        byte[] header = new byte[44];
+        header[0] = 'R'; header[1] = 'I'; header[2] = 'F'; header[3] = 'F';
+        header[4] = (byte) (chunkSize & 0xff);
+        header[5] = (byte) ((chunkSize >> 8) & 0xff);
+        header[6] = (byte) ((chunkSize >> 16) & 0xff);
+        header[7] = (byte) ((chunkSize >> 24) & 0xff);
+        header[8] = 'W'; header[9] = 'A'; header[10] = 'V'; header[11] = 'E';
+        header[12] = 'f'; header[13] = 'm'; header[14] = 't'; header[15] = ' ';
+        header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0;
+        header[20] = 1; header[21] = 0; // PCM
+        header[22] = 1; header[23] = 0; // Mono
+        header[24] = (byte) (sampleRate & 0xff);
+        header[25] = (byte) ((sampleRate >> 8) & 0xff);
+        header[26] = (byte) ((sampleRate >> 16) & 0xff);
+        header[27] = (byte) ((sampleRate >> 24) & 0xff);
+        header[28] = (byte) (byteRate & 0xff);
+        header[29] = (byte) ((byteRate >> 8) & 0xff);
+        header[30] = (byte) ((byteRate >> 16) & 0xff);
+        header[31] = (byte) ((byteRate >> 24) & 0xff);
+        header[32] = 2; header[33] = 0; // BlockAlign
+        header[34] = 16; header[35] = 0; // BitsPerSample
+        header[36] = 'd'; header[37] = 'a'; header[38] = 't'; header[39] = 'a';
+        header[40] = (byte) (dataSize & 0xff);
+        header[41] = (byte) ((dataSize >> 8) & 0xff);
+        header[42] = (byte) ((dataSize >> 16) & 0xff);
+        header[43] = (byte) ((dataSize >> 24) & 0xff);
+        out.write(header);
+    }
+
+    private File getWakeAckCacheFile(String gender) {
+        String safe = "female".equalsIgnoreCase(gender) ? "female" : "male";
+        return new File(getCacheDir(), "bg_wake_ack_" + safe + ".mp3");
+    }
+
+    private void precacheWakeAckAsync() {
+        if (isDestroyed) return;
+        if (ttsExecutor == null || ttsExecutor.isShutdown()) {
+            ttsExecutor = Executors.newSingleThreadExecutor();
+        }
+        final String g = voiceGender;
+        final File cacheFile = getWakeAckCacheFile(g);
+        if (cacheFile.exists() && cacheFile.length() > 1000L) return;
+        ttsExecutor.execute(() -> {
+            if (isDestroyed) return;
+            File dl = downloadNeuralTtsToFile("Haan Boss?", "Haan Boss?", g, cacheFile);
+            if (dl == null && cacheFile.exists() && cacheFile.length() < 1000L) {
+                try { cacheFile.delete(); } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    private File downloadNeuralTtsToFile(String text, String ttsText, String gender, File targetMp3) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(TTS_ENDPOINT);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(12000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+
+            JSONObject payload = new JSONObject();
+            payload.put("text", text);
+            payload.put("voiceGender", "female".equalsIgnoreCase(gender) ? "female" : "male");
+            if (ttsText != null && !ttsText.trim().isEmpty()) {
+                payload.put("ttsText", ttsText.trim());
+            }
+            byte[] bodyBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bodyBytes);
+            }
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+
+            String ctype = conn.getContentType();
+            String ctypeLower = ctype != null ? ctype.toLowerCase(Locale.ROOT) : "";
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            try (InputStream in = conn.getInputStream()) {
+                while ((n = in.read(buf)) > 0) {
+                    baos.write(buf, 0, n);
+                }
+            }
+            byte[] raw = baos.toByteArray();
+            if (raw.length < 256) return null;
+
+            if (ctypeLower.contains("audio/l16")) {
+                int sampleRate = 24000;
+                Matcher rm = Pattern.compile("rate=(\\d+)").matcher(ctypeLower);
+                if (rm.find()) {
+                    try { sampleRate = Integer.parseInt(rm.group(1)); } catch (Exception ignored) {}
+                }
+                File wavFile = new File(targetMp3.getAbsolutePath() + ".wav");
+                try (FileOutputStream fos = new FileOutputStream(wavFile)) {
+                    writeWavHeader(fos, raw.length, sampleRate);
+                    fos.write(raw);
+                }
+                return wavFile;
+            }
+
+            try (FileOutputStream fos = new FileOutputStream(targetMp3)) {
+                fos.write(raw);
+            }
+            return targetMp3;
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     private void speakText(String text) {
-        if (!ttsReady || tts == null || text == null || text.trim().isEmpty()) {
+        speakText(text, null);
+    }
+
+    private void speakText(String text, String ttsOverride) {
+        String sourceText = (ttsOverride != null && !ttsOverride.trim().isEmpty()) ? ttsOverride : text;
+        if (sourceText == null || sourceText.trim().isEmpty()) {
             lastUtteranceId = "";
+            neuralSpeaking = false;
             return;
         }
-        String clean = text
+        String clean = sourceText
             .replaceAll("[*`#_>~]+", " ")
             .replaceAll("https?://\\S+", " ")
             .replaceAll("\\s+", " ")
             .trim();
         if (clean.isEmpty()) {
             lastUtteranceId = "";
+            neuralSpeaking = false;
             return;
         }
+
+        releaseActiveSpeechOutputs();
+        final int myGen = ttsGeneration.incrementAndGet();
+        final String uttId = "ultron_bg_reply_" + System.currentTimeMillis();
+        final String displayRaw = (text != null && !text.trim().isEmpty()) ? text.trim() : clean;
+        final String g = voiceGender;
         lastSpokenLower = clean.toLowerCase(Locale.ROOT);
-        String uttId = "ultron_bg_reply_" + System.currentTimeMillis();
         lastUtteranceId = uttId;
+        neuralSpeaking = true;
+
+        // Fast zero-latency cached neural audio for "Haan Boss?"
+        final File wakeCache = "Haan Boss?".equalsIgnoreCase(clean) ? getWakeAckCacheFile(g) : null;
+        if (wakeCache != null && wakeCache.exists() && wakeCache.length() > 1000L) {
+            playNeuralAudioFile(wakeCache, clean, uttId, myGen, false);
+            return;
+        }
+
+        if (ttsExecutor == null || ttsExecutor.isShutdown()) {
+            ttsExecutor = Executors.newSingleThreadExecutor();
+        }
+        ttsExecutor.execute(() -> {
+            if (ttsGeneration.get() != myGen || isDestroyed) return;
+            File outFile = wakeCache != null
+                ? wakeCache
+                : new File(getCacheDir(), "bg_tts_" + myGen + ".mp3");
+            File downloaded = downloadNeuralTtsToFile(displayRaw, ttsOverride != null ? clean : null, g, outFile);
+            if (ttsGeneration.get() != myGen || isDestroyed) {
+                if (downloaded != null && wakeCache == null) {
+                    try { downloaded.delete(); } catch (Exception ignored) {}
+                }
+                return;
+            }
+            if (mainHandler != null) {
+                final boolean deleteAfter = (wakeCache == null);
+                mainHandler.post(() -> {
+                    if (ttsGeneration.get() != myGen || isDestroyed) {
+                        if (downloaded != null && deleteAfter) {
+                            try { downloaded.delete(); } catch (Exception ignored) {}
+                        }
+                        return;
+                    }
+                    if (downloaded != null && downloaded.exists()) {
+                        playNeuralAudioFile(downloaded, clean, uttId, myGen, deleteAfter);
+                    } else {
+                        speakWithAndroidTtsFallback(clean, uttId);
+                    }
+                });
+            }
+        });
+    }
+
+    private void playNeuralAudioFile(
+        File audioFile,
+        String fallbackCleanText,
+        String uttId,
+        int expectedGen,
+        boolean deleteAfterPlay
+    ) {
+        if (ttsGeneration.get() != expectedGen || isDestroyed) return;
+        try {
+            MediaPlayer mp = new MediaPlayer();
+            neuralPlayer = mp;
+            mp.setAudioAttributes(
+                new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            );
+            mp.setDataSource(audioFile.getAbsolutePath());
+            mp.setOnCompletionListener(player -> {
+                if (neuralPlayer == player) neuralPlayer = null;
+                try { player.release(); } catch (Exception ignored) {}
+                if (deleteAfterPlay) {
+                    try { audioFile.delete(); } catch (Exception ignored) {}
+                }
+                if (ttsGeneration.get() == expectedGen) {
+                    neuralSpeaking = false;
+                }
+                firePendingTtsCallbackIfMatched(uttId);
+            });
+            mp.setOnErrorListener((player, what, extra) -> {
+                if (neuralPlayer == player) neuralPlayer = null;
+                try { player.release(); } catch (Exception ignored) {}
+                if (deleteAfterPlay) {
+                    try { audioFile.delete(); } catch (Exception ignored) {}
+                }
+                if (ttsGeneration.get() == expectedGen) {
+                    speakWithAndroidTtsFallback(fallbackCleanText, uttId);
+                }
+                return true;
+            });
+            mp.prepare();
+            if (ttsGeneration.get() != expectedGen || isDestroyed) {
+                if (neuralPlayer == mp) neuralPlayer = null;
+                try { mp.release(); } catch (Exception ignored) {}
+                return;
+            }
+            neuralSpeaking = true;
+            mp.start();
+        } catch (Exception ignored) {
+            neuralPlayer = null;
+            if (deleteAfterPlay) {
+                try { audioFile.delete(); } catch (Exception ignored) {}
+            }
+            speakWithAndroidTtsFallback(fallbackCleanText, uttId);
+        }
+    }
+
+    private void speakWithAndroidTtsFallback(String clean, String uttId) {
+        neuralSpeaking = false;
+        if (!ttsReady || tts == null || clean == null || clean.isEmpty()) {
+            lastUtteranceId = "";
+            firePendingTtsCallbackIfMatched(uttId);
+            return;
+        }
         try {
             tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, uttId);
         } catch (Exception ignored) {
             lastUtteranceId = "";
+            firePendingTtsCallbackIfMatched(uttId);
         }
     }
 
@@ -1521,7 +1929,7 @@ public class BackgroundListenService extends Service {
             mainHandler.removeCallbacks(pendingTtsTimeout);
             pendingTtsTimeout = null;
         }
-        if (!ttsReady || tts == null || lastUtteranceId == null || lastUtteranceId.isEmpty()) {
+        if ((!neuralSpeaking && (!ttsReady || tts == null)) || lastUtteranceId == null || lastUtteranceId.isEmpty()) {
             pendingTtsCallback = null;
             mainHandler.post(action);
             return;
@@ -1535,7 +1943,7 @@ public class BackgroundListenService extends Service {
                 cb.run();
             }
         };
-        mainHandler.postDelayed(pendingTtsTimeout, 4500L);
+        mainHandler.postDelayed(pendingTtsTimeout, 6500L);
     }
 
     private boolean tryLocalFastAppLaunch(String rawCmd) {
@@ -1713,12 +2121,16 @@ public class BackgroundListenService extends Service {
 
         final String reply;
         if (callRes.callAlreadyActive) {
-            reply = match.displayName + " ko doosri call dial kar raha hoon Boss — Android auto-merge allow nahi karta, dialer par Merge tap kar dein.";
+            reply = "female".equals(voiceGender)
+                ? match.displayName + " ko doosri call dial kar rahi hoon Boss — Android auto-merge allow nahi karta, dialer par Merge tap kar dein."
+                : match.displayName + " ko doosri call dial kar raha hoon Boss — Android auto-merge allow nahi karta, dialer par Merge tap kar dein.";
         } else if (!callRes.initiated && callRes.intent != null) {
             postActionFallbackNotification("Call " + match.displayName, callRes.intent);
             reply = match.displayName + " ko call karne ke liye notification tap karein ya Allow BG Launch ON karein, Boss.";
         } else {
-            reply = match.displayName + " ko call laga raha hoon, Boss!";
+            reply = "female".equals(voiceGender)
+                ? match.displayName + " ko call laga rahi hoon, Boss!"
+                : match.displayName + " ko call laga raha hoon, Boss!";
         }
 
         if (mainHandler != null) {
@@ -1746,6 +2158,11 @@ public class BackgroundListenService extends Service {
         if (tryLocalFastAppLaunch(cmd)) {
             return;
         }
+        sendCommandToChatApi(cmd, null);
+    }
+
+    private void sendCommandToChatApi(String cmdOrHint, String audioWavBase64) {
+        isExecutingCommand = true;
         if (networkExecutor == null || networkExecutor.isShutdown()) {
             networkExecutor = Executors.newSingleThreadExecutor();
         }
@@ -1755,6 +2172,8 @@ public class BackgroundListenService extends Service {
             String replyText = "";
             String speakableText = "";
             String nextInteractionId = "";
+            String finalUserCmd = cmdOrHint != null ? cmdOrHint.trim() : "";
+            boolean onlyWakeFromServer = false;
             JSONObject nextWebSession = null;
             JSONObject deviceActionObj = null;
             JSONObject reminderActionObj = null;
@@ -1764,13 +2183,17 @@ public class BackgroundListenService extends Service {
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("POST");
                 conn.setConnectTimeout(10000);
-                conn.setReadTimeout(20000);
+                conn.setReadTimeout(22000);
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                 conn.setRequestProperty("Accept", "application/json");
 
                 JSONObject payload = new JSONObject();
-                payload.put("message", cmd);
+                payload.put("message", finalUserCmd);
+                if (audioWavBase64 != null && !audioWavBase64.isEmpty()) {
+                    payload.put("audioBase64", audioWavBase64);
+                    payload.put("audioMimeType", "audio/wav");
+                }
                 payload.put("voiceGender", voiceGender);
                 payload.put("timeZone", TimeZone.getDefault().getID());
                 payload.put("ridingMode", AlarmStore.isRidingModeActive(this));
@@ -1807,6 +2230,11 @@ public class BackgroundListenService extends Service {
                         }
                     }
                     replyResult = new JSONObject(sb.toString());
+                    onlyWakeFromServer = replyResult.optBoolean("onlyWake", false);
+                    String serverTranscript = replyResult.optString("transcript", "").trim();
+                    if (!serverTranscript.isEmpty()) {
+                        finalUserCmd = serverTranscript;
+                    }
                     replyText = replyResult.optString("reply", "").trim();
                     speakableText = replyResult.optString("ttsText", "").trim();
                     if (speakableText.isEmpty()) speakableText = replyText;
@@ -1820,6 +2248,22 @@ public class BackgroundListenService extends Service {
                 conn.disconnect();
             } catch (Exception ignored) {}
 
+            if (onlyWakeFromServer) {
+                if (mainHandler != null) {
+                    mainHandler.post(() -> {
+                        if (shouldListen && !isDestroyed) {
+                            onWakeDetected("");
+                        } else {
+                            isExecutingCommand = false;
+                        }
+                    });
+                } else {
+                    isExecutingCommand = false;
+                }
+                return;
+            }
+
+            final String loggedCmd = !finalUserCmd.isEmpty() ? finalUserCmd : "Voice command";
             final String finalReply = !replyText.isEmpty()
                 ? replyText
                 : "Network weak lag raha hai Boss, ek baar dobara boliye.";
@@ -1837,14 +2281,14 @@ public class BackgroundListenService extends Service {
                 AlarmStore.recordBgMedia(this, finalDeviceAction);
             }
             if (!replyText.isEmpty()) {
-                AlarmStore.appendBgChatTurn(this, cmd, finalReply);
+                AlarmStore.appendBgChatTurn(this, loggedCmd, finalReply);
             }
 
             // Schedule native alarm immediately if a reminder was created
             if (finalReminderAction != null) {
                 try {
                     String rid = finalReminderAction.optString("id", "rem_bg_" + System.currentTimeMillis());
-                    String title = finalReminderAction.optString("title", cmd);
+                    String title = finalReminderAction.optString("title", loggedCmd);
                     String dueIso = finalReminderAction.optString("dueAtIso", "");
                     long dueMs = parseIsoToMillis(dueIso);
                     if (dueMs > System.currentTimeMillis() - 5000L) {
@@ -1864,7 +2308,7 @@ public class BackgroundListenService extends Service {
             // Save background exchange so UI Command Log shows it next time Boss opens ULTRON
             try {
                 JSONObject logEntry = new JSONObject();
-                logEntry.put("userText", cmd);
+                logEntry.put("userText", loggedCmd);
                 logEntry.put("replyText", finalReply);
                 if (finalDeviceAction != null) logEntry.put("deviceAction", finalDeviceAction);
                 if (finalReminderAction != null) logEntry.put("reminderAction", finalReminderAction);
@@ -1875,7 +2319,7 @@ public class BackgroundListenService extends Service {
             if (mainHandler != null) {
                 mainHandler.post(() -> {
                     allowBargeInDuringTts = true;
-                    speakText(finalSpeak);
+                    speakText(finalReply, finalSpeak);
 
                     if (finalDeviceAction != null) {
                         boolean hasOverlay =
@@ -2051,6 +2495,10 @@ public class BackgroundListenService extends Service {
         if (networkExecutor != null) {
             networkExecutor.shutdownNow();
             networkExecutor = null;
+        }
+        if (ttsExecutor != null) {
+            ttsExecutor.shutdownNow();
+            ttsExecutor = null;
         }
         if (modelLoaderExecutor != null) {
             modelLoaderExecutor.shutdownNow();

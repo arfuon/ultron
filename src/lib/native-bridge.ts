@@ -51,6 +51,7 @@ interface UltronAlarmPlugin {
       source: string;
       voiceGender: VoiceGender;
     }>;
+    voiceGender?: VoiceGender;
   }): Promise<{ synced: number }>;
   testIncomingCall(options?: {
     title?: string;
@@ -162,7 +163,7 @@ export async function syncRemindersToNativeAndroid(
 
   try {
     if (!enabled) {
-      const res = await plugin.syncAllCallAlarms({ alarms: [] });
+      const res = await plugin.syncAllCallAlarms({ alarms: [], voiceGender });
       return res.synced || 0;
     }
 
@@ -172,7 +173,7 @@ export async function syncRemindersToNativeAndroid(
       .map((r) => buildNativeAlarmPayload(r, voiceGender))
       .filter((a) => !Number.isNaN(a.triggerAtMs) && a.triggerAtMs > now - 10_000);
 
-    const res = await plugin.syncAllCallAlarms({ alarms: upcoming });
+    const res = await plugin.syncAllCallAlarms({ alarms: upcoming, voiceGender });
     return res.synced || 0;
   } catch {
     return 0;

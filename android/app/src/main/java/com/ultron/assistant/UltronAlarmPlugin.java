@@ -81,6 +81,11 @@ public class UltronAlarmPlugin extends Plugin {
     @PluginMethod
     public void syncAllCallAlarms(PluginCall call) {
         Context ctx = getContext();
+        String gender = call.getString("voiceGender", null);
+        if (gender != null && !gender.isEmpty()) {
+            AlarmStore.setBgVoiceGender(ctx, gender);
+            BackgroundListenService.updateVoiceGender(gender);
+        }
         JSArray incoming = call.getArray("alarms");
         List<JSONObject> oldAlarms = AlarmStore.getAlarms(ctx);
         Set<String> keepIds = new HashSet<>();
@@ -432,8 +437,9 @@ public class UltronAlarmPlugin extends Plugin {
             return;
         }
 
-        String gender = call.getString("voiceGender", "male");
+        String gender = call.getString("voiceGender", AlarmStore.getBgVoiceGender(ctx));
         String lang = call.getString("speechLang", "en-IN");
+        AlarmStore.setBgVoiceGender(ctx, gender);
         Intent serviceIntent = new Intent(ctx, BackgroundListenService.class);
         serviceIntent.setAction(BackgroundListenService.ACTION_START_LISTEN);
         serviceIntent.putExtra(BackgroundListenService.EXTRA_VOICE_GENDER, gender);
@@ -545,8 +551,9 @@ public class UltronAlarmPlugin extends Plugin {
 
         if (enabled && ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO)
                 == PackageManager.PERMISSION_GRANTED) {
-            String gender = call.getString("voiceGender", "male");
+            String gender = call.getString("voiceGender", AlarmStore.getBgVoiceGender(ctx));
             String lang = call.getString("speechLang", "en-IN");
+            AlarmStore.setBgVoiceGender(ctx, gender);
             Intent serviceIntent = new Intent(ctx, BackgroundListenService.class);
             serviceIntent.setAction(BackgroundListenService.ACTION_START_LISTEN);
             serviceIntent.putExtra(BackgroundListenService.EXTRA_VOICE_GENDER, gender);

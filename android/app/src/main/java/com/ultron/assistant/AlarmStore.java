@@ -25,6 +25,7 @@ public final class AlarmStore {
     private static final String KEY_BG_WEB_SESSION = "bg_web_session_json";
     private static final String KEY_BG_INTERACTION_ID = "bg_interaction_id";
     private static final String KEY_BG_MEDIA_HISTORY = "bg_media_history_json";
+    private static final String KEY_BG_VOICE_GENDER = "bg_voice_gender";
 
     public static final String RINGTONE_MODE_PHONE = "phone";
     public static final String RINGTONE_MODE_ULTRON = "ultron";
@@ -216,6 +217,16 @@ public final class AlarmStore {
 
     public static synchronized boolean isRidingModeActive(Context context) {
         return prefs(context).getBoolean(KEY_RIDING_MODE_ACTIVE, false);
+    }
+
+    public static synchronized void setBgVoiceGender(Context context, String gender) {
+        String safe = "female".equalsIgnoreCase(gender) ? "female" : "male";
+        prefs(context).edit().putString(KEY_BG_VOICE_GENDER, safe).apply();
+    }
+
+    public static synchronized String getBgVoiceGender(Context context) {
+        String g = prefs(context).getString(KEY_BG_VOICE_GENDER, "male");
+        return "female".equalsIgnoreCase(g) ? "female" : "male";
     }
 
     public static synchronized void appendBgChatTurn(Context context, String userText, String assistantText) {
