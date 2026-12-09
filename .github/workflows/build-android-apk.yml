@@ -22,6 +22,22 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Cache offline wake-word model (Vosk en-IN)
+        id: cache-vosk
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/assets/vosk-model-en-in
+          key: vosk-model-small-en-in-0.4
+
+      - name: Download & extract Vosk en-IN wake-word model
+        if: steps.cache-vosk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p android/app/src/main/assets/vosk-model-en-in
+          curl -fSL https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip -o /tmp/vosk-en-in.zip
+          unzip -q /tmp/vosk-en-in.zip -d /tmp/vosk-extract
+          cp -r /tmp/vosk-extract/vosk-model-small-en-in-0.4/* android/app/src/main/assets/vosk-model-en-in/
+          rm -rf /tmp/vosk-en-in.zip /tmp/vosk-extract
+
       - name: Sync Capacitor Android project
         run: npx cap sync android
 

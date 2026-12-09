@@ -10,6 +10,7 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.content.res.AssetManager;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
@@ -33,6 +34,9 @@ import android.speech.tts.UtteranceProgressListener;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -47,8 +51,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.vosk.Model;
+import org.vosk.Recognizer;
 
 public class BackgroundListenService extends Service {
     public static final String ACTION_START_LISTEN = "com.ultron.assistant.ACTION_START_BG_LISTEN";
@@ -66,6 +74,8 @@ public class BackgroundListenService extends Service {
     private static final int NOTIFICATION_ID = 44099;
     private static final int ACTION_NOTIF_ID = 44105;
     private static final String CHAT_ENDPOINT = "https://ultron-seven-beta.vercel.app/api/chat";
+    private static final String VOSK_ASSET_DIR = "vosk-model-en-in";
+    private static final String VOSK_MODEL_ZIP_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip";
 
     // High-pass wind-filtered PCM VAD + speech-band ZCR so bike wind & rumble never spam-trigger Google mic chimes
     private static final int SAMPLE_RATE = 16000;
@@ -93,6 +103,9 @@ public class BackgroundListenService extends Service {
 
     private Handler mainHandler;
     private ExecutorService networkExecutor;
+    private ExecutorService modelLoaderExecutor;
+    private volatile Model voskModel = null;
+    private volatile boolean voskLoading = false;
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
     private volatile boolean ttsReady = false;
@@ -122,7 +135,9 @@ public class BackgroundListenService extends Service {
         super.onCreate();
         mainHandler = new Handler(Looper.getMainLooper());
         networkExecutor = Executors.newSingleThreadExecutor();
+        modelLoaderExecutor = Executors.newSingleThreadExecutor();
         ensureNotificationChannels();
+        ensureVoskModelAsync();
         tts = new TextToSpeech(this, status -> {
             ttsReady = (status == TextToSpeech.SUCCESS);
             if (ttsReady && tts != null) {
@@ -434,6 +449,164 @@ public class BackgroundListenService extends Service {
 
     private final Runnable startVadRunnable = this::startSilentVadMonitor;
 
+    private void ensureVoskModelAsync() {
+        if (voskModel != null || voskLoading || isDestroyed) return;
+        if (modelLoaderExecutor == null || modelLoaderExecutor.isShutdown()) {
+            modelLoaderExecutor = Executors.newSingleThreadExecutor();
+        }
+        voskLoading = true;
+        modelLoaderExecutor.execute(() -> {
+            try {
+                File modelDir = new File(getFilesDir(), VOSK_ASSET_DIR);
+                File marker = new File(modelDir, "am/final.mdl");
+                if (!marker.exists()) {
+                    copyAssetDir(getAssets(), VOSK_ASSET_DIR, modelDir);
+                }
+                if (!marker.exists()) {
+                    downloadAndExtractVoskZip(modelDir);
+                }
+                if (marker.exists() && !isDestroyed) {
+                    Model loaded = new Model(modelDir.getAbsolutePath());
+                    if (isDestroyed) {
+                        loaded.close();
+                    } else {
+                        voskModel = loaded;
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                voskLoading = false;
+            }
+        });
+    }
+
+    private static void copyAssetDir(AssetManager am, String assetPath, File outDir) {
+        try {
+            String[] entries = am.list(assetPath);
+            if (entries == null || entries.length == 0) {
+                File parent = outDir.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                try (InputStream in = am.open(assetPath);
+                     FileOutputStream out = new FileOutputStream(outDir)) {
+                    byte[] buf = new byte[8192];
+                    int r;
+                    while ((r = in.read(buf)) > 0) {
+                        out.write(buf, 0, r);
+                    }
+                }
+                return;
+            }
+            if (!outDir.exists()) outDir.mkdirs();
+            for (String child : entries) {
+                copyAssetDir(am, assetPath + "/" + child, new File(outDir, child));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static void downloadAndExtractVoskZip(File targetDir) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(VOSK_MODEL_ZIP_URL);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(60000);
+            if (conn.getResponseCode() < 200 || conn.getResponseCode() >= 300) return;
+
+            if (!targetDir.exists()) targetDir.mkdirs();
+            String canonicalTarget = targetDir.getCanonicalPath() + File.separator;
+
+            try (ZipInputStream zis = new ZipInputStream(conn.getInputStream())) {
+                ZipEntry entry;
+                byte[] buf = new byte[8192];
+                while ((entry = zis.getNextEntry()) != null) {
+                    String name = entry.getName();
+                    int slash = name.indexOf('/');
+                    if (slash >= 0) {
+                        name = name.substring(slash + 1);
+                    }
+                    if (name.isEmpty()) {
+                        zis.closeEntry();
+                        continue;
+                    }
+                    File outFile = new File(targetDir, name);
+                    if (!outFile.getCanonicalPath().startsWith(canonicalTarget)) {
+                        zis.closeEntry();
+                        continue;
+                    }
+                    if (entry.isDirectory()) {
+                        if (!outFile.exists()) outFile.mkdirs();
+                    } else {
+                        File parent = outFile.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            int len;
+                            while ((len = zis.read(buf)) > 0) {
+                                fos.write(buf, 0, len);
+                            }
+                        }
+                    }
+                    zis.closeEntry();
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String parseVoskHeardText(String voskJson, boolean isFinal) {
+        if (voskJson == null || voskJson.trim().isEmpty()) return "";
+        try {
+            JSONObject obj = new JSONObject(voskJson);
+            String val = obj.optString(isFinal ? "text" : "partial", "").trim();
+            return val;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String extractWakeTailForVosk(String heard) {
+        String tail = extractWakeTail(heard);
+        if (tail != null) return tail;
+        if (heard == null) return null;
+        String trimmed = heard.trim();
+        if (trimmed.isEmpty()) return null;
+
+        String[] rawTokens = trimmed.split("\\s+");
+        for (int i = 0; i < rawTokens.length; i++) {
+            String clean = rawTokens[i].toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "");
+            if (clean.isEmpty()) continue;
+            boolean hasPrefix = i > 0 && isWakePrefixToken(
+                rawTokens[i - 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "")
+            );
+            boolean shortUtterance = rawTokens.length <= 2;
+            boolean isVoskUltra = ("ultra".equals(clean) || "alton".equals(clean) || "elton".equals(clean))
+                && (hasPrefix || shortUtterance);
+            if (isVoskUltra) {
+                StringBuilder sb = new StringBuilder();
+                for (int k = i + 1; k < rawTokens.length; k++) {
+                    if (sb.length() > 0) sb.append(' ');
+                    sb.append(rawTokens[k]);
+                }
+                return sb.toString().trim();
+            }
+            if (i + 1 < rawTokens.length) {
+                String nextClean = rawTokens[i + 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "");
+                String pair = clean + nextClean;
+                if ("allturn".equals(pair) || "illturn".equals(pair) || "atrun".equals(pair)
+                        || "atron".equals(pair) || "eltron".equals(pair) || "ultron".equals(pair)) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int k = i + 2; k < rawTokens.length; k++) {
+                        if (sb.length() > 0) sb.append(' ');
+                        sb.append(rawTokens[k]);
+                    }
+                    return sb.toString().trim();
+                }
+            }
+        }
+        return null;
+    }
+
     private void stopVadMonitor() {
         vadRunning = false;
         Thread t = vadThread;
@@ -463,13 +636,19 @@ public class BackgroundListenService extends Service {
             AudioRecord recorder = null;
             AcousticEchoCanceler aec = null;
             NoiseSuppressor ns = null;
+            Recognizer voskRec = null;
+            boolean voskWakeMatched = false;
+            boolean voskWasBargeIn = false;
+            String voskWakeCmd = "";
             try {
                 int minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
                 );
-                int bufShorts = Math.max(1600, Math.max(minBuf, 3200) / 2);
+                // 50ms chunks (800 shorts @ 16kHz) for low-latency pre-roll + Vosk feeding
+                int chunkShorts = 800;
+                int bufShorts = Math.max(chunkShorts * 4, minBuf / 2);
                 recorder = new AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
                     SAMPLE_RATE,
@@ -506,35 +685,72 @@ public class BackgroundListenService extends Service {
                     }
                 } catch (Exception ignored) {}
 
+                final int PRE_ROLL_CHUNKS = 14; // 700ms circular PCM pre-roll so "Hey..." is never clipped
+                short[][] ringBuf = new short[PRE_ROLL_CHUNKS][chunkShorts];
+                int[] ringLens = new int[PRE_ROLL_CHUNKS];
+                int ringHead = 0;
+                int ringCount = 0;
+
                 AudioManager vadAm = (AudioManager) getSystemService(AUDIO_SERVICE);
-                short[] pcm = new short[bufShorts];
+                short[] pcm = new short[chunkShorts];
                 recorder.startRecording();
                 int hotFrames = 0;
                 int loopCount = 0;
                 boolean musicOnSpeaker = false;
+                boolean headsetNow = false;
                 double prevSample = 0.0;
                 double prevHp = 0.0;
 
+                boolean voskFeeding = false;
+                int voskHangoverChunks = 0;
+                boolean postWakeWaitingTail = false;
+                int postWakeChunks = 0;
+                int postWakeQuietChunks = 0;
+                String pendingWakeTail = "";
+
                 while (vadRunning && shouldListen && !isDestroyed) {
                     if (isAudioBusy()) {
-                        Thread.sleep(600L);
+                        Thread.sleep(500L);
                         hotFrames = 0;
+                        ringCount = 0;
                         prevSample = 0.0;
                         prevHp = 0.0;
+                        voskFeeding = false;
+                        voskHangoverChunks = 0;
+                        postWakeWaitingTail = false;
+                        if (voskRec != null) {
+                            try { voskRec.reset(); } catch (Exception ignored) {}
+                        }
                         continue;
                     }
-                    if (loopCount % 8 == 0 && vadAm != null) {
+                    if (loopCount % 10 == 0 && vadAm != null) {
+                        headsetNow = isHeadsetConnected(vadAm);
                         musicOnSpeaker = vadAm.isMusicActive()
-                            && !isHeadsetConnected(vadAm)
+                            && !headsetNow
                             && !AlarmStore.isRidingModeActive(this);
                     }
                     loopCount++;
 
+                    if (voskRec == null && voskModel != null) {
+                        try {
+                            voskRec = new Recognizer(voskModel, (float) SAMPLE_RATE);
+                        } catch (Exception ignored) {
+                            voskRec = null;
+                        }
+                    }
+
                     int read = recorder.read(pcm, 0, pcm.length);
                     if (read <= 0) {
-                        Thread.sleep(60L);
+                        Thread.sleep(50L);
                         continue;
                     }
+
+                    // Store copy in circular ring buffer
+                    System.arraycopy(pcm, 0, ringBuf[ringHead], 0, read);
+                    ringLens[ringHead] = read;
+                    ringHead = (ringHead + 1) % PRE_ROLL_CHUNKS;
+                    if (ringCount < PRE_ROLL_CHUNKS) ringCount++;
+
                     long sumRawSq = 0;
                     long sumHpSq = 0;
                     int zeroCrossings = 0;
@@ -558,12 +774,126 @@ public class BackgroundListenService extends Service {
                     double hpRatio = rawRms > 1.0 ? (hpRms / rawRms) : 0.0;
 
                     boolean ridingNow = AlarmStore.isRidingModeActive(this);
+
+                    // Primary Offline Vosk Mode (zero ding-dong chimes, zero missed syllables)
+                    if (voskRec != null) {
+                        double gateHpRms = ridingNow
+                            ? 520.0
+                            : (musicOnSpeaker ? 1450.0 : 620.0);
+                        boolean speechFrame = hpRms >= gateHpRms
+                            && hpRatio >= 0.20
+                            && zcr >= 0.024
+                            && zcr <= 0.38;
+
+                        if (speechFrame && !voskFeeding) {
+                            // Flush prior ring-buffer frames (excluding current frame at ringHead-1) so word start isn't clipped
+                            int startIdx = (ringHead - ringCount + PRE_ROLL_CHUNKS) % PRE_ROLL_CHUNKS;
+                            for (int c = 0; c < ringCount - 1; c++) {
+                                int idx = (startIdx + c) % PRE_ROLL_CHUNKS;
+                                voskRec.acceptWaveForm(ringBuf[idx], ringLens[idx]);
+                            }
+                            voskFeeding = true;
+                            voskHangoverChunks = 26; // 1.3s hangover after speech drops
+                        } else if (speechFrame) {
+                            voskHangoverChunks = 26;
+                        } else if (voskFeeding) {
+                            voskHangoverChunks--;
+                        }
+
+                        if (voskFeeding) {
+                            boolean isFinal = voskRec.acceptWaveForm(pcm, read);
+                            String heard = parseVoskHeardText(
+                                isFinal ? voskRec.getResult() : voskRec.getPartialResult(),
+                                isFinal
+                            );
+
+                            if (!heard.isEmpty()) {
+                                // Check headset TTS barge-in ("stop" / "ruko" / "bas") while ULTRON talks
+                                if (allowBargeInDuringTts && headsetNow && tts != null && tts.isSpeaking()) {
+                                    String cleanH = heard.toLowerCase(Locale.ROOT).trim();
+                                    if (SILENT_INTERRUPT_PATTERN.matcher(heard).matches()
+                                            && !(cleanH.length() <= 5 && lastSpokenLower.contains(cleanH))) {
+                                        if (mainHandler != null) mainHandler.post(this::stopTts);
+                                        voskRec.reset();
+                                        voskFeeding = false;
+                                        postWakeWaitingTail = false;
+                                        continue;
+                                    }
+                                    Matcher bm = BARGE_IN_RESUME_PATTERN.matcher(heard);
+                                    if (bm.matches()) {
+                                        String bTail = bm.group(1) != null ? bm.group(1).trim() : "";
+                                        if (!(bTail.isEmpty() && cleanH.length() <= 6 && lastSpokenLower.contains(cleanH))) {
+                                            if (mainHandler != null) mainHandler.post(this::stopTts);
+                                            voskWakeMatched = true;
+                                            voskWasBargeIn = true;
+                                            voskWakeCmd = bTail;
+                                            vadRunning = false;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                String matchedTail = extractWakeTailForVosk(heard);
+                                if (matchedTail != null) {
+                                    if (!matchedTail.isEmpty() && SILENT_INTERRUPT_PATTERN.matcher(matchedTail).matches()) {
+                                        if (mainHandler != null) mainHandler.post(this::stopTts);
+                                        voskRec.reset();
+                                        voskFeeding = false;
+                                        postWakeWaitingTail = false;
+                                        continue;
+                                    }
+                                    pendingWakeTail = matchedTail;
+                                    if (!postWakeWaitingTail) {
+                                        postWakeWaitingTail = true;
+                                        postWakeChunks = 0;
+                                        postWakeQuietChunks = 0;
+                                    }
+                                    if (isFinal && matchedTail.length() >= 4) {
+                                        voskWakeMatched = true;
+                                        voskWakeCmd = matchedTail;
+                                        vadRunning = false;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (postWakeWaitingTail) {
+                                postWakeChunks++;
+                                if (!speechFrame) {
+                                    postWakeQuietChunks++;
+                                } else {
+                                    postWakeQuietChunks = 0;
+                                }
+                                // Wait briefly (300ms silence or max 750ms) in case Boss spoke command right after "Hey Ultron"
+                                if (postWakeQuietChunks >= 6 || postWakeChunks >= 15) {
+                                    voskWakeMatched = true;
+                                    voskWakeCmd = pendingWakeTail.length() >= 4 ? pendingWakeTail : "";
+                                    vadRunning = false;
+                                    break;
+                                }
+                            }
+
+                            if (voskHangoverChunks <= 0) {
+                                if (postWakeWaitingTail) {
+                                    voskWakeMatched = true;
+                                    voskWakeCmd = pendingWakeTail.length() >= 4 ? pendingWakeTail : "";
+                                    vadRunning = false;
+                                    break;
+                                }
+                                voskRec.reset();
+                                voskFeeding = false;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Fallback VAD mode (only while Vosk model is initializing)
                     double minHpRms = ridingNow
                         ? VAD_HP_RMS_THRESHOLD_RIDING
                         : (musicOnSpeaker ? VAD_HP_RMS_THRESHOLD_SPEAKER_MUSIC : VAD_HP_RMS_THRESHOLD_NORMAL);
-                    int requiredFrames = musicOnSpeaker
+                    int requiredFrames = (musicOnSpeaker
                         ? VAD_REQUIRED_FRAMES_SPEAKER_MUSIC
-                        : VAD_REQUIRED_CONSECUTIVE_FRAMES;
+                        : VAD_REQUIRED_CONSECUTIVE_FRAMES) * 2; // 50ms chunks
 
                     boolean looksLikeSpeech = hpRms >= minHpRms
                         && hpRatio >= VAD_HP_RATIO_MIN
@@ -585,6 +915,9 @@ public class BackgroundListenService extends Service {
             } catch (Exception ignored) {
                 vadRunning = false;
             } finally {
+                if (voskRec != null) {
+                    try { voskRec.close(); } catch (Exception ignored) {}
+                }
                 if (aec != null) {
                     try { aec.release(); } catch (Exception ignored) {}
                 }
@@ -604,7 +937,21 @@ public class BackgroundListenService extends Service {
             }
 
             if (shouldListen && !isDestroyed && !vadRunning && mainHandler != null) {
-                if (!isAudioBusy()) {
+                if (voskWakeMatched) {
+                    final String wakeCmdFinal = voskWakeCmd;
+                    final boolean wasBargeIn = voskWasBargeIn;
+                    mainHandler.post(() -> {
+                        if (!shouldListen || isDestroyed) return;
+                        if (wasBargeIn && wakeCmdFinal.isEmpty()) {
+                            // Barge-in "Ruko / Wait" -> stop TTS and listen immediately without repeating "Haan Boss?"
+                            stopTts();
+                            isExecutingCommand = true;
+                            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 160L);
+                        } else {
+                            onWakeDetected(wakeCmdFinal);
+                        }
+                    });
+                } else if (!isAudioBusy()) {
                     mainHandler.postDelayed(() -> startSpeechRecognitionOnce(false, false), 120L);
                 } else {
                     scheduleNextVadMonitor(1000L);
@@ -1559,6 +1906,16 @@ public class BackgroundListenService extends Service {
         if (networkExecutor != null) {
             networkExecutor.shutdownNow();
             networkExecutor = null;
+        }
+        if (modelLoaderExecutor != null) {
+            modelLoaderExecutor.shutdownNow();
+            modelLoaderExecutor = null;
+        }
+        if (voskModel != null) {
+            try {
+                voskModel.close();
+            } catch (Exception ignored) {}
+            voskModel = null;
         }
         if (tts != null) {
             try {
