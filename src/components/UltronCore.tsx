@@ -21,7 +21,7 @@ const STATE_LABEL: Record<CoreState, string> = {
   wake_listening: 'ARMED // SAY "HEY ULTRON"',
   listening: "LISTENING TO BOSS",
   thinking: "NEURAL PROCESSING",
-  speaking: "ULTRON SPEAKING",
+  speaking: 'SPEAKING // SAY "RUKO" OR TAP',
   meeting: "MEETING CAPTURE ACTIVE",
 };
 

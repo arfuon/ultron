@@ -10,6 +10,7 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
@@ -60,14 +61,25 @@ public class BackgroundListenService extends Service {
     private static final int ACTION_NOTIF_ID = 44105;
     private static final String CHAT_ENDPOINT = "https://ultron-seven-beta.vercel.app/api/chat";
 
-    // Strict sustained-voice PCM VAD + noise backoff so ambient sound never spam-triggers Google mic chimes
+    // High-pass wind-filtered PCM VAD + speech-band ZCR so bike wind & rumble never spam-trigger Google mic chimes
     private static final int SAMPLE_RATE = 16000;
-    private static final int VAD_RMS_THRESHOLD = 3000;
-    private static final int VAD_REQUIRED_CONSECUTIVE_FRAMES = 6;
-    private static final long COOLDOWN_AFTER_MISS_MS = 8000L;
+    private static final int VAD_HP_RMS_THRESHOLD_NORMAL = 1250;
+    private static final int VAD_HP_RMS_THRESHOLD_RIDING = 1000;
+    private static final double VAD_HP_RATIO_MIN = 0.24;
+    private static final double VAD_ZCR_MIN = 0.030;
+    private static final double VAD_ZCR_MAX = 0.36;
+    private static final int VAD_REQUIRED_CONSECUTIVE_FRAMES = 4;
+    private static final long COOLDOWN_AFTER_MISS_MS = 2200L;
 
     private static final Pattern WAKE_PATTERN = Pattern.compile(
-        "(?iu)^(?:.*?\\b)?(?:hey\\s+|ok\\s+|okay\\s+|hi\\s+|hello\\s+|yo\\s+|sun\\s+|suno\\s+|bhai\\s+)?(?:ultron|ultorn|altron|electron|अल्ट्रॉन|अल्त्रों)\\b[,:\\s]*(.*)$"
+        "(?iu)^(?:.*?\\b)?(?:hey\\s+|he\\s+|hi\\s+|hello\\s+|ok\\s+|okay\\s+|yo\\s+|sun\\s+|suno\\s+|oye\\s+|bhai\\s+)?(?:ultron|ultorn|ultran|ultro|ultrom|ultram|altron|altran|altram|eltron|oltron|oltran|alltron|electron|old\\s+tron|all\\s+tron|hello\\s+tron|alt\\s+run|ultra\\s+on|ultra\\s+one|अल्ट्रॉन|अल्त्रों|अल्ट्रोन|अल्ट्रान|अल्टरन|ओल्ट्रॉन|एल्ट्रॉन)\\b[,:.!?\\s]*(.*)$"
+    );
+
+    private static final Pattern SILENT_INTERRUPT_PATTERN = Pattern.compile(
+        "(?iu)^(?:please\\s+|bhai\\s+|yaar\\s+|ultron\\s+|oye\\s+)*(?:stop(?:\\s+it|\\s+speaking|\\s+talking|\\s+now)?|shut\\s*up|shutup|quiet|silence|bas(?:\\s+karo|\\s+kar|\\s+bhai)?|band\\s+karo|chup(?:\\s+raho|\\s+ho\\s+jao)?|बस(?:\\s+करो)?|बंद\\s+करो|चुप(?:\\s+रहो)?|स्टॉप)[!.,?\\s]*$"
+    );
+    private static final Pattern BARGE_IN_RESUME_PATTERN = Pattern.compile(
+        "(?iu)^(?:please\\s+|bhai\\s+|yaar\\s+|oye\\s+)*(?:ruko|ruk(?:\\s+ja|\\s+jao)?|rukiye|wait|hold\\s+on|excuse\\s+me|one\\s+second|ek\\s+minute|suno|sun(?:\\s+bhai)?|रुको|रुक\\s+जाओ|रुकिए|सुनो|वेट)[,:!.\\s]*(.*)$"
     );
 
     private Handler mainHandler;
@@ -80,6 +92,9 @@ public class BackgroundListenService extends Service {
     private volatile boolean vadRunning = false;
     private volatile boolean isExecutingCommand = false;
     private volatile boolean incomingCallPromptActive = false;
+    private volatile boolean btScoActive = false;
+    private volatile boolean allowBargeInDuringTts = false;
+    private volatile String lastSpokenLower = "";
     private long lastRingAnnouncedAtMs = 0L;
     private Runnable pendingRingRunnable = null;
     private int consecutiveMisses = 0;
@@ -170,6 +185,7 @@ public class BackgroundListenService extends Service {
             ensureForegroundStarted();
             shouldListen = true;
             stopVadMonitor();
+            stopTts();
             destroyRecognizer();
             isExecutingCommand = true;
             mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 150L);
@@ -190,6 +206,16 @@ public class BackgroundListenService extends Service {
         return START_STICKY;
     }
 
+    private void stopTts() {
+        allowBargeInDuringTts = false;
+        lastSpokenLower = "";
+        if (tts != null) {
+            try {
+                tts.stop();
+            } catch (Exception ignored) {}
+        }
+    }
+
     private void stopSelfCleanly() {
         shouldListen = false;
         AlarmStore.setBgListenActive(this, false);
@@ -197,6 +223,7 @@ public class BackgroundListenService extends Service {
             mainHandler.removeCallbacksAndMessages(null);
         }
         stopVadMonitor();
+        stopTts();
         destroyRecognizer();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -208,18 +235,102 @@ public class BackgroundListenService extends Service {
         stopSelf();
     }
 
+    private boolean isHeadsetConnected(AudioManager am) {
+        if (am == null) return false;
+        try {
+            AudioDeviceInfo[] outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            for (AudioDeviceInfo dev : outputs) {
+                int type = dev.getType();
+                if (type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                        || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                        || type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                        || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                        || type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     private boolean isAudioBusy() {
         if (isExecutingCommand) return true;
         try {
-            if (tts != null && tts.isSpeaking()) return true;
             AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            boolean headsetConnected = isHeadsetConnected(am);
+            if (tts != null && tts.isSpeaking()) {
+                // On headset/earphones, allow silent VAD to listen for user barge-in ("Ruko" / "Stop" / "Hey Ultron")
+                if (!(allowBargeInDuringTts && headsetConnected)) {
+                    return true;
+                }
+            }
             if (am == null) return false;
-            if (am.isMusicActive()) return true;
+            boolean ridingActive = AlarmStore.isRidingModeActive(this);
+            // Keep listening while music plays through Bluetooth/wired headset or during Riding Mode;
+            // only pause for loudspeaker playback when no headset is attached.
+            if (am.isMusicActive() && !headsetConnected && !ridingActive) return true;
             int mode = am.getMode();
-            return mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION;
+            if (!btScoActive && (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION)) {
+                return true;
+            }
+            return false;
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    private void enableBluetoothMicIfConnected() {
+        if (btScoActive) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am == null || !isHeadsetConnected(am)) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                AudioDeviceInfo preferred = null;
+                for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
+                    int type = dev.getType();
+                    if (type == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                        preferred = dev;
+                        break;
+                    }
+                    if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO && preferred == null) {
+                        preferred = dev;
+                    }
+                }
+                if (preferred != null && am.setCommunicationDevice(preferred)) {
+                    btScoActive = true;
+                }
+            } else if (am.isBluetoothScoAvailableOffCall()) {
+                am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                am.startBluetoothSco();
+                am.setBluetoothScoOn(true);
+                btScoActive = true;
+            }
+        } catch (SecurityException ignored) {
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseBluetoothMic() {
+        if (!btScoActive) return;
+        btScoActive = false;
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice();
+            } else {
+                am.setBluetoothScoOn(false);
+                am.stopBluetoothSco();
+                if (am.getMode() == AudioManager.MODE_IN_COMMUNICATION) {
+                    am.setMode(AudioManager.MODE_NORMAL);
+                }
+            }
+        } catch (Exception ignored) {}
     }
 
     private void scheduleNextVadMonitor(long delayMs) {
@@ -291,11 +402,15 @@ public class BackgroundListenService extends Service {
                 short[] pcm = new short[bufShorts];
                 recorder.startRecording();
                 int hotFrames = 0;
+                double prevSample = 0.0;
+                double prevHp = 0.0;
 
                 while (vadRunning && shouldListen && !isDestroyed) {
                     if (isAudioBusy()) {
                         Thread.sleep(600L);
                         hotFrames = 0;
+                        prevSample = 0.0;
+                        prevHp = 0.0;
                         continue;
                     }
                     int read = recorder.read(pcm, 0, pcm.length);
@@ -303,20 +418,44 @@ public class BackgroundListenService extends Service {
                         Thread.sleep(60L);
                         continue;
                     }
-                    long sumSq = 0;
+                    long sumRawSq = 0;
+                    long sumHpSq = 0;
+                    int zeroCrossings = 0;
+                    double prevSignHp = prevHp;
                     for (int i = 0; i < read; i++) {
-                        int s = pcm[i];
-                        sumSq += (long) s * s;
+                        double s = pcm[i];
+                        sumRawSq += (long) s * s;
+                        // 1st-order high-pass filter (~300 Hz @ 16kHz) rejects wind & engine rumble
+                        double hp = s - prevSample + 0.88 * prevHp;
+                        prevSample = s;
+                        prevHp = hp;
+                        sumHpSq += (long) (hp * hp);
+                        if ((hp >= 0 && prevSignHp < 0) || (hp < 0 && prevSignHp >= 0)) {
+                            zeroCrossings++;
+                        }
+                        prevSignHp = hp;
                     }
-                    double rms = Math.sqrt((double) sumSq / read);
-                    if (rms >= VAD_RMS_THRESHOLD) {
+                    double rawRms = Math.sqrt((double) sumRawSq / read);
+                    double hpRms = Math.sqrt((double) sumHpSq / read);
+                    double zcr = (double) zeroCrossings / read;
+                    double hpRatio = rawRms > 1.0 ? (hpRms / rawRms) : 0.0;
+                    double minHpRms = AlarmStore.isRidingModeActive(this)
+                        ? VAD_HP_RMS_THRESHOLD_RIDING
+                        : VAD_HP_RMS_THRESHOLD_NORMAL;
+
+                    boolean looksLikeSpeech = hpRms >= minHpRms
+                        && hpRatio >= VAD_HP_RATIO_MIN
+                        && zcr >= VAD_ZCR_MIN
+                        && zcr <= VAD_ZCR_MAX;
+
+                    if (looksLikeSpeech) {
                         hotFrames++;
                         if (hotFrames >= VAD_REQUIRED_CONSECUTIVE_FRAMES) {
                             vadRunning = false;
                             break;
                         }
                     } else {
-                        hotFrames = 0;
+                        hotFrames = Math.max(0, hotFrames - 1);
                     }
                 }
             } catch (InterruptedException ignored) {
@@ -353,6 +492,7 @@ public class BackgroundListenService extends Service {
         incomingCallPromptActive = true;
         isExecutingCommand = true;
         stopVadMonitor();
+        stopTts();
         destroyRecognizer();
 
         String callerName = RidingCallManager.lookupIncomingCallerName(this, callerNumber);
@@ -380,7 +520,12 @@ public class BackgroundListenService extends Service {
             return;
         }
 
+        final boolean bargeInSession = allowBargeInDuringTts && (tts != null && tts.isSpeaking());
+
         destroyRecognizer();
+        if (directCommandMode || incomingCallChoiceMode) {
+            enableBluetoothMicIfConnected();
+        }
 
         try {
             recognizer = SpeechRecognizer.createSpeechRecognizer(this);
@@ -421,8 +566,8 @@ public class BackgroundListenService extends Service {
                         return;
                     }
                     isExecutingCommand = false;
-                    consecutiveMisses = Math.min(4, consecutiveMisses + 1);
-                    long backoffMs = COOLDOWN_AFTER_MISS_MS + (consecutiveMisses * 2500L);
+                    consecutiveMisses = Math.min(3, consecutiveMisses + 1);
+                    long backoffMs = COOLDOWN_AFTER_MISS_MS + (consecutiveMisses * 1800L);
                     scheduleNextVadMonitor(backoffMs);
                 }
 
@@ -433,7 +578,7 @@ public class BackgroundListenService extends Service {
                         destroyRecognizer();
                         return;
                     }
-                    boolean handled = handleSpeechBundle(results, directCommandMode);
+                    boolean handled = handleSpeechBundle(results, directCommandMode, bargeInSession);
                     destroyRecognizer();
                     if (!handled) {
                         if (directCommandMode) {
@@ -443,8 +588,8 @@ public class BackgroundListenService extends Service {
                             return;
                         }
                         isExecutingCommand = false;
-                        consecutiveMisses = Math.min(4, consecutiveMisses + 1);
-                        long backoffMs = COOLDOWN_AFTER_MISS_MS + (consecutiveMisses * 2500L);
+                        consecutiveMisses = Math.min(3, consecutiveMisses + 1);
+                        long backoffMs = COOLDOWN_AFTER_MISS_MS + (consecutiveMisses * 1800L);
                         scheduleNextVadMonitor(backoffMs);
                     }
                 }
@@ -461,10 +606,10 @@ public class BackgroundListenService extends Service {
             recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             recIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, speechLang);
             recIntent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
-            recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
-            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, directCommandMode ? 5500L : 2800L);
-            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 3000L : 2600L);
-            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 2600L : 2200L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, directCommandMode ? 4500L : 1400L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 2200L : 1100L);
+            recIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, directCommandMode ? 1800L : 900L);
             recognizer.startListening(recIntent);
         } catch (Exception e) {
             destroyRecognizer();
@@ -497,7 +642,90 @@ public class BackgroundListenService extends Service {
         if (shouldListen) scheduleNextVadMonitor(2500L);
     }
 
-    private boolean handleSpeechBundle(Bundle bundle, boolean directCommandMode) {
+    private static int editDistance(String a, String b) {
+        int m = a.length();
+        int n = b.length();
+        int[] dp = new int[n + 1];
+        for (int j = 0; j <= n; j++) dp[j] = j;
+        for (int i = 1; i <= m; i++) {
+            int prev = dp[0];
+            dp[0] = i;
+            for (int j = 1; j <= n; j++) {
+                int tmp = dp[j];
+                dp[j] = (a.charAt(i - 1) == b.charAt(j - 1))
+                    ? prev
+                    : 1 + Math.min(prev, Math.min(dp[j], dp[j - 1]));
+                prev = tmp;
+            }
+        }
+        return dp[n];
+    }
+
+    private static boolean isWakePrefixToken(String clean) {
+        return "hey".equals(clean) || "he".equals(clean) || "hi".equals(clean)
+            || "hello".equals(clean) || "ok".equals(clean) || "okay".equals(clean)
+            || "yo".equals(clean) || "sun".equals(clean) || "suno".equals(clean)
+            || "oye".equals(clean) || "bhai".equals(clean)
+            || "हे".equals(clean) || "ओके".equals(clean) || "सुनो".equals(clean) || "अरे".equals(clean);
+    }
+
+    private static boolean isPhoneticUltronToken(String clean, boolean hasPrefix) {
+        if (clean == null || clean.isEmpty()) return false;
+        if (clean.contains("अल्ट्र") || clean.contains("ओल्ट्र") || clean.contains("एल्ट्र") || clean.contains("अल्टर")) {
+            return true;
+        }
+        if (clean.length() < 4 || clean.length() > 10) return false;
+        String[] targets = { "ultron", "ultorn", "ultran", "altron", "oltron", "eltron" };
+        int maxDist = (hasPrefix && clean.length() >= 5) ? 2 : 1;
+        for (String t : targets) {
+            if (editDistance(clean, t) <= maxDist) return true;
+        }
+        return false;
+    }
+
+    private static String extractWakeTail(String rawCandidate) {
+        if (rawCandidate == null) return null;
+        String trimmed = rawCandidate.trim();
+        if (trimmed.isEmpty()) return null;
+
+        Matcher m = WAKE_PATTERN.matcher(trimmed);
+        if (m.matches()) {
+            return m.group(1) != null ? m.group(1).trim() : "";
+        }
+
+        String[] rawTokens = trimmed.split("\\s+");
+        for (int i = 0; i < rawTokens.length; i++) {
+            String clean = rawTokens[i].toLowerCase(Locale.ROOT).replaceAll("[^a-z\\u0900-\\u097f]", "");
+            if (clean.isEmpty()) continue;
+            boolean hasPrefix = i > 0 && isWakePrefixToken(
+                rawTokens[i - 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z\\u0900-\\u097f]", "")
+            );
+            if (isPhoneticUltronToken(clean, hasPrefix)) {
+                StringBuilder sb = new StringBuilder();
+                for (int k = i + 1; k < rawTokens.length; k++) {
+                    if (sb.length() > 0) sb.append(' ');
+                    sb.append(rawTokens[k]);
+                }
+                return sb.toString().replaceAll("^[,:.!?\\s]+", "").trim();
+            }
+            if (i + 1 < rawTokens.length) {
+                String nextClean = rawTokens[i + 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z\\u0900-\\u097f]", "");
+                String merged = clean + nextClean;
+                if ("oldtron".equals(merged) || "alltron".equals(merged) || "altrun".equals(merged)
+                        || "hellotron".equals(merged) || "ultraon".equals(merged) || "ultraone".equals(merged)) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int k = i + 2; k < rawTokens.length; k++) {
+                        if (sb.length() > 0) sb.append(' ');
+                        sb.append(rawTokens[k]);
+                    }
+                    return sb.toString().replaceAll("^[,:.!?\\s]+", "").trim();
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean handleSpeechBundle(Bundle bundle, boolean directCommandMode, boolean bargeInSession) {
         if (bundle == null || !shouldListen) return false;
         ArrayList<String> matches = bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
         if (matches == null || matches.isEmpty()) return false;
@@ -505,9 +733,9 @@ public class BackgroundListenService extends Service {
         if (directCommandMode) {
             String cmd = matches.get(0) != null ? matches.get(0).trim() : "";
             if (cmd.isEmpty()) return false;
-            Matcher m = WAKE_PATTERN.matcher(cmd);
-            if (m.matches() && m.group(1) != null && !m.group(1).trim().isEmpty()) {
-                cmd = m.group(1).trim();
+            String stripped = extractWakeTail(cmd);
+            if (stripped != null && !stripped.isEmpty()) {
+                cmd = stripped;
             }
             consecutiveMisses = 0;
             executeCommandInBackground(cmd);
@@ -515,25 +743,70 @@ public class BackgroundListenService extends Service {
         }
 
         for (String candidate : matches) {
-            if (candidate == null || candidate.trim().isEmpty()) continue;
-            Matcher m = WAKE_PATTERN.matcher(candidate.trim());
-            if (!m.matches()) continue;
+            if (candidate == null) continue;
+            String trimmed = candidate.trim();
+            if (trimmed.isEmpty()) continue;
 
-            String tail = m.group(1) != null ? m.group(1).trim() : "";
-            long now = System.currentTimeMillis();
-            if (now - lastWakeAtMs < 3500L) {
+            String tail = extractWakeTail(trimmed);
+            if (tail != null) {
+                stopTts();
+                long now = System.currentTimeMillis();
+                if (now - lastWakeAtMs < 3500L) {
+                    return true;
+                }
+                lastWakeAtMs = now;
+                consecutiveMisses = 0;
+                if (!tail.isEmpty() && SILENT_INTERRUPT_PATTERN.matcher(tail).matches()) {
+                    isExecutingCommand = false;
+                    if (shouldListen && !isDestroyed) scheduleNextVadMonitor(800L);
+                    return true;
+                }
+                onWakeDetected(tail);
                 return true;
             }
-            lastWakeAtMs = now;
-            consecutiveMisses = 0;
-            onWakeDetected(tail);
-            return true;
+
+            boolean canBargeInNow = bargeInSession || (tts != null && tts.isSpeaking());
+            if (canBargeInNow) {
+                String cleanHeard = trimmed.toLowerCase(Locale.ROOT).replaceAll("[.!?]+$", "").trim();
+                String spoken = lastSpokenLower != null ? lastSpokenLower : "";
+                if (SILENT_INTERRUPT_PATTERN.matcher(trimmed).matches()) {
+                    boolean looksLikeEcho = cleanHeard.length() <= 5 && !spoken.isEmpty() && spoken.contains(cleanHeard);
+                    if (!looksLikeEcho) {
+                        stopTts();
+                        consecutiveMisses = 0;
+                        isExecutingCommand = false;
+                        if (shouldListen && !isDestroyed) scheduleNextVadMonitor(800L);
+                        return true;
+                    }
+                }
+                Matcher bargeMatch = BARGE_IN_RESUME_PATTERN.matcher(trimmed);
+                if (bargeMatch.matches()) {
+                    String bargeTail = bargeMatch.group(1) != null ? bargeMatch.group(1).trim() : "";
+                    boolean looksLikeEcho = bargeTail.isEmpty() && cleanHeard.length() <= 6
+                        && !spoken.isEmpty() && spoken.contains(cleanHeard);
+                    if (!looksLikeEcho) {
+                        stopTts();
+                        stopVadMonitor();
+                        destroyRecognizer();
+                        consecutiveMisses = 0;
+                        if (!bargeTail.isEmpty()) {
+                            isExecutingCommand = true;
+                            executeCommandInBackground(bargeTail);
+                        } else if (mainHandler != null) {
+                            isExecutingCommand = true;
+                            mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 180L);
+                        }
+                        return true;
+                    }
+                }
+            }
         }
         return false;
     }
 
     private void onWakeDetected(String command) {
         stopVadMonitor();
+        stopTts();
         destroyRecognizer();
         isExecutingCommand = true;
 
@@ -562,6 +835,7 @@ public class BackgroundListenService extends Service {
             .replaceAll("\\s+", " ")
             .trim();
         if (clean.isEmpty()) return;
+        lastSpokenLower = clean.toLowerCase(Locale.ROOT);
         try {
             tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "ultron_bg_reply_" + System.currentTimeMillis());
         } catch (Exception ignored) {}
@@ -859,6 +1133,7 @@ public class BackgroundListenService extends Service {
 
             if (mainHandler != null) {
                 mainHandler.post(() -> {
+                    allowBargeInDuringTts = true;
                     speakText(finalSpeak);
 
                     if (finalDeviceAction != null) {
@@ -874,12 +1149,11 @@ public class BackgroundListenService extends Service {
                         }
                     }
 
-                    waitUntilTtsDoneAndRun(() -> {
-                        isExecutingCommand = false;
-                        if (shouldListen && !isDestroyed) {
-                            scheduleNextVadMonitor(800L);
-                        }
-                    });
+                    // Release lock right away so headset VAD can hear Boss interrupt ("Ruko" / "Stop" / "Hey Ultron")
+                    isExecutingCommand = false;
+                    if (shouldListen && !isDestroyed) {
+                        scheduleNextVadMonitor(450L);
+                    }
                 });
             } else {
                 isExecutingCommand = false;
@@ -933,6 +1207,7 @@ public class BackgroundListenService extends Service {
     }
 
     private void destroyRecognizer() {
+        releaseBluetoothMic();
         if (recognizer != null) {
             try {
                 recognizer.cancel();

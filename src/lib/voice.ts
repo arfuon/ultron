@@ -49,7 +49,7 @@ export function getSpeechRecognitionCtor():
 }
 
 const WAKE_REGEX =
-  /(?:\b(?:hey|he|hi|hello|ok|okay|yo|suno|oye|a|ae)?\s*(?:ultron|ultran|ultrom|ultram|altron|altran|altram|eltron|oltron|oltran|alltron|all\s*tron|old\s*tron|alt\s*ron|alt\s*run|utron|otron|atron|altrone|ultorn)\b|\b(?:hey|he|hi|hello|ok|okay|yo|suno|oye|a|ae)\s+(?:ultra|ulta|ultra\s*on|ultra\s*one|elton|alton|electron|patron|all\s*done|al\s*turn|i'll\s*turn|tron)\b|(?:हे|ओके|सुनो|अरे|ए|है)?\s*(?:अल्ट्रॉन|अल्ट्रोन|अल्ट्रान|अल्टरन|अल्टरॉन|ओल्ट्रॉन|ओल्ट्रान|ऑल्ट्रॉन|इलेक्ट्रॉन|इलैक्ट्रॉन|अल्ट्रा))[:,.!?\s]*(.*)$/i;
+  /(?:\b(?:hey|he|hi|hello|ok|okay|yo|suno|oye|a|ae)?\s*(?:ultron|ultran|ultro|ultrom|ultram|altron|altran|altram|eltron|oltron|oltran|alltron|all\s*tron|old\s*tron|hello\s*tron|alt\s*ron|alt\s*run|utron|otron|atron|altrone|ultorn)\b|\b(?:hey|he|hi|hello|ok|okay|yo|suno|oye|a|ae)\s+(?:ultra|ulta|ultra\s*on|ultra\s*one|elton|alton|electron|patron|all\s*done|al\s*turn|i'll\s*turn|tron)\b|(?:हे|ओके|सुनो|अरे|ए|है)?\s*(?:अल्ट्रॉन|अल्ट्रोन|अल्ट्रान|अल्टरन|अल्टरॉन|ओल्ट्रॉन|ओल्ट्रान|ऑल्ट्रॉन|एल्ट्रॉन|इलेक्ट्रॉन|इलैक्ट्रॉन|अल्ट्रा))[:,.!?\s]*(.*)$/i;
 
 const LEADING_WAKE_REGEX = new RegExp(`^${WAKE_REGEX.source}`, "i");
 const WAKE_PREFIX_WORDS = new Set([
@@ -92,13 +92,14 @@ function editDistance(a: string, b: string): number {
 function isPhoneticUltronWord(word: string, hasPrefix: boolean): boolean {
   const clean = word.toLowerCase().replace(/[^a-z\u0900-\u097f]/g, "");
   if (!clean) return false;
-  if (/(अल्ट्र|ओल्ट्र|अल्टर|ऑल्ट्र)/.test(clean)) return true;
+  if (/(अल्ट्र|ओल्ट्र|अल्टर|ऑल्ट्र|एल्ट्र)/.test(clean)) return true;
   if (clean.length < 4 || clean.length > 9) return false;
 
   const dist = Math.min(
     editDistance(clean, "ultron"),
     editDistance(clean, "altron"),
-    editDistance(clean, "oltron")
+    editDistance(clean, "oltron"),
+    editDistance(clean, "eltron")
   );
   if (dist <= 1 && clean.length >= 5) return true;
   if (hasPrefix && dist <= 2 && /^[aeiou]/.test(clean)) return true;
@@ -150,6 +151,63 @@ export function parseWakePhrase(transcript: string): {
     detected: true,
     command,
   };
+}
+
+const SILENT_INTERRUPT_REGEX =
+  /^(?:please\s+|bhai\s+|yaar\s+|ultron\s+|oye\s+)*(?:stop(?:\s+it|\s+speaking|\s+talking|\s+now)?|shut\s*up|shutup|quiet|silence|bas(?:\s+karo|\s+kar|\s+bhai)?|band\s+karo|chup(?:\s+raho|\s+ho\s+jao)?|बस(?:\s+करो)?|बंद\s+करो|चुप(?:\s+रहो)?|स्टॉप)[!.,?\s]*$/i;
+
+const BARGE_IN_RESUME_REGEX =
+  /^(?:please\s+|bhai\s+|yaar\s+|oye\s+)*(?:ruko|ruk(?:\s+ja|\s+jao)?|rukiye|wait|hold\s+on|excuse\s+me|one\s+second|ek\s+minute|suno|sun(?:\s+bhai)?|रुको|रुक\s+जाओ|रुकिए|सुनो|वेट)[,:!.\s]*(.*)$/i;
+
+/**
+ * Checks whether heard speech during TTS playback is a deliberate user interruption
+ * ("Hey Ultron ...", "ruko ...", "stop", "bas", "chup") while ignoring ULTRON's own speaker echo.
+ */
+export function parseInterruptPhrase(
+  transcript: string,
+  currentSpokenText = ""
+): { interrupted: boolean; silentOnly: boolean; command: string } {
+  const trimmed = transcript.trim();
+  if (!trimmed) {
+    return { interrupted: false, silentOnly: false, command: "" };
+  }
+
+  const wake = parseWakePhrase(trimmed);
+  if (wake.detected) {
+    const post = wake.command.trim();
+    if (post && SILENT_INTERRUPT_REGEX.test(post)) {
+      return { interrupted: true, silentOnly: true, command: "" };
+    }
+    return { interrupted: true, silentOnly: false, command: post };
+  }
+
+  const spokenLower = currentSpokenText.toLowerCase();
+  const heardLower = trimmed.toLowerCase().replace(/[.!?,]+$/g, "").trim();
+
+  if (SILENT_INTERRUPT_REGEX.test(trimmed)) {
+    const looksLikeEcho =
+      heardLower.length <= 5 &&
+      Boolean(spokenLower) &&
+      spokenLower.includes(heardLower);
+    if (!looksLikeEcho) {
+      return { interrupted: true, silentOnly: true, command: "" };
+    }
+  }
+
+  const resumeMatch = trimmed.match(BARGE_IN_RESUME_REGEX);
+  if (resumeMatch) {
+    const tail = (resumeMatch[1] || "").trim();
+    const looksLikeEcho =
+      tail.length === 0 &&
+      heardLower.length <= 6 &&
+      Boolean(spokenLower) &&
+      spokenLower.includes(heardLower);
+    if (!looksLikeEcho) {
+      return { interrupted: true, silentOnly: false, command: tail };
+    }
+  }
+
+  return { interrupted: false, silentOnly: false, command: "" };
 }
 
 let boostDisabled = false;
@@ -466,6 +524,7 @@ let activeAbort: AbortController | null = null;
 let activeObjectUrl: string | null = null;
 let activeRaf: number | null = null;
 let activePcmCtx: AudioContext | null = null;
+let activePlaybackCancel: (() => void) | null = null;
 
 export function stopSpeaking(): void {
   if (activeAbort) {
@@ -477,8 +536,15 @@ export function stopSpeaking(): void {
     activeRaf = null;
   }
   if (activeAudio) {
-    activeAudio.pause();
-    activeAudio.src = "";
+    activeAudio.onplay = null;
+    activeAudio.onended = null;
+    activeAudio.onerror = null;
+    try {
+      activeAudio.pause();
+      activeAudio.src = "";
+    } catch {
+      // Ignore audio teardown race
+    }
     activeAudio = null;
   }
   if (activeObjectUrl) {
@@ -488,6 +554,11 @@ export function stopSpeaking(): void {
   if (activePcmCtx) {
     activePcmCtx.close().catch(() => {});
     activePcmCtx = null;
+  }
+  if (activePlaybackCancel) {
+    const finish = activePlaybackCancel;
+    activePlaybackCancel = null;
+    finish();
   }
 }
 
@@ -737,9 +808,22 @@ export async function speakWithElevenLabs(
         const url = URL.createObjectURL(ms);
         activeObjectUrl = url;
         audio.src = url;
+        let settled = false;
+        const finishClean = (shouldTriggerEnd: boolean) => {
+          if (settled) return;
+          settled = true;
+          activePlaybackCancel = null;
+          cleanup();
+          if (shouldTriggerEnd && !controller.signal.aborted) {
+            options.onEnd?.();
+          }
+          resolve();
+        };
+        activePlaybackCancel = () => finishClean(false);
 
         let started = false;
         audio.onplay = () => {
+          if (controller.signal.aborted) return;
           if (!started) {
             started = true;
             options.onStart?.();
@@ -747,11 +831,16 @@ export async function speakWithElevenLabs(
           }
         };
         audio.onended = () => {
-          cleanup();
-          options.onEnd?.();
-          resolve();
+          finishClean(true);
         };
         audio.onerror = () => {
+          if (controller.signal.aborted) {
+            finishClean(false);
+            return;
+          }
+          if (settled) return;
+          settled = true;
+          activePlaybackCancel = null;
           cleanup();
           reject(new Error("Audio playback error"));
         };
@@ -764,7 +853,7 @@ export async function speakWithElevenLabs(
             let streamEnded = false;
 
             const appendNext = () => {
-              if (sb.updating) return;
+              if (controller.signal.aborted || settled || sb.updating) return;
               if (queue.length > 0) {
                 const chunk = queue.shift()!;
                 sb.appendBuffer(new Uint8Array(chunk).buffer);
@@ -781,6 +870,10 @@ export async function speakWithElevenLabs(
 
             let playTriggered = false;
             while (true) {
+              if (controller.signal.aborted || settled) {
+                await reader.cancel().catch(() => {});
+                break;
+              }
               const { done, value } = await reader.read();
               if (done) {
                 streamEnded = true;
@@ -790,44 +883,87 @@ export async function speakWithElevenLabs(
               if (value && value.length > 0) {
                 queue.push(value);
                 appendNext();
-                if (!playTriggered) {
+                if (!playTriggered && !controller.signal.aborted) {
                   playTriggered = true;
                   audio.play().catch(() => {});
                 }
               }
             }
           } catch (streamErr) {
-            reject(streamErr);
+            if (controller.signal.aborted) {
+              finishClean(false);
+              return;
+            }
+            if (!settled) {
+              settled = true;
+              activePlaybackCancel = null;
+              cleanup();
+              reject(streamErr);
+            }
           }
         });
       });
     } else {
       const blob = await resp.blob();
+      if (controller.signal.aborted) {
+        options.onLevel?.(0);
+        return;
+      }
       const url = URL.createObjectURL(blob);
       activeObjectUrl = url;
       audio.src = url;
 
       await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finishClean = (shouldTriggerEnd: boolean) => {
+          if (settled) return;
+          settled = true;
+          activePlaybackCancel = null;
+          cleanup();
+          if (shouldTriggerEnd && !controller.signal.aborted) {
+            options.onEnd?.();
+          }
+          resolve();
+        };
+        activePlaybackCancel = () => finishClean(false);
+
         audio.onplay = () => {
+          if (controller.signal.aborted) return;
           options.onStart?.();
           startLevelMeter();
         };
         audio.onended = () => {
-          cleanup();
-          options.onEnd?.();
-          resolve();
+          finishClean(true);
         };
         audio.onerror = () => {
+          if (controller.signal.aborted) {
+            finishClean(false);
+            return;
+          }
+          if (settled) return;
+          settled = true;
+          activePlaybackCancel = null;
           cleanup();
           reject(new Error("Audio playback failed"));
         };
-        audio.play().catch(reject);
+        audio.play().catch((playErr) => {
+          if (controller.signal.aborted) {
+            finishClean(false);
+            return;
+          }
+          if (!settled) {
+            settled = true;
+            activePlaybackCancel = null;
+            cleanup();
+            reject(playErr);
+          }
+        });
       });
     }
   } catch (err) {
+    activePlaybackCancel = null;
     if (controller.signal.aborted) {
       options.onLevel?.(0);
-      options.onEnd?.();
       return;
     }
     const msg = err instanceof Error ? err.message : "Voice synthesis error";

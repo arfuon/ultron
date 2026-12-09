@@ -90,6 +90,7 @@ import {
   isMicPermissionDenied,
   isMobileBrowser,
   markMicBoostUnsupported,
+  parseInterruptPhrase,
   parseWakePhrase,
   playHudChime,
   releaseSharedMicBoost,
@@ -158,6 +159,10 @@ export default function UltronHomePage() {
   const lastInputWasVoiceRef = useRef(false);
   const callModalOpenRef = useRef(false);
   const busyRef = useRef(false);
+  const isSpeakingRef = useRef(false);
+  const spokenTextRef = useRef("");
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const speechInterruptedRef = useRef(false);
   const sendMessageRef = useRef<
     (text: string, fromVoice?: boolean) => Promise<void>
   >(async () => {});
@@ -346,6 +351,10 @@ export default function UltronHomePage() {
   }, [meetingActive]);
 
   useEffect(() => {
+    isSpeakingRef.current = coreState === "speaking";
+  }, [coreState]);
+
+  useEffect(() => {
     wakeActiveRef.current = wakeWordEnabled;
     if (!wakeWordEnabled) {
       releaseSharedMicBoost();
@@ -413,19 +422,52 @@ export default function UltronHomePage() {
     return wasActive;
   }, []);
 
+  const interruptSpeechAndListen = useCallback(
+    (openMicAfter = true) => {
+      speechInterruptedRef.current = true;
+      spokenTextRef.current = "";
+      stopSpeaking();
+      setAudioLevel(0);
+
+      if (chatAbortRef.current) {
+        chatAbortRef.current.abort();
+        chatAbortRef.current = null;
+        busyRef.current = false;
+      }
+
+      if (openMicAfter && !meetingActiveRef.current) {
+        startActiveMicRef.current();
+      } else {
+        setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+      }
+    },
+    []
+  );
+
   const speakReply = useCallback(
     async (text: string, ttsText?: string) => {
       if (!voiceEnabled) return;
+      speechInterruptedRef.current = false;
+      spokenTextRef.current = `${text} ${ttsText || ""}`.trim();
+      isSpeakingRef.current = true;
       setCoreState("speaking");
       await speakWithElevenLabs(text, {
         ttsText,
-        onStart: () => setCoreState("speaking"),
+        onStart: () => {
+          isSpeakingRef.current = true;
+          setCoreState("speaking");
+        },
         onLevel: (lvl) => setAudioLevel(lvl),
         onError: (err) => {
           setStatusError(`Voice output note: ${err}`);
         },
         onEnd: () => {
+          isSpeakingRef.current = false;
+          spokenTextRef.current = "";
           setAudioLevel(0);
+          if (speechInterruptedRef.current) {
+            return;
+          }
           if (
             lastInputWasVoiceRef.current &&
             followUpRef.current &&
@@ -444,6 +486,8 @@ export default function UltronHomePage() {
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
         },
       });
+      isSpeakingRef.current = false;
+      spokenTextRef.current = "";
     },
     [voiceEnabled]
   );
@@ -465,6 +509,8 @@ export default function UltronHomePage() {
       lastInputWasVoiceRef.current = fromVoice;
       busyRef.current = true;
       setStatusError(null);
+      speechInterruptedRef.current = true;
+      spokenTextRef.current = "";
       stopSpeaking();
       stopWakeListener();
       setCoreState("thinking");
@@ -510,9 +556,13 @@ export default function UltronHomePage() {
         const timeZone =
           Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
 
+        const chatController = new AbortController();
+        chatAbortRef.current = chatController;
+
         const resp = await fetch("/api/chat?stream=1", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: chatController.signal,
           body: JSON.stringify({
             message: clean,
             attachments: attachmentsToSend.map(
@@ -694,12 +744,20 @@ export default function UltronHomePage() {
         saveChatHistory(finalHistory);
 
         busyRef.current = false;
+        chatAbortRef.current = null;
         if (voiceEnabled && assistantMsg.text) {
           await speakReply(assistantMsg.text, donePayload?.ttsText);
         } else {
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
         }
       } catch (err) {
+        chatAbortRef.current = null;
+        busyRef.current = false;
+        if (err instanceof DOMException && err.name === "AbortError") {
+          setMessages(historyWithUser);
+          saveChatHistory(historyWithUser);
+          return;
+        }
         const errMsg =
           err instanceof Error ? err.message : "Communication link disrupted.";
         setStatusError(errMsg);
@@ -712,7 +770,6 @@ export default function UltronHomePage() {
         const finalHistory = [...historyWithUser, failMsg];
         setMessages(finalHistory);
         saveChatHistory(finalHistory);
-        busyRef.current = false;
         setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
       }
     },
@@ -923,13 +980,16 @@ export default function UltronHomePage() {
       startActiveMic(onFinalCaptured, isFollowUp);
   }, [startActiveMic]);
 
+  const allowVoiceBargeIn = !isMobileBrowser();
   const wakeShouldRun =
     wakeWordEnabled &&
     !bgListenActive &&
     secureContextOk &&
     !meetingActive &&
     !callModalOpen &&
-    (coreState === "idle" || coreState === "wake_listening");
+    (coreState === "idle" ||
+      coreState === "wake_listening" ||
+      (allowVoiceBargeIn && coreState === "speaking"));
 
   // Passive "Hey Ultron" wake-phrase listener
   useEffect(() => {
@@ -978,17 +1038,28 @@ export default function UltronHomePage() {
       }
     };
 
-    const triggerWake = (command: string) => {
+    const triggerWake = (command: string, silentStop = false) => {
       if (cancelled) return;
       cancelled = true;
       clearTimers();
       setWakeHeardPreview("");
+      if (isSpeakingRef.current) {
+        speechInterruptedRef.current = true;
+        spokenTextRef.current = "";
+        isSpeakingRef.current = false;
+        stopSpeaking();
+        setAudioLevel(0);
+      }
       if (wakeRecRef.current) {
         wakeRecRef.current.onend = null;
         wakeRecRef.current.abort();
         wakeRecRef.current = null;
       }
       releaseWakeBoost();
+      if (silentStop) {
+        setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+        return;
+      }
       playHudChime("wake");
       if (command.length > 2) {
         void sendMessageRef.current(command, true);
@@ -1068,7 +1139,9 @@ export default function UltronHomePage() {
 
       rec.onstart = () => {
         if (!cancelled) {
-          setCoreState("wake_listening");
+          if (!isSpeakingRef.current) {
+            setCoreState("wake_listening");
+          }
           scheduleStaleRefresh();
           void startBackgroundKeepAlive(() => {
             if (!cancelled && !wakeRecRef.current) {
@@ -1091,13 +1164,34 @@ export default function UltronHomePage() {
             i > 0 ? event.results[i - 1]?.[0]?.transcript || "" : "";
           const prevText =
             prevRaw && !parseWakePhrase(prevRaw).detected ? prevRaw : "";
-          let matched: { detected: boolean; command: string } = {
+          let matched: {
+            detected: boolean;
+            silentOnly?: boolean;
+            command: string;
+          } = {
             detected: false,
             command: "",
           };
 
+          const speakingNow = isSpeakingRef.current;
+
           for (let alt = 0; alt < result.length; alt++) {
             const candidate = result[alt]?.transcript || "";
+            if (speakingNow) {
+              const barge = parseInterruptPhrase(
+                candidate,
+                spokenTextRef.current
+              );
+              if (barge.interrupted) {
+                matched = {
+                  detected: true,
+                  silentOnly: barge.silentOnly,
+                  command: barge.command,
+                };
+                break;
+              }
+              continue;
+            }
             const direct = parseWakePhrase(candidate);
             if (direct.detected) {
               matched = direct;
@@ -1113,6 +1207,10 @@ export default function UltronHomePage() {
           }
 
           if (matched.detected) {
+            if (matched.silentOnly) {
+              triggerWake("", true);
+              return;
+            }
             if (result.isFinal) {
               triggerWake(matched.command);
               return;
@@ -1129,9 +1227,9 @@ export default function UltronHomePage() {
               const capturedCmd = matched.command;
               interimTriggerTimer = setTimeout(() => {
                 triggerWake(capturedCmd);
-              }, cmdLen > 2 ? 700 : 180);
+              }, cmdLen > 2 ? 700 : speakingNow ? 100 : 180);
             }
-          } else if (primaryCandidate) {
+          } else if (primaryCandidate && !speakingNow) {
             setWakeHeardPreview(primaryCandidate);
             if (previewClearTimer) clearTimeout(previewClearTimer);
             previewClearTimer = setTimeout(() => {
@@ -1889,14 +1987,32 @@ export default function UltronHomePage() {
           state={coreState}
           audioLevel={audioLevel}
           onCoreTap={() => {
-            if (coreState === "speaking") {
-              stopSpeaking();
-              setCoreState(wakeWordEnabled ? "wake_listening" : "idle");
+            if (coreState === "speaking" || coreState === "thinking") {
+              interruptSpeechAndListen(true);
             } else if (!meetingActive) {
               startActiveMic();
             }
           }}
         />
+
+        {(coreState === "speaking" || coreState === "thinking") && (
+          <div className="mt-2 flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => interruptSpeechAndListen(true)}
+              className="px-3 py-1 rounded-full border border-[#ff3046]/60 bg-[#ff3046]/15 hover:bg-[#ff3046]/25 text-red-200 text-[11px] font-mono uppercase tracking-wider transition cursor-pointer"
+            >
+              Interrupt &amp; Speak
+            </button>
+            <button
+              type="button"
+              onClick={() => interruptSpeechAndListen(false)}
+              className="px-3 py-1 rounded-full border border-zinc-700 bg-zinc-900/90 hover:border-zinc-500 text-zinc-300 text-[11px] font-mono uppercase tracking-wider transition cursor-pointer"
+            >
+              Stop
+            </button>
+          </div>
+        )}
 
         {/* Live Speech Transcript Preview */}
         {liveTranscript ? (
@@ -1925,13 +2041,13 @@ export default function UltronHomePage() {
           <button
             type="button"
             onClick={() => {
-              if (coreState === "speaking") {
-                stopSpeaking();
-                setCoreState(wakeWordEnabled ? "wake_listening" : "idle");
+              if (coreState === "speaking" || coreState === "thinking") {
+                interruptSpeechAndListen(true);
+                return;
               }
               startActiveMic();
             }}
-            disabled={meetingActive || coreState === "thinking"}
+            disabled={meetingActive}
             aria-label="Talk to Ultron"
             className={`relative flex items-center justify-center w-20 h-20 rounded-full border-2 transition-all cursor-pointer disabled:opacity-50 ${
               coreState === "listening"

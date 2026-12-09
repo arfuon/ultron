@@ -418,6 +418,11 @@ public class UltronAlarmPlugin extends Plugin {
                         != PackageManager.PERMISSION_GRANTED) {
                     perms.add(Manifest.permission.POST_NOTIFICATIONS);
                 }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    ContextCompat.checkSelfPermission(ctx, Manifest.permission.BLUETOOTH_CONNECT)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    perms.add(Manifest.permission.BLUETOOTH_CONNECT);
+                }
                 ActivityCompat.requestPermissions(getActivity(), perms.toArray(new String[0]), REQ_CODE_PERMS);
             }
             JSObject ret = new JSObject();
@@ -543,6 +548,9 @@ public class UltronAlarmPlugin extends Plugin {
             perms.add(Manifest.permission.CALL_PHONE);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 perms.add(Manifest.permission.ANSWER_PHONE_CALLS);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                perms.add(Manifest.permission.BLUETOOTH_CONNECT);
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 perms.add(Manifest.permission.POST_NOTIFICATIONS);
