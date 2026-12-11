@@ -18,6 +18,7 @@ import {
   fetchTodayCalendarEvents,
   fetchYouTubeDashboard,
   fetchYouTubeUserMusicContext,
+  resolvePublicYouTubeVideoId,
   searchYouTubePlayableTrack,
 } from "@/lib/google-apis";
 import {
@@ -1114,11 +1115,22 @@ async function resolveFromPersonalFeedOrHistory(params: {
   const wantsYoutubeOpen =
     /\b(youtube|youutbe|youtbe|utube|yt|revanced|rvx)\b/i.test(lowerMsg) &&
     /\b(open|khol|kholo|kholke|karke|krke)\b/i.test(lowerMsg);
+  const explicitYtMusic = /\b(youtube\s*music|yt\s*music|ytmusic)\b/i.test(
+    lowerMsg
+  );
+  const explicitYoutube =
+    /\b(youtube|youutbe|youtbe|utube|yt|revanced|re\s*vanced|rvx)\b/i.test(
+      lowerMsg
+    ) && !explicitYtMusic;
   const prefersRevancedHint =
     /\b(revanced|re\s*vanced|rvx)\b/i.test(lowerMsg) ||
     activeSite === "youtube revanced";
   const resolvedYtAppHint = prefersRevancedHint
     ? "youtube revanced"
+    : explicitYtMusic
+    ? "youtube music"
+    : explicitYoutube
+    ? "youtube"
     : activeSite === "spotify"
     ? "spotify"
     : activeSite === "youtube music"
@@ -1179,12 +1191,16 @@ async function resolveFromPersonalFeedOrHistory(params: {
           ? pickedSeed.videoId
           : undefined;
       let resolvedLabel = pickedSeed.label;
-      if (!resolvedVideoId && googleAccessToken) {
-        const hit = await searchYouTubePlayableTrack(
-          googleAccessToken,
-          pickedSeed.query,
-          pg13Mode
-        );
+      if (!resolvedVideoId) {
+        const hit =
+          (googleAccessToken
+            ? await searchYouTubePlayableTrack(
+                googleAccessToken,
+                pickedSeed.query,
+                pg13Mode
+              )
+            : null) ||
+          (await resolvePublicYouTubeVideoId(pickedSeed.query, pg13Mode));
         if (hit) {
           resolvedVideoId = hit.videoId;
           resolvedLabel = hit.title;
@@ -1714,7 +1730,14 @@ async function resolveInteractiveWebCommand(params: {
     activeSession,
     userMessage
   );
-  const activeSite = activeSession?.site || inferredSite || "youtube";
+  const explicitPlatformMentioned =
+    /\b(youtube|youutbe|youtbe|utube|yt|revanced|re\s*vanced|rvx|spotify|spotfy|jiosaavn|saavn)\b/i.test(
+      userMessage
+    );
+  const activeSite =
+    (explicitPlatformMentioned ? inferredSite : activeSession?.site) ||
+    inferredSite ||
+    "youtube";
   const alreadyAskedSong = wasUltronAskingForSong(history, activeSession);
 
   const verbRaha = voiceGender === "female" ? "kar rahi hoon" : "kar raha hoon";
@@ -1869,8 +1892,15 @@ async function resolveInteractiveWebCommand(params: {
       const cleanSong = userMessage.trim();
       const targetSite = inferredSite || activeSite || "youtube";
       const trackHit =
-        (targetSite === "youtube" || targetSite === "youtube revanced") && googleAccessToken
-          ? await searchYouTubePlayableTrack(googleAccessToken, cleanSong, pg13Mode)
+        targetSite === "youtube" || targetSite === "youtube revanced"
+          ? (googleAccessToken
+              ? await searchYouTubePlayableTrack(
+                  googleAccessToken,
+                  cleanSong,
+                  pg13Mode
+                )
+              : null) ||
+            (await resolvePublicYouTubeVideoId(cleanSong, pg13Mode))
           : null;
       const action: DeviceActionSpec = {
         actionType: "play_music",
@@ -1942,14 +1972,17 @@ async function resolveInteractiveWebCommand(params: {
     action.actionType === "play_music" &&
     siteKey === "youtube" &&
     action.query &&
-    !action.url &&
-    googleAccessToken
+    !action.url
   ) {
-    const trackHit = await searchYouTubePlayableTrack(
-      googleAccessToken,
-      action.query,
-      pg13Mode
-    );
+    const trackHit =
+      (googleAccessToken
+        ? await searchYouTubePlayableTrack(
+            googleAccessToken,
+            action.query,
+            pg13Mode
+          )
+        : null) ||
+      (await resolvePublicYouTubeVideoId(action.query, pg13Mode));
     if (trackHit) {
       action.url = buildYouTubeMixRadioUrl(trackHit.videoId);
       action.targetName = trackHit.title;

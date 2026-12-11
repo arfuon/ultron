@@ -555,7 +555,7 @@ export function resolveDeviceActionUrl(action: DeviceActionSpec): string {
     if (query) {
       return `https://www.youtube.com/results?search_query=${encoded}`;
     }
-    return "https://music.youtube.com/";
+    return "https://www.youtube.com/";
   }
 
   if (action.actionType === "search_web") {

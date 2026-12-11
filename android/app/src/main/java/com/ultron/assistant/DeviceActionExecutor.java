@@ -107,6 +107,10 @@ public final class DeviceActionExecutor {
         }
         String labelScan = scanLabelForKeywords(ctx, new String[] { "revanced" }, new String[] { "music" });
         if (labelScan != null) return labelScan;
+        String rvxScan = scanLabelForKeywords(ctx, new String[] { "rvx" }, new String[] { "music" });
+        if (rvxScan != null) return rvxScan;
+        String vancedScan = scanLabelForKeywords(ctx, new String[] { "vanced", "youtube" }, new String[] { "music" });
+        if (vancedScan != null) return vancedScan;
         if (isLaunchable(pm, STOCK_YT_PKG)) return STOCK_YT_PKG;
         return null;
     }
@@ -318,10 +322,24 @@ public final class DeviceActionExecutor {
                 Intent targeted = new Intent(Intent.ACTION_VIEW, Uri.parse(cleanUrl));
                 targeted.setPackage(targetPkg);
                 targeted.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(targeted);
-                return new ActionResult(true, targetPkg, false, targeted);
+                if (targeted.resolveActivity(ctx.getPackageManager()) != null) {
+                    ctx.startActivity(targeted);
+                    return new ActionResult(true, targetPkg, false, targeted);
+                }
             } catch (Exception ignored) {
-                // Fall back to default system handler if targeted package refuses URL
+                // Try vnd.youtube fallback below for YouTube / ReVanced packages
+            }
+            if (isAnyYouTubePackage(targetPkg)) {
+                try {
+                    String vid = Uri.parse(cleanUrl).getQueryParameter("v");
+                    if (vid != null && !vid.isEmpty()) {
+                        Intent vndIntent = new Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube:" + vid));
+                        vndIntent.setPackage(targetPkg);
+                        vndIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(vndIntent);
+                        return new ActionResult(true, targetPkg, false, vndIntent);
+                    }
+                } catch (Exception ignored) {}
             }
         }
 
@@ -362,6 +380,20 @@ public final class DeviceActionExecutor {
             }
 
             if (isAnyYouTubePackage(pkg) && !cleanQuery.isEmpty()) {
+                try {
+                    Intent viewSearch = new Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://www.youtube.com/results?search_query=" + URLEncoder.encode(cleanQuery, "UTF-8"))
+                    );
+                    viewSearch.setPackage(pkg);
+                    viewSearch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    if (viewSearch.resolveActivity(ctx.getPackageManager()) != null) {
+                        lastAttempted = viewSearch;
+                        ctx.startActivity(viewSearch);
+                        return new ActionResult(true, pkg, false, viewSearch);
+                    }
+                } catch (Exception ignored) {}
+
                 Intent ytIntent = new Intent(Intent.ACTION_SEARCH);
                 ytIntent.setPackage(pkg);
                 ytIntent.putExtra(SearchManager.QUERY, cleanQuery);

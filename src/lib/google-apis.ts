@@ -670,6 +670,46 @@ export async function fetchFirstVideoInPlaylist(
   }
 }
 
+export async function resolvePublicYouTubeVideoId(
+  query: string,
+  pg13 = true
+): Promise<{ videoId: string; title: string } | null> {
+  try {
+    const clean = query.trim();
+    if (!clean) return null;
+    if (pg13 && isExplicitOrAdultQuery(clean)) return null;
+    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
+      clean
+    )}`;
+    const resp = await fetch(searchUrl, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept-Language": "en-IN,en;q=0.9",
+      },
+      signal: AbortSignal.timeout(1800),
+    });
+    if (!resp.ok) return null;
+    const html = await resp.text();
+    const matches = Array.from(
+      html.matchAll(
+        /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"[\s\S]{0,600}?"title":\{"runs":\[\{"text":"([^"\\]{1,120})"/g
+      )
+    );
+    for (const m of matches) {
+      const videoId = m[1];
+      const title = m[2];
+      if (!videoId) continue;
+      if (pg13 && isExplicitMediaTitle(title)) continue;
+      return { videoId, title: title || clean };
+    }
+    const fallbackId = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/)?.[1];
+    return fallbackId ? { videoId: fallbackId, title: clean } : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function searchYouTubePlayableTrack(
   accessToken: string,
   query: string,

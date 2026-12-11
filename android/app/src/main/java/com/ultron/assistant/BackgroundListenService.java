@@ -826,6 +826,10 @@ public class BackgroundListenService extends Service {
     }
 
     private String extractWakeTailForVosk(String heard) {
+        return extractWakeTailForVosk(heard, false);
+    }
+
+    private String extractWakeTailForVosk(String heard, boolean strictMusic) {
         String tail = extractWakeTail(heard);
         if (tail != null) return tail;
         if (heard == null) return null;
@@ -834,7 +838,7 @@ public class BackgroundListenService extends Service {
 
         String coreWake = AlarmStore.normalizeWakeWord(wakeWord).toLowerCase(Locale.ROOT);
         if (!"ultron".equals(coreWake)) {
-            return extractCustomWakeTail(trimmed, coreWake, true);
+            return extractCustomWakeTail(trimmed, coreWake, !strictMusic);
         }
 
         String[] rawTokens = trimmed.split("\\s+");
@@ -848,8 +852,12 @@ public class BackgroundListenService extends Service {
             boolean hasLoosePrefix = !prevClean.isEmpty() && isWakePrefixTokenForVosk(prevClean);
             boolean shortUtterance = rawTokens.length <= 2;
 
-            boolean isVoskApprox =
-                ("electron".equals(clean) || "neutron".equals(clean) || "patron".equals(clean)
+            boolean isVoskApprox = strictMusic
+                ? ("electron".equals(clean) || "alton".equals(clean) || "elton".equals(clean)
+                        || "atron".equals(clean) || "utron".equals(clean) || "otron".equals(clean)
+                        || "ultran".equals(clean) || "ultram".equals(clean) || "oltron".equals(clean)
+                        || ("ultra".equals(clean) && hasStrongPrefix))
+                : (("electron".equals(clean) || "neutron".equals(clean) || "patron".equals(clean)
                         || "alton".equals(clean) || "elton".equals(clean) || "aaron".equals(clean)
                         || "aron".equals(clean) || "atron".equals(clean) || "utron".equals(clean)
                         || "otron".equals(clean) || "ultran".equals(clean) || "ultram".equals(clean)
@@ -859,7 +867,7 @@ public class BackgroundListenService extends Service {
                         && (hasLoosePrefix || shortUtterance))
                     || (("tron".equals(clean) || "turn".equals(clean) || "gone".equals(clean)
                             || "run".equals(clean))
-                        && hasStrongPrefix);
+                        && hasStrongPrefix));
 
             if (isVoskApprox) {
                 StringBuilder sb = new StringBuilder();
@@ -881,11 +889,11 @@ public class BackgroundListenService extends Service {
                         || "ultraon".equals(pair) || "ultraone".equals(pair) || "altwrong".equals(pair)
                         || "oldgone".equals(pair) || "oldwrong".equals(pair) || "aregone".equals(pair)
                         || "orgone".equals(pair) || "oilon".equals(pair);
-                boolean shortOrPrefixedPair =
+                boolean shortOrPrefixedPair = !strictMusic &&
                     ("allgone".equals(pair) || "allwrong".equals(pair) || "allrun".equals(pair)
                             || "outon".equals(pair) || "iwon".equals(pair) || "alldone".equals(pair))
                         && (hasLoosePrefix || rawTokens.length <= 3);
-                if (unconditionalPair || shortOrPrefixedPair || ("holdon".equals(pair) && hasStrongPrefix)) {
+                if (unconditionalPair || shortOrPrefixedPair || (!strictMusic && "holdon".equals(pair) && hasStrongPrefix)) {
                     StringBuilder sb = new StringBuilder();
                     for (int k = i + 2; k < rawTokens.length; k++) {
                         if (sb.length() > 0) sb.append(' ');
@@ -1022,8 +1030,10 @@ public class BackgroundListenService extends Service {
                 double prevSample = 0.0;
                 double prevHp = 0.0;
                 double smoothGain = 1.0;
+                double musicFloorHpRms = 600.0;
 
                 boolean voskFeeding = false;
+                int voskFeedChunks = 0;
                 int voskHangoverChunks = 0;
                 boolean postWakeWaitingTail = false;
                 int postWakeChunks = 0;
@@ -1039,6 +1049,7 @@ public class BackgroundListenService extends Service {
                         prevHp = 0.0;
                         smoothGain = 1.0;
                         voskFeeding = false;
+                        voskFeedChunks = 0;
                         voskHangoverChunks = 0;
                         postWakeWaitingTail = false;
                         postWakeSpeechChunks = 0;
@@ -1050,9 +1061,7 @@ public class BackgroundListenService extends Service {
                     }
                     if (loopCount % 10 == 0 && vadAm != null) {
                         headsetNow = isHeadsetConnected(vadAm);
-                        musicOnSpeaker = vadAm.isMusicActive()
-                            && !headsetNow
-                            && !AlarmStore.isRidingModeActive(this);
+                        musicOnSpeaker = vadAm.isMusicActive() && !headsetNow;
                     }
                     loopCount++;
 
@@ -1061,6 +1070,7 @@ public class BackgroundListenService extends Service {
                         voskRec = null;
                         voskNeedsRebuild = false;
                         voskFeeding = false;
+                        voskFeedChunks = 0;
                         postWakeWaitingTail = false;
                         utterancePcm.clear();
                     }
@@ -1131,13 +1141,20 @@ public class BackgroundListenService extends Service {
 
                     // Primary Offline Vosk Mode (zero ding-dong chimes, zero missed syllables)
                     if (voskRec != null) {
+                        if (musicOnSpeaker && !voskFeeding) {
+                            musicFloorHpRms = 0.94 * musicFloorHpRms + 0.06 * Math.min(hpRms, 1350.0);
+                        }
                         boolean speechFrame = musicOnSpeaker
-                            ? (hpRms >= 550.0 && hpRatio >= 0.10)
+                            ? (hpRms >= Math.max(950.0, musicFloorHpRms * 1.35)
+                                && hpRatio >= 0.12
+                                && zcr >= VAD_ZCR_MIN
+                                && zcr <= VAD_ZCR_MAX)
                             : (rawRms >= 95.0 || hpRms >= 60.0);
 
                         if (speechFrame && !voskFeeding) {
                             utterancePcm.clear();
                             postWakeSpeechChunks = 0;
+                            voskFeedChunks = 0;
                             // Flush prior ring-buffer frames (excluding current frame) so word start isn't clipped
                             int startIdx = (ringHead - ringCount + PRE_ROLL_CHUNKS) % PRE_ROLL_CHUNKS;
                             for (int c = 0; c < ringCount - 1; c++) {
@@ -1150,14 +1167,15 @@ public class BackgroundListenService extends Service {
                                 }
                             }
                             voskFeeding = true;
-                            voskHangoverChunks = 18; // 900ms hangover after speech drops
+                            voskHangoverChunks = musicOnSpeaker ? 12 : 18;
                         } else if (speechFrame) {
-                            voskHangoverChunks = 18;
+                            voskHangoverChunks = musicOnSpeaker ? 12 : 18;
                         } else if (voskFeeding) {
                             voskHangoverChunks--;
                         }
 
                         if (voskFeeding) {
+                            voskFeedChunks++;
                             if (utterancePcm.size() < MAX_UTTERANCE_CHUNKS) {
                                 utterancePcm.add(feedPcm);
                             }
@@ -1169,7 +1187,7 @@ public class BackgroundListenService extends Service {
 
                             if (!heardList.isEmpty()) {
                                 String topHeard = heardList.get(0);
-                                if (isFinal) {
+                                if (isFinal && !musicOnSpeaker) {
                                     lastVoskHeardDebug = topHeard;
                                     updateNotificationStatus();
                                 }
@@ -1181,6 +1199,7 @@ public class BackgroundListenService extends Service {
                                         if (mainHandler != null) mainHandler.post(this::stopTts);
                                         voskRec.reset();
                                         voskFeeding = false;
+                                        voskFeedChunks = 0;
                                         postWakeWaitingTail = false;
                                         utterancePcm.clear();
                                         continue;
@@ -1201,8 +1220,10 @@ public class BackgroundListenService extends Service {
 
                                 String matchedCandidate = null;
                                 String matchedTail = null;
-                                for (String cand : heardList) {
-                                    String t = extractWakeTailForVosk(cand);
+                                int maxCand = musicOnSpeaker ? 1 : heardList.size();
+                                for (int ci = 0; ci < maxCand; ci++) {
+                                    String cand = heardList.get(ci);
+                                    String t = extractWakeTailForVosk(cand, musicOnSpeaker);
                                     if (t != null) {
                                         matchedCandidate = cand;
                                         matchedTail = t;
@@ -1216,6 +1237,7 @@ public class BackgroundListenService extends Service {
                                         if (mainHandler != null) mainHandler.post(this::stopTts);
                                         voskRec.reset();
                                         voskFeeding = false;
+                                        voskFeedChunks = 0;
                                         postWakeWaitingTail = false;
                                         utterancePcm.clear();
                                         continue;
@@ -1226,6 +1248,13 @@ public class BackgroundListenService extends Service {
                                         postWakeChunks = 0;
                                         postWakeQuietChunks = 0;
                                         postWakeSpeechChunks = 0;
+                                    }
+                                    if (musicOnSpeaker) {
+                                        // On loudspeaker music, break fast so requestTransientDuckFocus() quiets the song immediately!
+                                        voskWakeMatched = true;
+                                        voskWakeCmd = pendingWakeTail.length() >= 3 ? pendingWakeTail : "";
+                                        vadRunning = false;
+                                        break;
                                     }
                                 }
                             }
@@ -1247,15 +1276,21 @@ public class BackgroundListenService extends Service {
                                 }
                             }
 
-                            if (voskHangoverChunks <= 0) {
+                            // During loudspeaker music, cap feed window at ~2.75s so song lyrics never poison the beam
+                            boolean musicWindowExpired = musicOnSpeaker && !postWakeWaitingTail && voskFeedChunks >= 55;
+                            if (voskHangoverChunks <= 0 || musicWindowExpired) {
                                 // Flush final Kaldi lattice before resetting — short single words often only appear here!
                                 try {
                                     List<String> finalList = parseVoskHeardTexts(voskRec.getFinalResult(), true);
                                     if (!finalList.isEmpty()) {
-                                        lastVoskHeardDebug = finalList.get(0);
-                                        updateNotificationStatus();
-                                        for (String finalCand : finalList) {
-                                            String finalTail = extractWakeTailForVosk(finalCand);
+                                        if (!musicOnSpeaker) {
+                                            lastVoskHeardDebug = finalList.get(0);
+                                            updateNotificationStatus();
+                                        }
+                                        int maxFin = musicOnSpeaker ? 1 : finalList.size();
+                                        for (int fi = 0; fi < maxFin; fi++) {
+                                            String finalCand = finalList.get(fi);
+                                            String finalTail = extractWakeTailForVosk(finalCand, musicOnSpeaker);
                                             if (finalTail != null) {
                                                 lastVoskHeardDebug = finalCand;
                                                 updateNotificationStatus();
@@ -1276,6 +1311,7 @@ public class BackgroundListenService extends Service {
                                 }
                                 voskRec.reset();
                                 voskFeeding = false;
+                                voskFeedChunks = 0;
                                 utterancePcm.clear();
                             }
                         }
@@ -1338,7 +1374,9 @@ public class BackgroundListenService extends Service {
                 if (voskWakeMatched) {
                     final String wakeCmdFinal = voskWakeCmd;
                     final boolean wasBargeIn = voskWasBargeIn;
+                    final boolean wasMusicOnSpeaker = musicOnSpeaker;
                     final boolean hasAudioPayload = !wasBargeIn
+                        && !wasMusicOnSpeaker
                         && (!wakeCmdFinal.isEmpty() || postWakeSpeechChunks >= 5)
                         && utterancePcm.size() >= 10;
                     final String wavB64Final = hasAudioPayload
@@ -1351,6 +1389,14 @@ public class BackgroundListenService extends Service {
                             stopTts();
                             isExecutingCommand = true;
                             mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 160L);
+                        } else if (wasMusicOnSpeaker) {
+                            // Only run unambiguous local media/app commands fast; otherwise duck YouTube first & use Google SpeechRecognizer!
+                            isExecutingCommand = true;
+                            if (!wakeCmdFinal.isEmpty()
+                                    && (tryLocalFastMediaControl(wakeCmdFinal) || tryLocalFastAppLaunch(wakeCmdFinal))) {
+                                return;
+                            }
+                            onWakeDetected("");
                         } else if (wavB64Final != null && !wavB64Final.isEmpty()) {
                             onWakeWithAudio(wavB64Final, wakeCmdFinal);
                         } else {
@@ -1856,7 +1902,8 @@ public class BackgroundListenService extends Service {
             return;
         }
 
-        // Boss only said "Hey Ultron" — play cached neural "Haan Boss?" then open Google SpeechRecognizer
+        // Duck loudspeaker music immediately before "Haan Boss?" and Google SpeechRecognizer
+        requestTransientDuckFocus();
         speakText("Haan Boss?");
         waitUntilTtsDoneAndRun(() -> {
             if (shouldListen && !isDestroyed && mainHandler != null) {
