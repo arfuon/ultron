@@ -964,6 +964,7 @@ public class BackgroundListenService extends Service {
             Recognizer voskRec = null;
             boolean voskWakeMatched = false;
             boolean voskWasBargeIn = false;
+            boolean musicOnSpeaker = false;
             String voskWakeCmd = "";
             int postWakeSpeechChunks = 0;
             ArrayList<short[]> utterancePcm = new ArrayList<>();
@@ -1025,7 +1026,7 @@ public class BackgroundListenService extends Service {
                 recorder.startRecording();
                 int hotFrames = 0;
                 int loopCount = 0;
-                boolean musicOnSpeaker = false;
+                musicOnSpeaker = false;
                 boolean headsetNow = false;
                 double prevSample = 0.0;
                 double prevHp = 0.0;
