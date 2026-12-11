@@ -39,6 +39,7 @@ import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -48,8 +49,10 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -75,6 +78,7 @@ public class BackgroundListenService extends Service {
     public static final String EXTRA_BG_COMMAND = "ultron_bg_voice_command";
     public static final String EXTRA_VOICE_GENDER = "voiceGender";
     public static final String EXTRA_SPEECH_LANG = "speechLang";
+    public static final String EXTRA_WAKE_WORD = "wakeWord";
 
     private static final String CHANNEL_ID = "ultron_bg_listen_channel";
     private static final String ACTION_CHANNEL_ID = "ultron_bg_action_channel";
@@ -145,6 +149,10 @@ public class BackgroundListenService extends Service {
     private Thread vadThread;
     private long lastWakeAtMs = 0L;
     private volatile String voiceGender = "male";
+    private volatile String wakeWord = "Ultron";
+    private volatile Set<String> voskVocab = null;
+    private volatile boolean voskUsesStrictGrammar = false;
+    private volatile boolean voskNeedsRebuild = false;
     private String speechLang = "en-IN";
 
     @Override
@@ -156,6 +164,7 @@ public class BackgroundListenService extends Service {
         ttsExecutor = Executors.newSingleThreadExecutor();
         modelLoaderExecutor = Executors.newSingleThreadExecutor();
         voiceGender = AlarmStore.getBgVoiceGender(this);
+        wakeWord = AlarmStore.getWakeWord(this);
         ensureNotificationChannels();
         ensureVoskModelAsync();
         precacheWakeAckAsync();
@@ -314,8 +323,18 @@ public class BackgroundListenService extends Service {
             }
             String l = intent.getStringExtra(EXTRA_SPEECH_LANG);
             if (l != null && !l.isEmpty()) speechLang = l;
+            String w = intent.getStringExtra(EXTRA_WAKE_WORD);
+            if (w != null && !w.trim().isEmpty()) {
+                String normalizedW = AlarmStore.normalizeWakeWord(w);
+                if (!normalizedW.equalsIgnoreCase(wakeWord)) {
+                    wakeWord = normalizedW;
+                    voskNeedsRebuild = true;
+                }
+                AlarmStore.setWakeWord(this, wakeWord);
+            }
         } else {
             voiceGender = AlarmStore.getBgVoiceGender(this);
+            wakeWord = AlarmStore.getWakeWord(this);
         }
 
         ensureForegroundStarted();
@@ -325,6 +344,18 @@ public class BackgroundListenService extends Service {
         scheduleNextVadMonitor(350L);
         updateNotificationStatus();
         return START_STICKY;
+    }
+
+    public static void updateWakeWord(String word) {
+        BackgroundListenService svc = activeInstance;
+        if (svc == null || svc.isDestroyed) return;
+        String safe = AlarmStore.normalizeWakeWord(word);
+        if (!safe.equalsIgnoreCase(svc.wakeWord)) {
+            svc.wakeWord = safe;
+            svc.voskNeedsRebuild = true;
+            svc.lastVoskHeardDebug = "";
+            svc.updateNotificationStatus();
+        }
     }
 
     public static void updateVoiceGender(String gender) {
@@ -565,11 +596,13 @@ public class BackgroundListenService extends Service {
                     }
                 }
                 if (marker.exists() && marker.length() >= 100_000L && !isDestroyed) {
+                    voskVocab = loadVoskVocab(modelDir);
                     Model loaded = new Model(modelDir.getAbsolutePath());
                     if (isDestroyed) {
                         loaded.close();
                     } else {
                         voskModel = loaded;
+                        voskNeedsRebuild = true;
                         lastVoskError = "";
                     }
                 } else {
@@ -686,15 +719,101 @@ public class BackgroundListenService extends Service {
         }
     }
 
-    private static String parseVoskHeardText(String voskJson, boolean isFinal) {
-        if (voskJson == null || voskJson.trim().isEmpty()) return "";
+    private static Set<String> loadVoskVocab(File modelDir) {
+        Set<String> words = new HashSet<>();
+        File wordsFile = new File(modelDir, "graph/words.txt");
+        if (!wordsFile.exists()) {
+            wordsFile = new File(modelDir, "words.txt");
+        }
+        if (!wordsFile.exists() || !wordsFile.isFile()) return words;
+        try (BufferedReader br = new BufferedReader(new FileReader(wordsFile))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                int sp = line.indexOf(' ');
+                if (sp <= 0) continue;
+                String w = line.substring(0, sp).trim().toLowerCase(Locale.ROOT);
+                if (!w.isEmpty() && !w.startsWith("<") && !w.startsWith("#")) {
+                    words.add(w);
+                }
+            }
+        } catch (Exception vocabErr) {}
+        return words;
+    }
+
+    private Recognizer buildVoskRecognizerForWakeWord(Model model) {
+        String core = AlarmStore.normalizeWakeWord(wakeWord).toLowerCase(Locale.ROOT);
+        String[] tokens = core.replaceAll("[^a-z\\s]", " ").trim().split("\\s+");
+        Set<String> vocab = voskVocab;
+        boolean allTokensInVocab = vocab != null && !vocab.isEmpty() && tokens.length > 0 && !tokens[0].isEmpty();
+        if (allTokensInVocab) {
+            for (String tok : tokens) {
+                if (tok.isEmpty() || !vocab.contains(tok)) {
+                    allTokensInVocab = false;
+                    break;
+                }
+            }
+        }
+
+        if (allTokensInVocab) {
+            try {
+                String phrase = String.join(" ", tokens);
+                JSONArray grammar = new JSONArray();
+                grammar.put(phrase);
+                String[] prefixes = { "hey", "ok", "okay", "hi", "hello" };
+                for (String p : prefixes) {
+                    if (vocab.contains(p)) {
+                        grammar.put(p + " " + phrase);
+                    }
+                }
+                if (vocab.contains("stop")) grammar.put("stop");
+                if (vocab.contains("wait")) grammar.put("wait");
+                grammar.put("[unk]");
+                Recognizer rec = new Recognizer(model, (float) SAMPLE_RATE, grammar.toString());
+                rec.setMaxAlternatives(3);
+                voskUsesStrictGrammar = true;
+                updateNotificationStatus();
+                return rec;
+            } catch (Exception grammarErr) {}
+        }
+
+        try {
+            Recognizer rec = new Recognizer(model, (float) SAMPLE_RATE);
+            rec.setMaxAlternatives(4);
+            voskUsesStrictGrammar = false;
+            updateNotificationStatus();
+            return rec;
+        } catch (Exception openErr) {
+            return null;
+        }
+    }
+
+    private static List<String> parseVoskHeardTexts(String voskJson, boolean isFinal) {
+        List<String> out = new ArrayList<>();
+        if (voskJson == null || voskJson.trim().isEmpty()) return out;
         try {
             JSONObject obj = new JSONObject(voskJson);
-            String val = obj.optString(isFinal ? "text" : "partial", "").trim();
-            return val;
-        } catch (Exception ignored) {
-            return "";
-        }
+            if (!isFinal) {
+                String p = obj.optString("partial", "").replace("[unk]", " ").replaceAll("\\s+", " ").trim();
+                if (!p.isEmpty()) out.add(p);
+                return out;
+            }
+            JSONArray alts = obj.optJSONArray("alternatives");
+            if (alts != null) {
+                for (int i = 0; i < alts.length(); i++) {
+                    JSONObject item = alts.optJSONObject(i);
+                    if (item == null) continue;
+                    String t = item.optString("text", "").replace("[unk]", " ").replaceAll("\\s+", " ").trim();
+                    if (!t.isEmpty() && !out.contains(t)) {
+                        out.add(t);
+                    }
+                }
+            }
+            String single = obj.optString("text", "").replace("[unk]", " ").replaceAll("\\s+", " ").trim();
+            if (!single.isEmpty() && !out.contains(single)) {
+                out.add(0, single);
+            }
+        } catch (Exception parseErr) {}
+        return out;
     }
 
     private static boolean isWakePrefixTokenForVosk(String clean) {
@@ -706,12 +825,17 @@ public class BackgroundListenService extends Service {
         return isWakePrefixToken(prevClean);
     }
 
-    private static String extractWakeTailForVosk(String heard) {
+    private String extractWakeTailForVosk(String heard) {
         String tail = extractWakeTail(heard);
         if (tail != null) return tail;
         if (heard == null) return null;
         String trimmed = heard.trim();
         if (trimmed.isEmpty()) return null;
+
+        String coreWake = AlarmStore.normalizeWakeWord(wakeWord).toLowerCase(Locale.ROOT);
+        if (!"ultron".equals(coreWake)) {
+            return extractCustomWakeTail(trimmed, coreWake, true);
+        }
 
         String[] rawTokens = trimmed.split("\\s+");
         for (int i = 0; i < rawTokens.length; i++) {
@@ -932,12 +1056,18 @@ public class BackgroundListenService extends Service {
                     }
                     loopCount++;
 
+                    if (voskNeedsRebuild && voskRec != null) {
+                        try { voskRec.close(); } catch (Exception closeErr) {}
+                        voskRec = null;
+                        voskNeedsRebuild = false;
+                        voskFeeding = false;
+                        postWakeWaitingTail = false;
+                        utterancePcm.clear();
+                    }
+
                     if (voskRec == null && voskModel != null) {
-                        try {
-                            voskRec = new Recognizer(voskModel, (float) SAMPLE_RATE);
-                        } catch (Exception ignored) {
-                            voskRec = null;
-                        }
+                        voskRec = buildVoskRecognizerForWakeWord(voskModel);
+                        voskNeedsRebuild = false;
                     }
 
                     int read = recorder.read(pcm, 0, pcm.length);
@@ -1032,20 +1162,21 @@ public class BackgroundListenService extends Service {
                                 utterancePcm.add(feedPcm);
                             }
                             boolean isFinal = voskRec.acceptWaveForm(feedPcm, read);
-                            String heard = parseVoskHeardText(
+                            List<String> heardList = parseVoskHeardTexts(
                                 isFinal ? voskRec.getResult() : voskRec.getPartialResult(),
                                 isFinal
                             );
 
-                            if (!heard.isEmpty()) {
+                            if (!heardList.isEmpty()) {
+                                String topHeard = heardList.get(0);
                                 if (isFinal) {
-                                    lastVoskHeardDebug = heard;
+                                    lastVoskHeardDebug = topHeard;
                                     updateNotificationStatus();
                                 }
                                 // Check headset TTS barge-in ("stop" / "ruko" / "bas") while ULTRON talks
                                 if (allowBargeInDuringTts && headsetNow && isUltronSpeaking()) {
-                                    String cleanH = heard.toLowerCase(Locale.ROOT).trim();
-                                    if (SILENT_INTERRUPT_PATTERN.matcher(heard).matches()
+                                    String cleanH = topHeard.toLowerCase(Locale.ROOT).trim();
+                                    if (SILENT_INTERRUPT_PATTERN.matcher(topHeard).matches()
                                             && !(cleanH.length() <= 5 && lastSpokenLower.contains(cleanH))) {
                                         if (mainHandler != null) mainHandler.post(this::stopTts);
                                         voskRec.reset();
@@ -1054,7 +1185,7 @@ public class BackgroundListenService extends Service {
                                         utterancePcm.clear();
                                         continue;
                                     }
-                                    Matcher bm = BARGE_IN_RESUME_PATTERN.matcher(heard);
+                                    Matcher bm = BARGE_IN_RESUME_PATTERN.matcher(topHeard);
                                     if (bm.matches()) {
                                         String bTail = bm.group(1) != null ? bm.group(1).trim() : "";
                                         if (!(bTail.isEmpty() && cleanH.length() <= 6 && lastSpokenLower.contains(cleanH))) {
@@ -1068,9 +1199,18 @@ public class BackgroundListenService extends Service {
                                     }
                                 }
 
-                                String matchedTail = extractWakeTailForVosk(heard);
+                                String matchedCandidate = null;
+                                String matchedTail = null;
+                                for (String cand : heardList) {
+                                    String t = extractWakeTailForVosk(cand);
+                                    if (t != null) {
+                                        matchedCandidate = cand;
+                                        matchedTail = t;
+                                        break;
+                                    }
+                                }
                                 if (matchedTail != null) {
-                                    lastVoskHeardDebug = heard;
+                                    lastVoskHeardDebug = matchedCandidate;
                                     updateNotificationStatus();
                                     if (!matchedTail.isEmpty() && SILENT_INTERRUPT_PATTERN.matcher(matchedTail).matches()) {
                                         if (mainHandler != null) mainHandler.post(this::stopTts);
@@ -1108,21 +1248,26 @@ public class BackgroundListenService extends Service {
                             }
 
                             if (voskHangoverChunks <= 0) {
-                                // Flush final Kaldi lattice before resetting — short single words ("Ultron") often only appear here!
+                                // Flush final Kaldi lattice before resetting — short single words often only appear here!
                                 try {
-                                    String finalHeard = parseVoskHeardText(voskRec.getFinalResult(), true);
-                                    if (!finalHeard.isEmpty()) {
-                                        lastVoskHeardDebug = finalHeard;
+                                    List<String> finalList = parseVoskHeardTexts(voskRec.getFinalResult(), true);
+                                    if (!finalList.isEmpty()) {
+                                        lastVoskHeardDebug = finalList.get(0);
                                         updateNotificationStatus();
-                                        String finalTail = extractWakeTailForVosk(finalHeard);
-                                        if (finalTail != null) {
-                                            voskWakeMatched = true;
-                                            voskWakeCmd = finalTail.length() >= 3 ? finalTail : "";
-                                            vadRunning = false;
-                                            break;
+                                        for (String finalCand : finalList) {
+                                            String finalTail = extractWakeTailForVosk(finalCand);
+                                            if (finalTail != null) {
+                                                lastVoskHeardDebug = finalCand;
+                                                updateNotificationStatus();
+                                                voskWakeMatched = true;
+                                                voskWakeCmd = finalTail.length() >= 3 ? finalTail : "";
+                                                vadRunning = false;
+                                                break;
+                                            }
                                         }
+                                        if (voskWakeMatched) break;
                                     }
-                                } catch (Exception ignored) {}
+                                } catch (Exception finalErr) {}
                                 if (postWakeWaitingTail) {
                                     voskWakeMatched = true;
                                     voskWakeCmd = pendingWakeTail.length() >= 3 ? pendingWakeTail : "";
@@ -1329,7 +1474,7 @@ public class BackgroundListenService extends Service {
                             return;
                         }
                         directRetryCount = 0;
-                        speakText("Awaaz clear nahi aayi Boss, dobara Hey Ultron boliyega.");
+                        speakText("Awaaz clear nahi aayi Boss, dobara Hey " + wakeWord + " boliyega.");
                         isExecutingCommand = false;
                         scheduleNextVadMonitor(3500L);
                         return;
@@ -1478,10 +1623,108 @@ public class BackgroundListenService extends Service {
         return false;
     }
 
-    private static String extractWakeTail(String rawCandidate) {
+    private static String consonantSkeleton(String word) {
+        return word.toLowerCase(Locale.ROOT).replaceAll("[^a-z]", "").replaceAll("[aeiouyhw]", "");
+    }
+
+    private static boolean isCustomSingleTokenMatch(String clean, String target, boolean hasPrefix, boolean looseForVosk) {
+        if (clean == null || clean.isEmpty() || target == null || target.isEmpty()) return false;
+        if (clean.equals(target)) return true;
+        if (target.length() <= 3) {
+            return hasPrefix && editDistance(clean, target) <= 1;
+        }
+        int maxDist = (hasPrefix && clean.length() >= 5) ? 2 : (looseForVosk && target.length() >= 5 ? 2 : 1);
+        if (editDistance(clean, target) <= maxDist) return true;
+        if (Math.abs(clean.length() - target.length()) <= 2) {
+            String skA = consonantSkeleton(clean);
+            String skB = consonantSkeleton(target);
+            if (skA.length() >= 3 && skA.equals(skB)) return true;
+        }
+        return false;
+    }
+
+    private static String extractCustomWakeTail(String rawCandidate, String coreWake, boolean forVosk) {
+        String[] wakeTokens = coreWake.toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9\\u0900-\\u097f\\s]", " ")
+            .trim()
+            .split("\\s+");
+        if (wakeTokens.length == 0 || wakeTokens[0].isEmpty()) return null;
+
+        String[] rawTokens = rawCandidate.trim().split("\\s+");
+        StringBuilder mergedTargetSb = new StringBuilder();
+        for (String wt : wakeTokens) mergedTargetSb.append(wt);
+        String mergedTarget = mergedTargetSb.toString();
+
+        for (int i = 0; i < rawTokens.length; i++) {
+            String clean = rawTokens[i].toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9\\u0900-\\u097f]", "");
+            if (clean.isEmpty()) continue;
+            String prevClean = i > 0
+                ? rawTokens[i - 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9\\u0900-\\u097f]", "")
+                : "";
+            boolean hasPrefix = forVosk ? isWakePrefixTokenForVosk(prevClean) : isWakePrefixToken(prevClean);
+
+            if (wakeTokens.length == 1) {
+                String target = wakeTokens[0];
+                if (isCustomSingleTokenMatch(clean, target, hasPrefix, forVosk)) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int k = i + 1; k < rawTokens.length; k++) {
+                        if (sb.length() > 0) sb.append(' ');
+                        sb.append(rawTokens[k]);
+                    }
+                    return sb.toString().replaceAll("^[,:.!?\\s]+", "").trim();
+                }
+                if (i + 1 < rawTokens.length && target.length() >= 4) {
+                    String nextClean = rawTokens[i + 1].toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9\\u0900-\\u097f]", "");
+                    if ((clean + nextClean).equals(target) || (forVosk && editDistance(clean + nextClean, target) <= 1)) {
+                        StringBuilder sb = new StringBuilder();
+                        for (int k = i + 2; k < rawTokens.length; k++) {
+                            if (sb.length() > 0) sb.append(' ');
+                            sb.append(rawTokens[k]);
+                        }
+                        return sb.toString().replaceAll("^[,:.!?\\s]+", "").trim();
+                    }
+                }
+            } else {
+                if (i + wakeTokens.length <= rawTokens.length) {
+                    boolean allMatch = true;
+                    for (int wIdx = 0; wIdx < wakeTokens.length; wIdx++) {
+                        String tok = rawTokens[i + wIdx].toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9\\u0900-\\u097f]", "");
+                        if (!isCustomSingleTokenMatch(tok, wakeTokens[wIdx], wIdx == 0 && hasPrefix, forVosk)) {
+                            allMatch = false;
+                            break;
+                        }
+                    }
+                    if (allMatch) {
+                        StringBuilder sb = new StringBuilder();
+                        for (int k = i + wakeTokens.length; k < rawTokens.length; k++) {
+                            if (sb.length() > 0) sb.append(' ');
+                            sb.append(rawTokens[k]);
+                        }
+                        return sb.toString().replaceAll("^[,:.!?\\s]+", "").trim();
+                    }
+                }
+                if (clean.equals(mergedTarget)) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int k = i + 1; k < rawTokens.length; k++) {
+                        if (sb.length() > 0) sb.append(' ');
+                        sb.append(rawTokens[k]);
+                    }
+                    return sb.toString().replaceAll("^[,:.!?\\s]+", "").trim();
+                }
+            }
+        }
+        return null;
+    }
+
+    private String extractWakeTail(String rawCandidate) {
         if (rawCandidate == null) return null;
         String trimmed = rawCandidate.trim();
         if (trimmed.isEmpty()) return null;
+
+        String coreWake = AlarmStore.normalizeWakeWord(wakeWord).toLowerCase(Locale.ROOT);
+        if (!"ultron".equals(coreWake)) {
+            return extractCustomWakeTail(trimmed, coreWake, false);
+        }
 
         Matcher m = WAKE_PATTERN.matcher(trimmed);
         if (m.matches()) {
@@ -1730,6 +1973,7 @@ public class BackgroundListenService extends Service {
             JSONObject payload = new JSONObject();
             payload.put("text", text);
             payload.put("voiceGender", "female".equalsIgnoreCase(gender) ? "female" : "male");
+            payload.put("pg13Mode", AlarmStore.isPg13Enabled(this));
             if (ttsText != null && !ttsText.trim().isEmpty()) {
                 payload.put("ttsText", ttsText.trim());
             }
@@ -1948,6 +2192,10 @@ public class BackgroundListenService extends Service {
 
     private boolean tryLocalFastAppLaunch(String rawCmd) {
         String lower = rawCmd.toLowerCase(Locale.ROOT).trim();
+        if (AlarmStore.isPg13Enabled(this)
+                && lower.matches(".*\\b(porn|xxx|nsfw|hentai|onlyfans|xvideos|xnxx|pornhub|nude|18\\+)\\b.*")) {
+            return false;
+        }
         if (!lower.matches(".*\\b(open|khol|kholo|kholke|launch|start)\\b.*")) {
             return false;
         }
@@ -2195,6 +2443,8 @@ public class BackgroundListenService extends Service {
                     payload.put("audioMimeType", "audio/wav");
                 }
                 payload.put("voiceGender", voiceGender);
+                payload.put("wakeWord", wakeWord);
+                payload.put("pg13Mode", AlarmStore.isPg13Enabled(this));
                 payload.put("timeZone", TimeZone.getDefault().getID());
                 payload.put("ridingMode", AlarmStore.isRidingModeActive(this));
 
@@ -2454,17 +2704,19 @@ public class BackgroundListenService extends Service {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
+        String wakeHint = "Hey " + wakeWord;
+        String engineTag = voskUsesStrictGrammar ? " [Grammar]" : " [N-Best]";
         String statusSub = pausedForUiMic
             ? "Paused while In-App Mic is active"
             : (voskModel != null
-                ? ("Offline Wake Ready" + (lastVoskHeardDebug != null && !lastVoskHeardDebug.isEmpty()
+                ? ("Offline Wake Ready" + engineTag + (lastVoskHeardDebug != null && !lastVoskHeardDebug.isEmpty()
                     ? " (Heard: \"" + lastVoskHeardDebug + "\")"
-                    : " — Say \"Hey Ultron\""))
+                    : " — Say \"" + wakeHint + "\""))
                 : (voskLoading
                     ? "Loading offline wake engine..."
                     : (!lastVoskError.isEmpty()
-                        ? "Fallback VAD (" + lastVoskError + ") — Say \"Hey Ultron\""
-                        : "Say \"Hey Ultron\" or tap Speak Command")));
+                        ? "Fallback VAD (" + lastVoskError + ") — Say \"" + wakeHint + "\""
+                        : "Say \"" + wakeHint + "\" or tap Speak Command")));
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)

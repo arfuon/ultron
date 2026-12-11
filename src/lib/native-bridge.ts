@@ -52,6 +52,8 @@ interface UltronAlarmPlugin {
       voiceGender: VoiceGender;
     }>;
     voiceGender?: VoiceGender;
+    pg13Enabled?: boolean;
+    wakeWord?: string;
   }): Promise<{ synced: number }>;
   testIncomingCall(options?: {
     title?: string;
@@ -90,6 +92,7 @@ interface UltronAlarmPlugin {
   startBackgroundListen(options?: {
     voiceGender?: VoiceGender;
     speechLang?: string;
+    wakeWord?: string;
   }): Promise<{ active: boolean; error?: string }>;
   stopBackgroundListen(): Promise<{ active: boolean }>;
   pauseBackgroundListen?: () => Promise<{ paused: boolean }>;
@@ -103,6 +106,7 @@ interface UltronAlarmPlugin {
     enabled: boolean;
     voiceGender?: VoiceGender;
     speechLang?: string;
+    wakeWord?: string;
   }) => Promise<NativeRidingStatus>;
   getRidingModeStatus?: () => Promise<NativeRidingStatus>;
   requestRidingPermissions?: () => Promise<NativeRidingStatus>;
@@ -156,14 +160,21 @@ function buildNativeAlarmPayload(
 export async function syncRemindersToNativeAndroid(
   reminders: ReminderItem[],
   enabled: boolean,
-  voiceGender: VoiceGender
+  voiceGender: VoiceGender,
+  pg13Enabled?: boolean,
+  wakeWord?: string
 ): Promise<number> {
   const plugin = getUltronAlarmPlugin();
   if (!plugin) return 0;
 
   try {
     if (!enabled) {
-      const res = await plugin.syncAllCallAlarms({ alarms: [], voiceGender });
+      const res = await plugin.syncAllCallAlarms({
+        alarms: [],
+        voiceGender,
+        ...(typeof pg13Enabled === "boolean" ? { pg13Enabled } : {}),
+        ...(wakeWord ? { wakeWord } : {}),
+      });
       return res.synced || 0;
     }
 
@@ -173,7 +184,12 @@ export async function syncRemindersToNativeAndroid(
       .map((r) => buildNativeAlarmPayload(r, voiceGender))
       .filter((a) => !Number.isNaN(a.triggerAtMs) && a.triggerAtMs > now - 10_000);
 
-    const res = await plugin.syncAllCallAlarms({ alarms: upcoming, voiceGender });
+    const res = await plugin.syncAllCallAlarms({
+      alarms: upcoming,
+      voiceGender,
+      ...(typeof pg13Enabled === "boolean" ? { pg13Enabled } : {}),
+      ...(wakeWord ? { wakeWord } : {}),
+    });
     return res.synced || 0;
   } catch {
     return 0;
@@ -229,14 +245,19 @@ export async function openExternalFileUrl(relativePath: string): Promise<boolean
 
 export async function startNativeBackgroundListen(
   voiceGender: VoiceGender,
-  speechLang = "en-IN"
+  speechLang = "en-IN",
+  wakeWord?: string
 ): Promise<{ active: boolean; error?: string }> {
   const plugin = getUltronAlarmPlugin();
   if (!plugin || !plugin.startBackgroundListen) {
     return { active: false, error: "Only available in Android APK." };
   }
   try {
-    return await plugin.startBackgroundListen({ voiceGender, speechLang });
+    return await plugin.startBackgroundListen({
+      voiceGender,
+      speechLang,
+      ...(wakeWord ? { wakeWord } : {}),
+    });
   } catch (err) {
     return {
       active: false,
@@ -356,12 +377,18 @@ export async function hasNativeOverlayPermission(): Promise<boolean> {
 export async function setNativeRidingMode(
   enabled: boolean,
   voiceGender: VoiceGender = "male",
-  speechLang = "en-IN"
+  speechLang = "en-IN",
+  wakeWord?: string
 ): Promise<NativeRidingStatus | null> {
   const plugin = getUltronAlarmPlugin();
   if (!plugin || !plugin.setRidingMode) return null;
   try {
-    return await plugin.setRidingMode({ enabled, voiceGender, speechLang });
+    return await plugin.setRidingMode({
+      enabled,
+      voiceGender,
+      speechLang,
+      ...(wakeWord ? { wakeWord } : {}),
+    });
   } catch {
     return null;
   }

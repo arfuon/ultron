@@ -1,3 +1,4 @@
+import { isExplicitMediaTitle, isExplicitOrAdultQuery } from "./pg13";
 import type {
   CalendarEventItem,
   SearchConsoleDailyPoint,
@@ -486,7 +487,8 @@ export interface YouTubeUserMusicContext {
 }
 
 export async function fetchYouTubeUserMusicContext(
-  accessToken: string
+  accessToken: string,
+  pg13 = true
 ): Promise<YouTubeUserMusicContext> {
   try {
     const plUrl = new URL("https://www.googleapis.com/youtube/v3/playlists");
@@ -570,6 +572,7 @@ export async function fetchYouTubeUserMusicContext(
           if (durationSec > 0 && durationSec < 90) continue;
           const isMusic = item.snippet.categoryId === "10";
           if (!isMusic) continue;
+          if (pg13 && isExplicitMediaTitle(item.snippet.title)) continue;
           likedTracks.push({
             videoId: item.id,
             title: item.snippet.title,
@@ -669,15 +672,18 @@ export async function fetchFirstVideoInPlaylist(
 
 export async function searchYouTubePlayableTrack(
   accessToken: string,
-  query: string
+  query: string,
+  pg13 = true
 ): Promise<{ videoId: string; title: string } | null> {
   try {
     const clean = query.trim();
     if (!clean) return null;
+    if (pg13 && isExplicitOrAdultQuery(clean)) return null;
     const url = new URL("https://www.googleapis.com/youtube/v3/search");
     url.searchParams.set("part", "snippet");
     url.searchParams.set("type", "video");
-    url.searchParams.set("maxResults", "1");
+    url.searchParams.set("safeSearch", pg13 ? "strict" : "moderate");
+    url.searchParams.set("maxResults", pg13 ? "4" : "1");
     url.searchParams.set("q", clean);
 
     const resp = await fetch(url.toString(), {
@@ -691,7 +697,12 @@ export async function searchYouTubePlayableTrack(
         snippet?: { title?: string };
       }>;
     };
-    const top = data.items?.[0];
+    const candidates = (data.items || []).filter((it) => Boolean(it?.id?.videoId));
+    const top = pg13
+      ? candidates.find(
+          (it) => !isExplicitMediaTitle(it.snippet?.title || "")
+        ) || null
+      : candidates[0];
     if (!top?.id?.videoId) return null;
     return {
       videoId: top.id.videoId,

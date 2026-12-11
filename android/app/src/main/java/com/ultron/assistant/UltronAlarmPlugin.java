@@ -86,6 +86,15 @@ public class UltronAlarmPlugin extends Plugin {
             AlarmStore.setBgVoiceGender(ctx, gender);
             BackgroundListenService.updateVoiceGender(gender);
         }
+        Boolean pg13Opt = call.getBoolean("pg13Enabled", null);
+        if (pg13Opt != null) {
+            AlarmStore.setPg13Enabled(ctx, pg13Opt);
+        }
+        String wakeWord = call.getString("wakeWord", null);
+        if (wakeWord != null && !wakeWord.trim().isEmpty()) {
+            AlarmStore.setWakeWord(ctx, wakeWord);
+            BackgroundListenService.updateWakeWord(wakeWord);
+        }
         JSArray incoming = call.getArray("alarms");
         List<JSONObject> oldAlarms = AlarmStore.getAlarms(ctx);
         Set<String> keepIds = new HashSet<>();
@@ -439,11 +448,14 @@ public class UltronAlarmPlugin extends Plugin {
 
         String gender = call.getString("voiceGender", AlarmStore.getBgVoiceGender(ctx));
         String lang = call.getString("speechLang", "en-IN");
+        String wakeWord = call.getString("wakeWord", AlarmStore.getWakeWord(ctx));
         AlarmStore.setBgVoiceGender(ctx, gender);
+        AlarmStore.setWakeWord(ctx, wakeWord);
         Intent serviceIntent = new Intent(ctx, BackgroundListenService.class);
         serviceIntent.setAction(BackgroundListenService.ACTION_START_LISTEN);
         serviceIntent.putExtra(BackgroundListenService.EXTRA_VOICE_GENDER, gender);
         serviceIntent.putExtra(BackgroundListenService.EXTRA_SPEECH_LANG, lang);
+        serviceIntent.putExtra(BackgroundListenService.EXTRA_WAKE_WORD, wakeWord);
         ContextCompat.startForegroundService(ctx, serviceIntent);
         AlarmStore.setBgListenActive(ctx, true);
 
@@ -553,11 +565,14 @@ public class UltronAlarmPlugin extends Plugin {
                 == PackageManager.PERMISSION_GRANTED) {
             String gender = call.getString("voiceGender", AlarmStore.getBgVoiceGender(ctx));
             String lang = call.getString("speechLang", "en-IN");
+            String wakeWord = call.getString("wakeWord", AlarmStore.getWakeWord(ctx));
             AlarmStore.setBgVoiceGender(ctx, gender);
+            AlarmStore.setWakeWord(ctx, wakeWord);
             Intent serviceIntent = new Intent(ctx, BackgroundListenService.class);
             serviceIntent.setAction(BackgroundListenService.ACTION_START_LISTEN);
             serviceIntent.putExtra(BackgroundListenService.EXTRA_VOICE_GENDER, gender);
             serviceIntent.putExtra(BackgroundListenService.EXTRA_SPEECH_LANG, lang);
+            serviceIntent.putExtra(BackgroundListenService.EXTRA_WAKE_WORD, wakeWord);
             ContextCompat.startForegroundService(ctx, serviceIntent);
             AlarmStore.setBgListenActive(ctx, true);
         }

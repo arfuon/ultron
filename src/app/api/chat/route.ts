@@ -32,6 +32,12 @@ import {
 } from "@/lib/instagram-oauth";
 import { gatherLiveWebContext, needsLiveWebSearch } from "@/lib/live-web";
 import { DEFAULT_MUSIC_TASTE_SEEDS } from "@/lib/memory";
+import {
+  buildPg13Refusal,
+  isExplicitOrAdultQuery,
+  PG13_SYSTEM_RULE,
+  sanitizePg13Text,
+} from "@/lib/pg13";
 import type {
   ActiveWebSession,
   CalendarDraft,
@@ -1069,6 +1075,7 @@ async function resolveFromPersonalFeedOrHistory(params: {
   forceSkip?: boolean;
   ridingMode?: boolean;
   alreadyAskedForSong?: boolean;
+  pg13Mode?: boolean;
 }): Promise<InteractiveWebResolution> {
   const {
     userMessage,
@@ -1084,6 +1091,7 @@ async function resolveFromPersonalFeedOrHistory(params: {
     forceSkip = false,
     ridingMode = false,
     alreadyAskedForSong = false,
+    pg13Mode = true,
   } = params;
 
   const lowerMsg = userMessage.toLowerCase();
@@ -1121,7 +1129,7 @@ async function resolveFromPersonalFeedOrHistory(params: {
 
   const ytContext =
     googleAccessToken && !forceSkip && !wantsOnlyFeedPage
-      ? await fetchYouTubeUserMusicContext(googleAccessToken)
+      ? await fetchYouTubeUserMusicContext(googleAccessToken, pg13Mode)
       : { playlists: [], likedTracks: [], subscriptions: [] };
 
   const lastPlayedTitle = mediaHistory[0]?.title.trim().toLowerCase() || "";
@@ -1174,7 +1182,8 @@ async function resolveFromPersonalFeedOrHistory(params: {
       if (!resolvedVideoId && googleAccessToken) {
         const hit = await searchYouTubePlayableTrack(
           googleAccessToken,
-          pickedSeed.query
+          pickedSeed.query,
+          pg13Mode
         );
         if (hit) {
           resolvedVideoId = hit.videoId;
@@ -1471,7 +1480,7 @@ async function resolveFromPersonalFeedOrHistory(params: {
   );
   if (musicMem) {
     const trackHit = googleAccessToken
-      ? await searchYouTubePlayableTrack(googleAccessToken, musicMem.value)
+      ? await searchYouTubePlayableTrack(googleAccessToken, musicMem.value, pg13Mode)
       : null;
     const action: DeviceActionSpec = {
       actionType: "play_music",
@@ -1535,6 +1544,7 @@ async function resolveMusicPreferenceCommand(params: {
   devVerbKar: string;
   activeSite: string;
   nowIso: string;
+  pg13Mode?: boolean;
 }): Promise<InteractiveWebResolution> {
   const {
     userMessage,
@@ -1544,6 +1554,7 @@ async function resolveMusicPreferenceCommand(params: {
     devVerbKar,
     activeSite,
     nowIso,
+    pg13Mode = true,
   } = params;
 
   const lower = userMessage.toLowerCase();
@@ -1604,7 +1615,7 @@ async function resolveMusicPreferenceCommand(params: {
   if (extractedSubject.length >= 2) {
     const isFocus = /\b(change|set|sirf|only|focus|ab\s*se)\b/i.test(lower);
     const trackHit = googleAccessToken
-      ? await searchYouTubePlayableTrack(googleAccessToken, extractedSubject)
+      ? await searchYouTubePlayableTrack(googleAccessToken, extractedSubject, pg13Mode)
       : null;
     const mutation: MusicTasteMutation = {
       mode: isFocus ? "focus" : "add",
@@ -1670,6 +1681,7 @@ async function resolveInteractiveWebCommand(params: {
   wantsReminder: boolean;
   needsCalendarLookup: boolean;
   ridingMode?: boolean;
+  pg13Mode?: boolean;
   deviceActionPromise: Promise<DeviceActionSpec | null>;
 }): Promise<InteractiveWebResolution | null> {
   const {
@@ -1687,6 +1699,7 @@ async function resolveInteractiveWebCommand(params: {
     wantsReminder,
     needsCalendarLookup,
     ridingMode = false,
+    pg13Mode = true,
     deviceActionPromise,
   } = params;
 
@@ -1846,6 +1859,7 @@ async function resolveInteractiveWebCommand(params: {
       nowIso,
       ridingMode,
       alreadyAskedForSong: alreadyAskedSong,
+      pg13Mode,
     });
   }
 
@@ -1856,7 +1870,7 @@ async function resolveInteractiveWebCommand(params: {
       const targetSite = inferredSite || activeSite || "youtube";
       const trackHit =
         (targetSite === "youtube" || targetSite === "youtube revanced") && googleAccessToken
-          ? await searchYouTubePlayableTrack(googleAccessToken, cleanSong)
+          ? await searchYouTubePlayableTrack(googleAccessToken, cleanSong, pg13Mode)
           : null;
       const action: DeviceActionSpec = {
         actionType: "play_music",
@@ -1933,7 +1947,8 @@ async function resolveInteractiveWebCommand(params: {
   ) {
     const trackHit = await searchYouTubePlayableTrack(
       googleAccessToken,
-      action.query
+      action.query,
+      pg13Mode
     );
     if (trackHit) {
       action.url = buildYouTubeMixRadioUrl(trackHit.videoId);
@@ -2022,7 +2037,8 @@ async function generateStandaloneDocumentSpec(
   userMessage: string,
   recentHistoryText: string,
   technoWizContext: string,
-  attachments: ChatAttachment[]
+  attachments: ChatAttachment[],
+  pg13Mode = true
 ): Promise<DocumentDraftSpec | null> {
   try {
     const prompt = [
@@ -2040,7 +2056,8 @@ async function generateStandaloneDocumentSpec(
       fastMode: true,
       generation_config: { max_output_tokens: 3000 },
       system_instruction:
-        "You are ULTRON's executive document architect for TechnoWiz (technowiz.dev & technowiz.pythonanywhere.com). Output ONLY valid structured JSON matching the schema.",
+        "You are ULTRON's executive document architect for TechnoWiz (technowiz.dev & technowiz.pythonanywhere.com). Output ONLY valid structured JSON matching the schema." +
+        (pg13Mode ? ` ${PG13_SYSTEM_RULE}` : ""),
       response_format: {
         type: "text",
         mime_type: "application/json",
@@ -2085,7 +2102,8 @@ async function generateStandaloneUiDesign(
   userMessage: string,
   recentHistoryText: string,
   technoWizContext: string,
-  attachments: ChatAttachment[]
+  attachments: ChatAttachment[],
+  pg13Mode = true
 ): Promise<UiDesignSpec | null> {
   try {
     const prompt = [
@@ -2112,7 +2130,8 @@ SUMMARY: <1 concise sentence summarizing palette, UX hierarchy, and interactive 
       fastMode: true,
       generation_config: { max_output_tokens: 4500 },
       system_instruction:
-        "You are ULTRON acting as Principal UI/UX Product Designer for TechnoWiz (technowiz.dev). Output ONLY the 3 header metadata lines followed directly by complete responsive HTML5 + Tailwind CDN code.",
+        "You are ULTRON acting as Principal UI/UX Product Designer for TechnoWiz (technowiz.dev). Output ONLY the 3 header metadata lines followed directly by complete responsive HTML5 + Tailwind CDN code." +
+        (pg13Mode ? ` ${PG13_SYSTEM_RULE}` : ""),
     });
 
     const raw = res.output_text || "";
@@ -2259,13 +2278,15 @@ async function fetchIgChatThumbnails(
 async function transcribeVoiceCommandAudio(
   audioBase64: string,
   mimeType = "audio/wav",
-  fallbackHint = ""
+  fallbackHint = "",
+  wakeWord = "Ultron"
 ): Promise<{ onlyWake: boolean; command: string }> {
   const cleanB64 = audioBase64.replace(/^data:[^;]+;base64,/, "").trim();
   if (!cleanB64) {
     const cleanHint = fallbackHint.trim();
     return { onlyWake: !cleanHint, command: cleanHint };
   }
+  const safeWake = wakeWord.trim() || "Ultron";
 
   try {
     const result = await createInteractionWithFallback({
@@ -2273,10 +2294,10 @@ async function transcribeVoiceCommandAudio(
         {
           type: "text",
           text:
-            "Listen carefully to this short Indian English / Hinglish / Hindi voice audio directed to AI assistant ULTRON. " +
+            `Listen carefully to this short Indian English / Hinglish / Hindi voice audio directed to AI assistant ${safeWake}. ` +
             "Transcribe what the user actually said cleanly in natural Roman Hinglish/English (transliterate Hindi words to natural Roman Hinglish, keep song/app/person names accurate). " +
-            "Strip any leading wake phrase like 'Hey Ultron', 'Ultron', 'Ok Ultron', 'Suno Ultron'. " +
-            "If the user ONLY spoke the wake word ('Ultron' / 'Hey Ultron') or silence/noise with no follow-up command, set is_wake_only=true and command=''." +
+            `Strip any leading wake phrase like 'Hey ${safeWake}', '${safeWake}', 'Ok ${safeWake}', 'Suno ${safeWake}'. ` +
+            `If the user ONLY spoke the wake word ('${safeWake}' / 'Hey ${safeWake}') or silence/noise with no follow-up command, set is_wake_only=true and command=''.` +
             (fallbackHint.trim()
               ? ` Rough local phonetic hint (may contain errors): "${fallbackHint.trim()}".`
               : ""),
@@ -2339,8 +2360,12 @@ export async function POST(req: NextRequest) {
       mediaHistory?: MediaHistoryItem[];
       musicTaste?: MusicTasteSeed[];
       ridingMode?: boolean;
+      pg13Mode?: boolean;
+      wakeWord?: string;
     };
 
+    const pg13Mode = body.pg13Mode !== false;
+    const activeWakeWord = body.wakeWord?.trim() || "Ultron";
     const attachments = Array.isArray(body.attachments)
       ? body.attachments.slice(0, 4)
       : [];
@@ -2351,7 +2376,8 @@ export async function POST(req: NextRequest) {
       const stt = await transcribeVoiceCommandAudio(
         body.audioBase64,
         body.audioMimeType || "audio/wav",
-        rawMsg
+        rawMsg,
+        activeWakeWord
       );
       if (stt.onlyWake) {
         return NextResponse.json({
@@ -2361,8 +2387,8 @@ export async function POST(req: NextRequest) {
           ttsText: "Haan Boss?",
         });
       }
-      rawMsg = stt.command;
-      transcribedCommand = stt.command;
+      rawMsg = pg13Mode ? sanitizePg13Text(stt.command) : stt.command;
+      transcribedCommand = rawMsg;
     }
 
     if (!rawMsg && attachments.length === 0) {
@@ -2372,11 +2398,68 @@ export async function POST(req: NextRequest) {
       );
     }
     const userMessage =
-      rawMsg || "Analyze the attached file(s) and guide me cleanly, Boss.";
+      (pg13Mode ? sanitizePg13Text(rawMsg) : rawMsg) ||
+      "Analyze the attached file(s) and guide me cleanly, Boss.";
 
     const wantStream = req.nextUrl.searchParams.get("stream") === "1";
     const voiceGender: VoiceGender =
       body.voiceGender === "female" ? "female" : "male";
+
+    if (pg13Mode && isExplicitOrAdultQuery(userMessage)) {
+      const refusal = buildPg13Refusal(voiceGender);
+      if (wantStream) {
+        const encoder = new TextEncoder();
+        const safeStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `event: delta\ndata: ${JSON.stringify({ text: refusal.reply })}\n\n`
+              )
+            );
+            controller.enqueue(
+              encoder.encode(
+                `event: done\ndata: ${JSON.stringify({
+                  reply: refusal.reply,
+                  ttsText: refusal.ttsText,
+                  interactionId: body.previousInteractionId || undefined,
+                  extractedMemories: [],
+                  calendarAction: null,
+                  reminderAction: null,
+                  documentAction: null,
+                  uiDesignAction: null,
+                  deviceAction: null,
+                  webSession: null,
+                  sources: [],
+                })}\n\n`
+              )
+            );
+            controller.close();
+          },
+        });
+        return new Response(safeStream, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            Connection: "keep-alive",
+          },
+        });
+      }
+      return NextResponse.json({
+        reply: refusal.reply,
+        ttsText: refusal.ttsText,
+        ...(transcribedCommand ? { transcript: transcribedCommand } : {}),
+        interactionId: body.previousInteractionId || undefined,
+        extractedMemories: [],
+        calendarAction: null,
+        reminderAction: null,
+        documentAction: null,
+        uiDesignAction: null,
+        deviceAction: null,
+        webSession: null,
+        sources: [],
+      });
+    }
     const timeZone = body.timeZone || "Asia/Kolkata";
     const memories = Array.isArray(body.memories) ? body.memories : [];
     const history = Array.isArray(body.history) ? body.history.slice(-8) : [];
@@ -2490,7 +2573,7 @@ export async function POST(req: NextRequest) {
       await Promise.all([
         skipLiveWeb
           ? Promise.resolve({ contextText: "", sources: [] })
-          : gatherLiveWebContext(userMessage),
+          : gatherLiveWebContext(userMessage, pg13Mode),
         wantsTechnoWiz
           ? fetchTechnoWizContext().catch(() => ({
               contextText: "",
@@ -2562,7 +2645,8 @@ export async function POST(req: NextRequest) {
           userMessage,
           compactHistoryForTools,
           technoWiz.contextText,
-          attachments
+          attachments,
+          pg13Mode
         )
       : Promise.resolve<UiDesignSpec | null>(null);
 
@@ -2571,7 +2655,8 @@ export async function POST(req: NextRequest) {
           userMessage,
           compactHistoryForTools,
           technoWiz.contextText,
-          attachments
+          attachments,
+          pg13Mode
         )
       : Promise.resolve<DocumentDraftSpec | null>(null);
 
@@ -2846,6 +2931,7 @@ RULES:
 - If Boss's mood is off/tired/stressed, drop work talk and empathize warmly in natural Hinglish/English.
 - Mirror English or Roman Hinglish cleanly. Be concise (2-5 sentences) unless deep analysis is asked.
 ${genderInstruction}
+${pg13Mode ? PG13_SYSTEM_RULE : ""}
 ${dynamicSkills.join("\n")}
 
 NOW (${timeZone}): ${nowFormatted}${
@@ -2872,6 +2958,7 @@ ${memoryBlock}`;
         wantsReminder,
         needsCalendarLookup,
         ridingMode: Boolean(body.ridingMode),
+        pg13Mode,
         deviceActionPromise,
       });
       if (interactive?.handled) {
@@ -3101,18 +3188,21 @@ ${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words, keep E
               (await uiDesignPromise) || buildUiDesignAction(parsedMeta);
             const deviceAction = await deviceActionPromise;
 
-            const finalReply =
+            const rawFinalReply =
               cleanReply ||
               (deviceAction
                 ? buildInstantDeviceReply(deviceAction, voiceGender).reply
                 : "Command ready hai, Boss! Ek baar phir clear bol dijiye.");
+            const finalReply = pg13Mode
+              ? sanitizePg13Text(rawFinalReply)
+              : rawFinalReply;
 
             if (suppressLiveDelta) {
               sendEvent("delta", { text: finalReply });
             }
 
             const rawTts = parsedMeta?.tts_text?.trim();
-            const safeTts =
+            const rawSafeTts =
               rawTts && !/Thinking\s*Process|<thought>/i.test(rawTts)
                 ? rawTts
                 : cleanReply
@@ -3120,6 +3210,8 @@ ${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words, keep E
                 : deviceAction
                 ? buildInstantDeviceReply(deviceAction, voiceGender).ttsText
                 : undefined;
+            const safeTts =
+              pg13Mode && rawSafeTts ? sanitizePg13Text(rawSafeTts) : rawSafeTts;
 
             sendEvent("done", {
               reply: finalReply,
@@ -3183,10 +3275,11 @@ RULES:
       interaction.output_text
     );
 
-    const reply =
+    const rawReplyText =
       stripLeakedThinking(parsed?.reply?.trim() || "") ||
       stripLeakedThinking(interaction.output_text?.trim() || "") ||
       "Systems online, Boss. Repeat that command.";
+    const reply = pg13Mode ? sanitizePg13Text(rawReplyText) : rawReplyText;
 
     const extractedMemories = normalizeMemories(parsed?.extracted_memories);
     const calendarAction = await resolveCalendarIntent(

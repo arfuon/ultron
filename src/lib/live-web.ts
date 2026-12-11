@@ -1,3 +1,4 @@
+import { isExplicitOrAdultQuery } from "./pg13";
 import type { GroundingSource } from "./types";
 
 const PRIVATE_HOST_RE =
@@ -391,10 +392,16 @@ export function buildSearchQuery(raw: string): string {
   return cleaned.length >= 2 ? cleaned : raw.trim();
 }
 
-export async function gatherLiveWebContext(userMessage: string): Promise<{
+export async function gatherLiveWebContext(
+  userMessage: string,
+  pg13 = true
+): Promise<{
   contextText: string;
   sources: GroundingSource[];
 }> {
+  if (pg13 && isExplicitOrAdultQuery(userMessage)) {
+    return { contextText: "", sources: [] };
+  }
   const urls = extractUrlsFromText(userMessage);
   const shouldSearch = needsLiveWebSearch(userMessage);
 

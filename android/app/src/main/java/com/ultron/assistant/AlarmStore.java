@@ -26,6 +26,8 @@ public final class AlarmStore {
     private static final String KEY_BG_INTERACTION_ID = "bg_interaction_id";
     private static final String KEY_BG_MEDIA_HISTORY = "bg_media_history_json";
     private static final String KEY_BG_VOICE_GENDER = "bg_voice_gender";
+    private static final String KEY_PG13_ENABLED = "pg13_enabled";
+    private static final String KEY_WAKE_WORD = "bg_wake_word";
 
     public static final String RINGTONE_MODE_PHONE = "phone";
     public static final String RINGTONE_MODE_ULTRON = "ultron";
@@ -227,6 +229,33 @@ public final class AlarmStore {
     public static synchronized String getBgVoiceGender(Context context) {
         String g = prefs(context).getString(KEY_BG_VOICE_GENDER, "male");
         return "female".equalsIgnoreCase(g) ? "female" : "male";
+    }
+
+    public static synchronized void setPg13Enabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_PG13_ENABLED, enabled).apply();
+    }
+
+    public static synchronized boolean isPg13Enabled(Context context) {
+        return prefs(context).getBoolean(KEY_PG13_ENABLED, true);
+    }
+
+    public static synchronized String normalizeWakeWord(String raw) {
+        if (raw == null) return "Ultron";
+        String cleaned = raw
+            .replaceAll("(?i)\\b(?:hey|hi|hello|ok|okay|suno|oye)\\s+", "")
+            .replaceAll("[^\\p{L}\\p{N}\\s-]", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+        if (cleaned.length() > 28) cleaned = cleaned.substring(0, 28).trim();
+        return cleaned.length() < 2 ? "Ultron" : cleaned;
+    }
+
+    public static synchronized void setWakeWord(Context context, String wakeWord) {
+        prefs(context).edit().putString(KEY_WAKE_WORD, normalizeWakeWord(wakeWord)).apply();
+    }
+
+    public static synchronized String getWakeWord(Context context) {
+        return normalizeWakeWord(prefs(context).getString(KEY_WAKE_WORD, "Ultron"));
     }
 
     public static synchronized void appendBgChatTurn(Context context, String userText, String assistantText) {

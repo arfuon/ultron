@@ -20,6 +20,8 @@ const MEETINGS_KEY = "ultron_meetings_v1";
 const REMINDERS_KEY = "ultron_reminders_v1";
 const REMINDER_SETTINGS_KEY = "ultron_reminder_settings_v1";
 const VOICE_GENDER_KEY = "ultron_voice_gender_v1";
+const PG13_MODE_KEY = "ultron_pg13_v1";
+const WAKE_WORD_KEY = "ultron_wake_word_v1";
 const MEDIA_HISTORY_KEY = "ultron_media_history_v1";
 const MUSIC_TASTE_KEY = "ultron_music_taste_v1";
 
@@ -144,7 +146,13 @@ export function saveReminders(reminders: ReminderItem[]): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("ultron-reminders-updated"));
     const settings = loadReminderSettings();
-    void syncRemindersToNativeAndroid(clipped, settings.enabled, loadVoiceGender());
+    void syncRemindersToNativeAndroid(
+      clipped,
+      settings.enabled,
+      loadVoiceGender(),
+      loadPg13Enabled(),
+      loadWakeWord()
+    );
   }
 }
 
@@ -188,7 +196,9 @@ export function saveReminderSettings(settings: ReminderSettings): void {
     void syncRemindersToNativeAndroid(
       loadReminders(),
       settings.enabled,
-      loadVoiceGender()
+      loadVoiceGender(),
+      loadPg13Enabled(),
+      loadWakeWord()
     );
   }
 }
@@ -203,8 +213,73 @@ export function saveVoiceGender(gender: VoiceGender): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("ultron-voice-gender-updated"));
     const settings = loadReminderSettings();
-    void syncRemindersToNativeAndroid(loadReminders(), settings.enabled, gender);
+    void syncRemindersToNativeAndroid(
+      loadReminders(),
+      settings.enabled,
+      gender,
+      loadPg13Enabled(),
+      loadWakeWord()
+    );
   }
+}
+
+export function loadPg13Enabled(): boolean {
+  return safeReadJson<boolean>(PG13_MODE_KEY, true);
+}
+
+export function savePg13Enabled(enabled: boolean): void {
+  safeWriteJson(PG13_MODE_KEY, Boolean(enabled));
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("ultron-pg13-updated"));
+    const settings = loadReminderSettings();
+    void syncRemindersToNativeAndroid(
+      loadReminders(),
+      settings.enabled,
+      loadVoiceGender(),
+      Boolean(enabled),
+      loadWakeWord()
+    );
+  }
+}
+
+export function normalizeWakeWord(raw: string): string {
+  const cleaned = raw
+    .replace(/\b(?:hey|hi|hello|ok|okay|suno|oye)\s+/gi, "")
+    .replace(/[^\p{L}\p{N}\s-]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 28);
+  if (cleaned.length < 2) return "Ultron";
+  return cleaned
+    .split(" ")
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
+    .join(" ");
+}
+
+export function loadWakeWord(): string {
+  const raw = safeReadJson<string>(WAKE_WORD_KEY, "Ultron");
+  return normalizeWakeWord(typeof raw === "string" ? raw : "Ultron");
+}
+
+export function saveWakeWord(raw: string): string {
+  const normalized = normalizeWakeWord(raw);
+  safeWriteJson(WAKE_WORD_KEY, normalized);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("ultron-wake-word-updated", {
+        detail: { wakeWord: normalized },
+      })
+    );
+    const settings = loadReminderSettings();
+    void syncRemindersToNativeAndroid(
+      loadReminders(),
+      settings.enabled,
+      loadVoiceGender(),
+      loadPg13Enabled(),
+      normalized
+    );
+  }
+  return normalized;
 }
 
 export function createMemoryId(): string {

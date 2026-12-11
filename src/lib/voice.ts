@@ -1,6 +1,6 @@
 "use client";
 
-import { loadVoiceGender } from "./memory";
+import { loadPg13Enabled, loadVoiceGender, loadWakeWord } from "./memory";
 import type { VoiceGender } from "./types";
 
 export interface SpeechRecognitionEventLike {
@@ -106,7 +106,34 @@ function isPhoneticUltronWord(word: string, hasPrefix: boolean): boolean {
   return false;
 }
 
-export function parseWakePhrase(transcript: string): {
+function consonantSkeleton(word: string): string {
+  return word.toLowerCase().replace(/[^a-z]/g, "").replace(/[aeiouyhw]/g, "");
+}
+
+function isCustomSingleTokenMatch(
+  clean: string,
+  target: string,
+  hasPrefix: boolean
+): boolean {
+  if (!clean || !target) return false;
+  if (clean === target) return true;
+  if (target.length <= 3) {
+    return hasPrefix && editDistance(clean, target) <= 1;
+  }
+  const dist = editDistance(clean, target);
+  if (dist <= (hasPrefix && clean.length >= 5 ? 2 : 1)) return true;
+  if (Math.abs(clean.length - target.length) <= 2) {
+    const skA = consonantSkeleton(clean);
+    const skB = consonantSkeleton(target);
+    if (skA.length >= 3 && skA === skB) return true;
+  }
+  return false;
+}
+
+export function parseWakePhrase(
+  transcript: string,
+  customWakeWord = "Ultron"
+): {
   detected: boolean;
   command: string;
 } {
@@ -115,42 +142,133 @@ export function parseWakePhrase(transcript: string): {
     return { detected: false, command: "" };
   }
 
-  const match = trimmed.match(WAKE_REGEX);
-  let command = "";
-  let matched = false;
+  const normalizedWake = customWakeWord
+    .trim()
+    .toLowerCase()
+    .replace(/\b(?:hey|hi|hello|ok|okay|suno|oye)\s+/g, "")
+    .replace(/[^\p{L}\p{N}\s-]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 
-  if (match) {
-    matched = true;
-    command = (match[1] || "").trim();
-  } else {
-    const tokens = trimmed.split(/\s+/);
-    for (let i = 0; i < tokens.length; i++) {
-      const prevClean =
-        i > 0
-          ? tokens[i - 1].toLowerCase().replace(/[^a-z\u0900-\u097f]/g, "")
-          : "";
-      const hasPrefix = WAKE_PREFIX_WORDS.has(prevClean);
-      if (isPhoneticUltronWord(tokens[i], hasPrefix)) {
-        matched = true;
-        command = tokens.slice(i + 1).join(" ").trim();
-        break;
+  if (!normalizedWake || normalizedWake === "ultron") {
+    const match = trimmed.match(WAKE_REGEX);
+    let command = "";
+    let matched = false;
+
+    if (match) {
+      matched = true;
+      command = (match[1] || "").trim();
+    } else {
+      const tokens = trimmed.split(/\s+/);
+      for (let i = 0; i < tokens.length; i++) {
+        const prevClean =
+          i > 0
+            ? tokens[i - 1].toLowerCase().replace(/[^a-z\u0900-\u097f]/g, "")
+            : "";
+        const hasPrefix = WAKE_PREFIX_WORDS.has(prevClean);
+        if (isPhoneticUltronWord(tokens[i], hasPrefix)) {
+          matched = true;
+          command = tokens.slice(i + 1).join(" ").trim();
+          break;
+        }
+      }
+    }
+
+    if (!matched) {
+      return { detected: false, command: "" };
+    }
+
+    while (command && LEADING_WAKE_REGEX.test(command)) {
+      const inner = command.match(LEADING_WAKE_REGEX);
+      if (!inner || inner[1] === command) break;
+      command = (inner[1] || "").trim();
+    }
+    return {
+      detected: true,
+      command,
+    };
+  }
+
+  const wakeTokens = normalizedWake
+    .split(/\s+/)
+    .map((t) => t.replace(/[^a-z0-9\u0900-\u097f]/g, ""))
+    .filter(Boolean);
+  if (wakeTokens.length === 0) {
+    return parseWakePhrase(trimmed, "Ultron");
+  }
+
+  const rawTokens = trimmed.split(/\s+/);
+  const mergedTarget = wakeTokens.join("");
+
+  for (let i = 0; i < rawTokens.length; i++) {
+    const clean = rawTokens[i]
+      .toLowerCase()
+      .replace(/[^a-z0-9\u0900-\u097f]/g, "");
+    if (!clean) continue;
+    const prevClean =
+      i > 0
+        ? rawTokens[i - 1]
+            .toLowerCase()
+            .replace(/[^a-z0-9\u0900-\u097f]/g, "")
+        : "";
+    const hasPrefix = WAKE_PREFIX_WORDS.has(prevClean);
+
+    if (wakeTokens.length === 1) {
+      const w = wakeTokens[0];
+      if (isCustomSingleTokenMatch(clean, w, hasPrefix)) {
+        const cmd = rawTokens
+          .slice(i + 1)
+          .join(" ")
+          .replace(/^[,:.!?\s]+/, "")
+          .trim();
+        return { detected: true, command: cmd };
+      }
+      if (i + 1 < rawTokens.length && w.length >= 4) {
+        const nextClean = rawTokens[i + 1]
+          .toLowerCase()
+          .replace(/[^a-z0-9\u0900-\u097f]/g, "");
+        if (clean + nextClean === w) {
+          const cmd = rawTokens
+            .slice(i + 2)
+            .join(" ")
+            .replace(/^[,:.!?\s]+/, "")
+            .trim();
+          return { detected: true, command: cmd };
+        }
+      }
+    } else {
+      if (i + wakeTokens.length <= rawTokens.length) {
+        let allMatch = true;
+        for (let wIdx = 0; wIdx < wakeTokens.length; wIdx++) {
+          const tok = rawTokens[i + wIdx]
+            .toLowerCase()
+            .replace(/[^a-z0-9\u0900-\u097f]/g, "");
+          if (!isCustomSingleTokenMatch(tok, wakeTokens[wIdx], wIdx === 0 && hasPrefix)) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) {
+          const cmd = rawTokens
+            .slice(i + wakeTokens.length)
+            .join(" ")
+            .replace(/^[,:.!?\s]+/, "")
+            .trim();
+          return { detected: true, command: cmd };
+        }
+      }
+      if (clean === mergedTarget) {
+        const cmd = rawTokens
+          .slice(i + 1)
+          .join(" ")
+          .replace(/^[,:.!?\s]+/, "")
+          .trim();
+        return { detected: true, command: cmd };
       }
     }
   }
 
-  if (!matched) {
-    return { detected: false, command: "" };
-  }
-
-  while (command && LEADING_WAKE_REGEX.test(command)) {
-    const inner = command.match(LEADING_WAKE_REGEX);
-    if (!inner || inner[1] === command) break;
-    command = (inner[1] || "").trim();
-  }
-  return {
-    detected: true,
-    command,
-  };
+  return { detected: false, command: "" };
 }
 
 const SILENT_INTERRUPT_REGEX =
@@ -161,18 +279,19 @@ const BARGE_IN_RESUME_REGEX =
 
 /**
  * Checks whether heard speech during TTS playback is a deliberate user interruption
- * ("Hey Ultron ...", "ruko ...", "stop", "bas", "chup") while ignoring ULTRON's own speaker echo.
+ * ("Hey <WakeWord> ...", "ruko ...", "stop", "bas", "chup") while ignoring ULTRON's own speaker echo.
  */
 export function parseInterruptPhrase(
   transcript: string,
-  currentSpokenText = ""
+  currentSpokenText = "",
+  customWakeWord = "Ultron"
 ): { interrupted: boolean; silentOnly: boolean; command: string } {
   const trimmed = transcript.trim();
   if (!trimmed) {
     return { interrupted: false, silentOnly: false, command: "" };
   }
 
-  const wake = parseWakePhrase(trimmed);
+  const wake = parseWakePhrase(trimmed, customWakeWord);
   if (wake.detected) {
     const post = wake.command.trim();
     if (post && SILENT_INTERRUPT_REGEX.test(post)) {
@@ -411,7 +530,7 @@ export async function startBackgroundKeepAlive(
     if ("mediaSession" in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({
         title: "ULTRON Voice Core",
-        artist: "Standing by — Say 'Hey Ultron'",
+        artist: `Standing by — Say 'Hey ${loadWakeWord()}'`,
         album: "ULTRON MK-IV",
       });
       navigator.mediaSession.playbackState = "playing";
@@ -711,6 +830,7 @@ export async function speakWithElevenLabs(
       body: JSON.stringify({
         text: cleanText,
         voiceGender,
+        pg13Mode: loadPg13Enabled(),
         ...(options.ttsText ? { ttsText: options.ttsText } : {}),
       }),
       signal: controller.signal,

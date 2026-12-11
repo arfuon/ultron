@@ -17,10 +17,12 @@ import {
   MicOff,
   Navigation,
   Paperclip,
+  Pencil,
   Phone,
   Play,
   Radio,
   Send,
+  ShieldCheck,
   SkipForward,
   Smartphone,
   Square,
@@ -43,12 +45,16 @@ import {
   loadMeetings,
   loadMemories,
   loadMusicTaste,
+  loadPg13Enabled,
   loadVoiceGender,
+  loadWakeWord,
   mergeExtractedMemories,
   recordMediaFromDeviceAction,
   saveChatHistory,
   saveMeetings,
   saveMemories,
+  savePg13Enabled,
+  saveWakeWord,
   selectRelevantMemories,
   upsertReminder,
 } from "@/lib/memory";
@@ -71,6 +77,7 @@ import {
   stopNativeBackgroundListen,
 } from "@/lib/native-bridge";
 import { syncReminderToCloud } from "@/lib/push-client";
+import { sanitizePg13Text } from "@/lib/pg13";
 import type {
   ActiveWebSession,
   AttachmentKind,
@@ -125,6 +132,12 @@ export default function UltronHomePage() {
   const [ridingModeActive, setRidingModeActive] = useState(false);
   const [ridingPermsReady, setRidingPermsReady] = useState(true);
   const ridingModeRef = useRef(false);
+  const [pg13Enabled, setPg13Enabled] = useState(true);
+  const pg13EnabledRef = useRef(true);
+  const [wakeWord, setWakeWord] = useState("Ultron");
+  const wakeWordRef = useRef("Ultron");
+  const [wakeEditorOpen, setWakeEditorOpen] = useState(false);
+  const [wakeDraft, setWakeDraft] = useState("Ultron");
   const [pendingAttachments, setPendingAttachments] = useState<
     ChatAttachment[]
   >([]);
@@ -178,6 +191,13 @@ export default function UltronHomePage() {
     queueMicrotask(() => {
       setMessages(loadChatHistory());
       setMemories(loadMemories());
+      const savedPg13 = loadPg13Enabled();
+      setPg13Enabled(savedPg13);
+      pg13EnabledRef.current = savedPg13;
+      const savedWake = loadWakeWord();
+      setWakeWord(savedWake);
+      wakeWordRef.current = savedWake;
+      setWakeDraft(savedWake);
       const hasSpeech = Boolean(getSpeechRecognitionCtor());
       const isSecure =
         typeof window === "undefined" ? true : Boolean(window.isSecureContext);
@@ -518,8 +538,9 @@ export default function UltronHomePage() {
       const attachmentsToSend = attachmentsOverride ?? pendingAttachments;
       if ((!clean && attachmentsToSend.length === 0) || busyRef.current) return;
 
+      const safeClean = pg13EnabledRef.current ? sanitizePg13Text(clean) : clean;
       const displayText =
-        clean ||
+        safeClean ||
         `[Attached ${attachmentsToSend.length} file${attachmentsToSend.length > 1 ? "s" : ""}]`;
 
       lastInputWasVoiceRef.current = fromVoice;
@@ -601,6 +622,7 @@ export default function UltronHomePage() {
             mediaHistory: loadMediaHistory().slice(0, 12),
             musicTaste: loadMusicTaste(),
             ridingMode: ridingModeRef.current,
+            pg13Mode: pg13EnabledRef.current,
             timeZone,
             voiceGender: loadVoiceGender(),
             previousInteractionId: interactionId,
@@ -662,9 +684,12 @@ export default function UltronHomePage() {
 
             if (eventName === "delta" && typeof payload.text === "string") {
               streamedText += payload.text;
+              const visibleText = pg13EnabledRef.current
+                ? sanitizePg13Text(streamedText)
+                : streamedText;
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.id === assistantId ? { ...m, text: streamedText } : m
+                  m.id === assistantId ? { ...m, text: visibleText } : m
                 )
               );
             } else if (eventName === "done") {
@@ -907,7 +932,9 @@ export default function UltronHomePage() {
           if (event.results[i].isFinal) hasFinal = true;
         }
         latestText = combined.trim();
-        setLiveTranscript(latestText);
+        setLiveTranscript(
+          pg13EnabledRef.current ? sanitizePg13Text(latestText) : latestText
+        );
 
         if (silenceTimer) clearTimeout(silenceTimer);
         if (latestText) {
@@ -1216,7 +1243,9 @@ export default function UltronHomePage() {
           const prevRaw =
             i > 0 ? event.results[i - 1]?.[0]?.transcript || "" : "";
           const prevText =
-            prevRaw && !parseWakePhrase(prevRaw).detected ? prevRaw : "";
+            prevRaw && !parseWakePhrase(prevRaw, wakeWordRef.current).detected
+              ? prevRaw
+              : "";
           let matched: {
             detected: boolean;
             silentOnly?: boolean;
@@ -1233,7 +1262,8 @@ export default function UltronHomePage() {
             if (speakingNow) {
               const barge = parseInterruptPhrase(
                 candidate,
-                spokenTextRef.current
+                spokenTextRef.current,
+                wakeWordRef.current
               );
               if (barge.interrupted) {
                 matched = {
@@ -1245,13 +1275,16 @@ export default function UltronHomePage() {
               }
               continue;
             }
-            const direct = parseWakePhrase(candidate);
+            const direct = parseWakePhrase(candidate, wakeWordRef.current);
             if (direct.detected) {
               matched = direct;
               break;
             }
             if (prevText) {
-              const joined = parseWakePhrase(`${prevText} ${candidate}`);
+              const joined = parseWakePhrase(
+                `${prevText} ${candidate}`,
+                wakeWordRef.current
+              );
               if (joined.detected) {
                 matched = joined;
                 break;
@@ -1329,7 +1362,7 @@ export default function UltronHomePage() {
             setWakeWordEnabled(false);
             setCoreState("idle");
             setStatusError(
-              "Mic permission blocked for 'Hey Ultron'. Allow mic access, then tap HEY ULTRON."
+              `Mic permission blocked for 'Hey ${wakeWordRef.current}'. Allow mic access, then tap HEY ${wakeWordRef.current.toUpperCase()}.`
             );
           });
         }
@@ -1766,7 +1799,11 @@ export default function UltronHomePage() {
       setBgListenActive(stillOn);
       return;
     }
-    const res = await startNativeBackgroundListen(loadVoiceGender(), speechLang);
+    const res = await startNativeBackgroundListen(
+      loadVoiceGender(),
+      speechLang,
+      wakeWordRef.current
+    );
     if (res.error) {
       setStatusError(res.error);
     }
@@ -1788,7 +1825,12 @@ export default function UltronHomePage() {
       if (next && !ridingPermsReady) {
         await requestNativeRidingPermissions();
       }
-      const st = await setNativeRidingMode(next, loadVoiceGender(), speechLang);
+      const st = await setNativeRidingMode(
+        next,
+        loadVoiceGender(),
+        speechLang,
+        wakeWordRef.current
+      );
       if (st) {
         setRidingModeActive(Boolean(st.active));
         ridingModeRef.current = Boolean(st.active);
@@ -1851,7 +1893,7 @@ export default function UltronHomePage() {
             title={
               androidRuntime
                 ? "Foreground WebView wake word (keep OFF when BG MIC is ON to avoid mic beep)"
-                : "Hands-free 'Hey Ultron' wake phrase"
+                : `Hands-free 'Hey ${wakeWord}' wake phrase`
             }
             className={`px-3 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1.5 ${
               wakeWordEnabled
@@ -1860,7 +1902,24 @@ export default function UltronHomePage() {
             } disabled:opacity-40`}
           >
             <Radio className="w-3.5 h-3.5" />
-            HEY ULTRON: {wakeWordEnabled ? "ON" : "OFF"}
+            HEY {wakeWord.toUpperCase()}: {wakeWordEnabled ? "ON" : "OFF"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setWakeDraft(wakeWord);
+              setWakeEditorOpen((v) => !v);
+            }}
+            title="Change custom wake word for Web and Android Background Mic"
+            className={`px-2.5 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1 ${
+              wakeEditorOpen
+                ? "border-[#00e5ff]/70 bg-[#00e5ff]/15 text-cyan-100"
+                : "border-zinc-800 bg-zinc-950/90 text-zinc-400 hover:border-[#00e5ff]/40 hover:text-cyan-200"
+            }`}
+          >
+            <Pencil className="w-3 h-3" />
+            WAKE: {wakeWord}
           </button>
 
           <button
@@ -1950,6 +2009,25 @@ export default function UltronHomePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !pg13Enabled;
+              setPg13Enabled(next);
+              pg13EnabledRef.current = next;
+              savePg13Enabled(next);
+            }}
+            title="PG-13 Filter: blocks 18+/NSFW queries, enforces YouTube Strict SafeSearch, and masks strong profanity"
+            className={`px-2.5 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1 ${
+              pg13Enabled
+                ? "border-emerald-500/55 bg-emerald-500/15 text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.2)]"
+                : "border-zinc-800 bg-zinc-950 text-zinc-500 hover:border-emerald-500/35"
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            PG-13: {pg13Enabled ? "ON" : "OFF"}
+          </button>
+
           <VoiceGenderToggle />
 
           <button
@@ -1981,6 +2059,73 @@ export default function UltronHomePage() {
           </Link>
         </div>
       </div>
+
+      {/* CUSTOM WAKE WORD EDITOR */}
+      {wakeEditorOpen && (
+        <section className="w-full rounded-2xl border border-[#00e5ff]/35 bg-zinc-950/95 p-3.5 space-y-2.5 shadow-[0_0_20px_rgba(0,229,255,0.12)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-mono uppercase tracking-wider text-cyan-200">
+              Custom Wake Word (Web + Android Background Mic)
+            </span>
+            <button
+              type="button"
+              onClick={() => setWakeEditorOpen(false)}
+              className="text-[11px] font-mono text-zinc-400 hover:text-white cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const saved = saveWakeWord(wakeDraft);
+              setWakeWord(saved);
+              wakeWordRef.current = saved;
+              setWakeDraft(saved);
+              setWakeEditorOpen(false);
+            }}
+            className="flex flex-wrap items-center gap-2"
+          >
+            <input
+              type="text"
+              value={wakeDraft}
+              onChange={(e) => setWakeDraft(e.target.value)}
+              placeholder="e.g. Ultron, Jarvis, Friday, Nova..."
+              maxLength={28}
+              className="flex-1 min-w-[180px] rounded-xl border border-zinc-800 bg-black px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#00e5ff]/60 font-mono"
+            />
+            <button
+              type="submit"
+              className="px-3.5 py-2 rounded-xl border border-[#00e5ff]/60 bg-[#00e5ff]/20 text-cyan-100 text-xs font-mono uppercase tracking-wider hover:bg-[#00e5ff]/30 cursor-pointer"
+            >
+              Save Wake Word
+            </button>
+          </form>
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+            <span className="text-zinc-500">Presets:</span>
+            {["Ultron", "Jarvis", "Friday", "Nova", "Max", "Computer"].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => {
+                  const saved = saveWakeWord(preset);
+                  setWakeWord(saved);
+                  wakeWordRef.current = saved;
+                  setWakeDraft(saved);
+                  setWakeEditorOpen(false);
+                }}
+                className={`px-2.5 py-1 rounded-full border cursor-pointer transition ${
+                  wakeWord.toLowerCase() === preset.toLowerCase()
+                    ? "border-[#00e5ff]/70 bg-[#00e5ff]/20 text-cyan-100"
+                    : "border-zinc-800 bg-black text-zinc-400 hover:border-[#00e5ff]/40 hover:text-cyan-200"
+                }`}
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* RIDING MODE HANDS-FREE HUD */}
       {ridingModeActive && (
@@ -2048,6 +2193,7 @@ export default function UltronHomePage() {
         <UltronCore
           state={coreState}
           audioLevel={audioLevel}
+          wakeWord={wakeWord}
           onCoreTap={() => {
             if (coreState === "speaking" || coreState === "thinking") {
               interruptSpeechAndListen(true);
@@ -2150,7 +2296,7 @@ export default function UltronHomePage() {
       {/* Non-HTTPS Warning Banner for LAN HTTP Access */}
       {!secureContextOk && (
         <div className="w-full px-4 py-2.5 rounded-xl border border-amber-500/45 bg-amber-500/10 text-amber-200 text-xs font-mono">
-          Non-HTTPS origin detected: Browsers block Mic / &ldquo;Hey Ultron&rdquo;
+          Non-HTTPS origin detected: Browsers block Mic / &ldquo;Hey {wakeWord}&rdquo;
           / PWA on plain <code>http://</code> LAN IPs. Use an{" "}
           <strong>HTTPS</strong> port-forward URL (VS Code Dev Tunnel / ngrok /
           Cloudflare Tunnel) or Vercel for voice. Text chat still works.
@@ -2408,7 +2554,7 @@ export default function UltronHomePage() {
           <div className="rounded-2xl border border-zinc-900 bg-zinc-950/60 p-6 text-center space-y-2">
             <p className="text-sm text-zinc-300">
               &ldquo;All systems online, Boss. Tap the mic or say{" "}
-              <span className="text-[#00e5ff] font-mono">Hey Ultron</span>{" "}
+              <span className="text-[#00e5ff] font-mono">Hey {wakeWord}</span>{" "}
               — English or Hinglish.&rdquo;
             </p>
             <div className="flex flex-wrap justify-center gap-2 pt-2">

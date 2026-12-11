@@ -13,6 +13,7 @@ export type CoreState =
 interface UltronCoreProps {
   state: CoreState;
   audioLevel?: number;
+  wakeWord?: string;
   onCoreTap?: () => void;
 }
 
@@ -28,6 +29,7 @@ const STATE_LABEL: Record<CoreState, string> = {
 export function UltronCore({
   state,
   audioLevel = 0,
+  wakeWord = "Ultron",
   onCoreTap,
 }: UltronCoreProps) {
   const isListening = state === "listening" || state === "meeting";
@@ -209,7 +211,9 @@ export function UltronCore({
           }`}
         />
         <span className="font-mono text-[11px] tracking-[0.2em] text-cyan-200/90 uppercase">
-          {STATE_LABEL[state]}
+          {state === "wake_listening"
+            ? `ARMED // SAY "HEY ${wakeWord.toUpperCase()}"`
+            : STATE_LABEL[state]}
         </span>
       </div>
     </div>

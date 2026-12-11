@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenAI } from "@google/genai";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import { prepareSpeechTarget } from "@/lib/hinglish-tts";
+import { sanitizePg13Text } from "@/lib/pg13";
 import type { VoiceGender } from "@/lib/types";
 
 const VOICE_PRESETS: Record<
@@ -334,18 +335,23 @@ async function tryElevenLabs(
 
 export async function POST(req: NextRequest) {
   try {
-    const { text, ttsText, voiceGender: rawGender } = (await req.json()) as {
+    const { text, ttsText, voiceGender: rawGender, pg13Mode } = (await req.json()) as {
       text?: string;
       ttsText?: string;
       voiceGender?: VoiceGender;
+      pg13Mode?: boolean;
     };
-    const cleanText = text?.trim();
-    if (!cleanText) {
+    const rawCleanText = text?.trim();
+    if (!rawCleanText) {
       return NextResponse.json({ error: "Text is required" }, { status: 400 });
     }
 
+    const pg13 = pg13Mode !== false;
+    const cleanText = pg13 ? sanitizePg13Text(rawCleanText) : rawCleanText;
+    const safeTtsText =
+      pg13 && ttsText ? sanitizePg13Text(ttsText) : ttsText;
     const voiceGender: VoiceGender = rawGender === "female" ? "female" : "male";
-    const { mode, speechText } = prepareSpeechTarget(cleanText, ttsText);
+    const { mode, speechText } = prepareSpeechTarget(cleanText, safeTtsText);
     const provider = (process.env.TTS_PROVIDER?.trim() || "edge").toLowerCase();
 
     if (provider === "elevenlabs") {
