@@ -666,21 +666,41 @@ public class UltronAlarmPlugin extends Plugin {
         }
 
         RidingCallManager.ContactMatch match;
+        List<RidingCallManager.ContactMatch> suggestions = null;
+        boolean requestedRecent = RidingCallManager.isRecentCallQuery(nameOrNum);
         if (directPhone != null && !directPhone.trim().isEmpty()) {
             String safeName = (nameOrNum != null && !nameOrNum.trim().isEmpty())
                 ? nameOrNum.trim()
                 : directPhone.trim();
             match = new RidingCallManager.ContactMatch(safeName, directPhone.trim());
         } else {
-            match = RidingCallManager.findContactByNameOrNumber(ctx, nameOrNum);
+            RidingCallManager.ContactLookupResult lookup =
+                RidingCallManager.findContactLookup(ctx, nameOrNum);
+            match = lookup.exactOrStrongMatch;
+            suggestions = lookup.suggestions;
         }
 
         if (match == null) {
             boolean hasContacts = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS)
                 == PackageManager.PERMISSION_GRANTED;
+            boolean hasCallLog = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CALL_LOG)
+                == PackageManager.PERMISSION_GRANTED;
             ret.put("initiated", false);
             ret.put("notFound", true);
-            ret.put("needPermission", !hasContacts);
+            ret.put("isRecent", requestedRecent);
+            ret.put("needPermission", requestedRecent ? !hasCallLog : !hasContacts);
+            if (suggestions != null && !suggestions.isEmpty()) {
+                ret.put("needsContactConfirm", true);
+                ret.put("queriedName", nameOrNum);
+                JSArray suggArr = new JSArray();
+                for (RidingCallManager.ContactMatch c : suggestions) {
+                    JSObject o = new JSObject();
+                    o.put("displayName", c.displayName);
+                    o.put("phoneNumber", c.phoneNumber);
+                    suggArr.put(o);
+                }
+                ret.put("contactSuggestions", suggArr);
+            }
             call.resolve(ret);
             return;
         }

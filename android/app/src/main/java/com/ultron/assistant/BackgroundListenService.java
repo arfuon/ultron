@@ -164,6 +164,9 @@ public class BackgroundListenService extends Service {
     private volatile List<RidingCallManager.SimSlot> pendingSimOptions = null;
     private volatile String pendingAppRequestName = "";
     private volatile List<DeviceActionExecutor.AppCandidate> pendingAppOptions = null;
+    private volatile boolean pendingCallTargetAsk = false;
+    private volatile List<RidingCallManager.ContactMatch> pendingContactSuggestions = null;
+    private volatile String pendingSuggestionSimHint = "";
     private volatile boolean forceOfflineAsrNext = false;
 
     @SuppressWarnings("deprecation")
@@ -2343,9 +2346,37 @@ public class BackgroundListenService extends Service {
         if (resolvedPkg == null) return false;
 
         final String appLabel = candidate;
-        String reply = ("female".equals(voiceGender)
-            ? appLabel + " open kar rahi hoon, Boss!"
-            : appLabel + " open kar raha hoon, Boss!");
+        String normLabel = appLabel.toLowerCase(Locale.ROOT);
+        boolean isInteractiveApp = normLabel.contains("youtube") || normLabel.contains("revanced")
+            || normLabel.contains("rvx") || normLabel.contains("spotify")
+            || normLabel.contains("saavn") || normLabel.contains("google")
+            || normLabel.contains("maps");
+        String rawReply;
+        final String devReply;
+        if (isInteractiveApp) {
+            boolean isMusic = normLabel.contains("spotify") || normLabel.contains("music") || normLabel.contains("saavn");
+            boolean isSearch = normLabel.contains("google") || normLabel.contains("maps");
+            if (isMusic) {
+                rawReply = appLabel + " khol rahi hoon, Boss — kaunsa gaana bajau?";
+                devReply = appLabel + " खोल रही हूँ Boss — कौनसा गाना बजाऊँ?";
+            } else if (isSearch) {
+                rawReply = appLabel + " khol rahi hoon, Boss — kya search karu?";
+                devReply = appLabel + " खोल रही हूँ Boss — क्या search करूँ?";
+            } else {
+                rawReply = appLabel + " khol rahi hoon, Boss — batayein kya play ya search karu?";
+                devReply = appLabel + " खोल रही हूँ Boss — बताइए क्या play या search करूँ?";
+            }
+            if (!"female".equals(voiceGender)) {
+                rawReply = rawReply.replace("kar rahi hoon", "kar raha hoon");
+            }
+        } else {
+            rawReply = ("female".equals(voiceGender)
+                ? appLabel + " open kar rahi hoon, Boss!"
+                : appLabel + " open kar raha hoon, Boss!");
+            devReply = null;
+        }
+        final String reply = rawReply;
+        final boolean expectFollowUp = isInteractiveApp;
 
         if (mainHandler != null) {
             mainHandler.post(() -> {
@@ -2375,10 +2406,7 @@ public class BackgroundListenService extends Service {
                     AlarmStore.appendPendingBgHistory(this, logEntry);
                     AlarmStore.appendBgChatTurn(this, rawCmd, reply);
 
-                    String normLabel = appLabel.toLowerCase(Locale.ROOT);
-                    if (normLabel.contains("youtube") || normLabel.contains("revanced") || normLabel.contains("rvx")
-                            || normLabel.contains("spotify") || normLabel.contains("saavn")
-                            || normLabel.contains("google") || normLabel.contains("maps")) {
+                    if (isInteractiveApp) {
                         JSONObject sess = new JSONObject();
                         String site = (normLabel.contains("revanced") || normLabel.contains("rvx"))
                             ? (normLabel.contains("music") ? "youtube music" : "youtube revanced")
@@ -2394,7 +2422,7 @@ public class BackgroundListenService extends Service {
                             ? "google"
                             : "youtube";
                         sess.put("site", site);
-                        sess.put("awaitingStep", "song_name");
+                        sess.put("awaitingStep", (normLabel.contains("google") || normLabel.contains("maps")) ? "site_action" : "song_name");
                         AlarmStore.setBgWebSession(this, sess);
                     }
                 } catch (Exception ignored) {}
@@ -2404,13 +2432,77 @@ public class BackgroundListenService extends Service {
                         postActionFallbackNotification(appLabel, res.fallbackIntent);
                     }
                     speakText(hasOverlay ? reply : "Allow BG Launch permission chahiye Boss — notification tap karke " + appLabel + " kholein!");
+                    waitUntilTtsDoneAndRun(() -> {
+                        isExecutingCommand = false;
+                        if (shouldListen && !isDestroyed) {
+                            scheduleNextVadMonitor(1200L);
+                        }
+                    });
+                    return;
+                }
+
+                allowBargeInDuringTts = !expectFollowUp;
+                if (devReply != null) {
+                    speakText(reply, devReply);
                 } else {
                     speakText(reply);
                 }
                 waitUntilTtsDoneAndRun(() -> {
+                    if (expectFollowUp && shouldListen && !isDestroyed && mainHandler != null) {
+                        mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 520L);
+                    } else {
+                        isExecutingCommand = false;
+                        if (shouldListen && !isDestroyed) {
+                            scheduleNextVadMonitor(1200L);
+                        }
+                    }
+                });
+            });
+        } else {
+            isExecutingCommand = false;
+        }
+        return true;
+    }
+
+    private boolean tryLocalFastRidingMode(String rawCmd) {
+        String lower = rawCmd != null ? rawCmd.toLowerCase(Locale.ROOT).trim() : "";
+        if (!lower.matches(".*\\b(riding\\s*mode|ride\\s*mode|bike\\s*mode|writing\\s*mode|reading\\s*mode|ryding\\s*mode|riding\\s*mod|riding\\s*more|turn\\s+(?:on|off)\\s+riding|riding\\s+(?:on|off|band|deactivate|activate|start|stop|chalu|khatam|hata|hatao))\\b.*")) {
+            return false;
+        }
+        boolean deactivate = lower.matches(".*\\b(off|stop|deactivate|disable|band|close|khatam|exit|hata|hatao|rok|roko)\\b.*");
+        boolean enable = !deactivate;
+        AlarmStore.setRidingModeActive(this, enable);
+
+        final String reply = enable
+            ? ("female".equals(voiceGender)
+                ? "Riding Mode activate kar diya hai, Boss! Incoming call aane par main naam bolkar Accept ya Decline puchungi."
+                : "Riding Mode activate kar diya hai, Boss! Incoming call aane par main naam bolkar Accept ya Decline puchunga.")
+            : "Riding Mode deactivate kar diya hai, Boss!";
+        final String devReply = enable
+            ? "Riding Mode activate कर दिया है Boss!"
+            : "Riding Mode बंद कर दिया है Boss!";
+
+        try {
+            JSONObject logEntry = new JSONObject();
+            logEntry.put("userText", rawCmd);
+            logEntry.put("replyText", reply);
+            JSONObject act = new JSONObject();
+            act.put("actionType", "riding_mode");
+            act.put("targetName", enable ? "Riding Mode ON" : "Riding Mode OFF");
+            act.put("ridingModeAction", enable ? "activate" : "deactivate");
+            logEntry.put("deviceAction", act);
+            logEntry.put("timestamp", System.currentTimeMillis());
+            AlarmStore.appendPendingBgHistory(this, logEntry);
+            AlarmStore.appendBgChatTurn(this, rawCmd, reply);
+        } catch (Exception ignored) {}
+
+        if (mainHandler != null) {
+            mainHandler.post(() -> {
+                speakText(reply, devReply);
+                waitUntilTtsDoneAndRun(() -> {
                     isExecutingCommand = false;
                     if (shouldListen && !isDestroyed) {
-                        scheduleNextVadMonitor(1200L);
+                        scheduleNextVadMonitor(1000L);
                     }
                 });
             });
@@ -2422,6 +2514,9 @@ public class BackgroundListenService extends Service {
 
     private boolean tryLocalFastMediaControl(String rawCmd) {
         String lower = rawCmd.toLowerCase(Locale.ROOT).trim();
+        if (lower.matches(".*\\b(riding|reading|writing|bike|mode|alarm|reminder|listen)\\b.*")) {
+            return false;
+        }
         String mediaCmd = null;
         if (lower.matches(".*\\b(next\\s*(song|track|gaana|mix)?|agla\\s*(song|gaana|track|mix)?|skip\\s*(song|track|this)?|dusra\\s*(song|gaana))\\b.*")) {
             mediaCmd = "next";
@@ -2471,6 +2566,28 @@ public class BackgroundListenService extends Service {
         pendingSimOptions = null;
         pendingAppRequestName = "";
         pendingAppOptions = null;
+        pendingCallTargetAsk = false;
+        pendingContactSuggestions = null;
+        pendingSuggestionSimHint = "";
+    }
+
+    private String buildContactSuggestionPrompt(
+        String heardName,
+        List<RidingCallManager.ContactMatch> suggestions
+    ) {
+        if (suggestions == null || suggestions.isEmpty()) {
+            return "Contacts mein " + heardName + " nahi mila Boss — kisko call karu?";
+        }
+        if (suggestions.size() == 1) {
+            return heardName + " nahi mila Boss — kya aap " + suggestions.get(0).displayName
+                + " ko call karna chahte hain? Haan ya Nahi boliye.";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < suggestions.size(); i++) {
+            if (i > 0) sb.append(i == suggestions.size() - 1 ? " ya " : ", ");
+            sb.append(i + 1).append(") ").append(suggestions.get(i).displayName);
+        }
+        return heardName + " nahi mila Boss — kya inmein se kisi ko call karu: " + sb + "?";
     }
 
     private String buildSimChoicePrompt(String contactName, List<RidingCallManager.SimSlot> sims) {
@@ -2522,14 +2639,15 @@ public class BackgroundListenService extends Service {
     private boolean tryResolvePendingChoice(String rawCmd) {
         boolean hasSim = pendingSimOptions != null && !pendingSimOptions.isEmpty();
         boolean hasApp = pendingAppOptions != null && !pendingAppOptions.isEmpty();
-        if (!hasSim && !hasApp) return false;
+        boolean hasSugg = pendingContactSuggestions != null && !pendingContactSuggestions.isEmpty();
+        if (!hasSim && !hasApp && !hasSugg && !pendingCallTargetAsk) return false;
         if (System.currentTimeMillis() - pendingChoiceSetAtMs > 45_000L) {
             clearPendingChoice();
             return false;
         }
 
         String lower = rawCmd != null ? rawCmd.toLowerCase(Locale.ROOT).trim() : "";
-        if (lower.matches(".*\\b(cancel|rehne\\s*do|mat\\s*karo|chhodo|chhod|chordo|nahi|nope|band\\s*karo)\\b.*")) {
+        if (lower.matches(".*\\b(cancel|rehne\\s*do|mat\\s*karo|chhodo|chhod|chordo|nahi|nope|band\\s*karo|na|no)\\b.*")) {
             clearPendingChoice();
             if (mainHandler != null) {
                 mainHandler.post(() -> {
@@ -2543,6 +2661,77 @@ public class BackgroundListenService extends Service {
                 isExecutingCommand = false;
             }
             return true;
+        }
+
+        if (hasSugg) {
+            List<RidingCallManager.ContactMatch> suggs = pendingContactSuggestions;
+            String savedSimHint = pendingSuggestionSimHint;
+            RidingCallManager.ContactMatch picked = null;
+            if (lower.matches(".*\\b(haan|hanji|ha|yes|yeah|yep|yup|ok|okay|theek\\s*hai|kar\\s*do|kardo|lagao|laga\\s*do|dial|1|first|pehla|pehli|one|ek|yahi|wohi|wahi|same)\\b.*")) {
+                picked = suggs.get(0);
+            } else if (suggs.size() >= 2 && lower.matches(".*\\b(2|two|do|second|2nd|dusra|dusri|doosra|doosri)\\b.*")) {
+                picked = suggs.get(1);
+            } else if (suggs.size() >= 3 && lower.matches(".*\\b(3|three|teen|third|3rd|tisra|tisri|teesra|teesri)\\b.*")) {
+                picked = suggs.get(2);
+            } else {
+                String normCmd = RidingCallManager.normalizeHinglishPhonetic(lower);
+                for (RidingCallManager.ContactMatch cm : suggs) {
+                    String normName = RidingCallManager.normalizeHinglishPhonetic(cm.displayName);
+                    if (!normCmd.isEmpty() && (normName.contains(normCmd) || normCmd.contains(normName))) {
+                        picked = cm;
+                        break;
+                    }
+                }
+            }
+
+            if (picked == null) {
+                // If Boss asked a totally new command or spoke another name, clear suggestion and process normally
+                clearPendingChoice();
+                if (lower.matches(".*\\b(open|kholo|play|song|music|alarm|reminder|search|weather|riding)\\b.*")) {
+                    return false;
+                }
+                return tryLocalFastPhoneCall("call " + rawCmd);
+            }
+
+            clearPendingChoice();
+            RidingCallManager.CallPlaceResult callRes = RidingCallManager.placeCallWithSimHint(
+                this, picked.phoneNumber, picked.displayName, savedSimHint, 0
+            );
+            if (callRes.needsSimChoice && callRes.simOptions != null && !callRes.simOptions.isEmpty()) {
+                pendingSimContactName = picked.displayName;
+                pendingSimPhoneNumber = picked.phoneNumber;
+                pendingSimOptions = callRes.simOptions;
+                pendingChoiceSetAtMs = System.currentTimeMillis();
+                promptAndListenForChoice(buildSimChoicePrompt(picked.displayName, callRes.simOptions), null);
+                return true;
+            }
+            final String reply = (!callRes.initiated && callRes.intent != null)
+                ? picked.displayName + " ko call karne ke liye notification tap karein Boss."
+                : picked.displayName + ("female".equals(voiceGender) ? " ko call laga rahi hoon, Boss!" : " ko call laga raha hoon, Boss!");
+            if (!callRes.initiated && callRes.intent != null) {
+                postActionFallbackNotification("Call " + picked.displayName, callRes.intent);
+            }
+            if (mainHandler != null) {
+                mainHandler.post(() -> {
+                    speakText(reply);
+                    waitUntilTtsDoneAndRun(() -> {
+                        isExecutingCommand = false;
+                        if (shouldListen && !isDestroyed) scheduleNextVadMonitor(1200L);
+                    });
+                });
+            } else {
+                isExecutingCommand = false;
+            }
+            return true;
+        }
+
+        if (pendingCallTargetAsk && !hasSim && !hasApp) {
+            pendingCallTargetAsk = false;
+            if (lower.matches(".*\\b(open|kholo|play|song|music|alarm|reminder|search|weather|riding)\\b.*")) {
+                clearPendingChoice();
+                return false;
+            }
+            return tryLocalFastPhoneCall("call " + rawCmd);
         }
 
         if (hasSim) {
@@ -2664,35 +2853,84 @@ public class BackgroundListenService extends Service {
 
     private boolean tryLocalFastPhoneCall(String rawCmd) {
         String lower = rawCmd.toLowerCase(Locale.ROOT).trim();
-        if (!lower.matches(".*\\b(call|dial|phone\\s*lagao|phone\\s*karo)\\b.*")
+        if (!lower.matches(".*\\b(call|dial|phone\\s*lagao|phone\\s*karo|redial|callback)\\b.*")
                 || lower.matches(".*\\b(alarm|reminder)\\b.*")) {
             return false;
         }
         String simHint = RidingCallManager.extractSimHint(rawCmd);
-        String targetName = RidingCallManager.stripSimPhraseFromTarget(lower)
-            .replaceAll("\\b(call|another|person|second|dusre|ko|se|dial|phone|lagao|laga|karo|kro|kardo|krdo|please|pls|plz|bhai|yaar|boss|ultron|and|merge|the|conference|bhi|on|me)\\b", " ")
-            .replaceAll("\\s+", " ")
-            .trim();
-        if (targetName.length() < 2) return false;
+        boolean wantsRecent = RidingCallManager.isRecentCallQuery(rawCmd);
 
-        RidingCallManager.ContactMatch match =
-            RidingCallManager.findContactByNameOrNumber(this, targetName);
-        if (match == null) {
-            boolean hasContacts = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
-                == PackageManager.PERMISSION_GRANTED;
-            String errReply = hasContacts
-                ? "Contacts mein " + targetName + " nahi mila Boss."
-                : "Contacts permission chahiye Boss — Riding Mode ke permissions grant kar dein.";
-            if (mainHandler != null) {
-                mainHandler.post(() -> {
-                    speakText(errReply);
-                    waitUntilTtsDoneAndRun(() -> {
-                        isExecutingCommand = false;
-                        if (shouldListen && !isDestroyed) scheduleNextVadMonitor(1000L);
-                    });
-                });
+        RidingCallManager.ContactMatch match;
+        if (wantsRecent) {
+            match = RidingCallManager.findRecentCallContact(this, rawCmd);
+            if (match == null) {
+                boolean hasCallLog = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CALL_LOG)
+                    == PackageManager.PERMISSION_GRANTED;
+                if (!hasCallLog) {
+                    if (mainHandler != null) {
+                        mainHandler.post(() -> {
+                            speakText("Recent call dekhne ke liye Call Log permission allow karein Boss — Riding Mode Permissions tap karein.");
+                            waitUntilTtsDoneAndRun(() -> {
+                                isExecutingCommand = false;
+                                if (shouldListen && !isDestroyed) scheduleNextVadMonitor(1000L);
+                            });
+                        });
+                    }
+                    return true;
+                }
+                pendingCallTargetAsk = true;
+                pendingChoiceSetAtMs = System.currentTimeMillis();
+                promptAndListenForChoice("Recent call list mein koi number nahi mila Boss — kisko call karu?", null);
+                return true;
             }
-            return true;
+        } else {
+            String targetName = RidingCallManager.stripSimPhraseFromTarget(lower)
+                .replaceAll("\\b(call|another|person|second|dusre|ko|se|mein|mai|me|pe|par|kisi|koi|somebody|someone|anybody|anyone|dial|phone|lagao|laga|karo|kro|kardo|krdo|kar|do|de|please|pls|plz|bhai|yaar|boss|ultron|and|merge|the|conference|bhi|on|redial|callback|back|wapas|dubara|doobara)\\b", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+            if (targetName.length() < 2 || RidingCallManager.isVagueNonNameCallQuery(targetName)) {
+                pendingCallTargetAsk = true;
+                pendingChoiceSetAtMs = System.currentTimeMillis();
+                promptAndListenForChoice("Kisko call lagani hai, Boss?", "किसको call लगानी है Boss?");
+                return true;
+            }
+
+            RidingCallManager.ContactLookupResult lookup =
+                RidingCallManager.findContactLookup(this, targetName);
+            match = lookup.exactOrStrongMatch;
+            if (match == null) {
+                boolean hasContacts = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
+                    == PackageManager.PERMISSION_GRANTED;
+                if (!hasContacts) {
+                    if (mainHandler != null) {
+                        mainHandler.post(() -> {
+                            speakText("Contacts permission chahiye Boss — Riding Mode ke permissions grant kar dein.");
+                            waitUntilTtsDoneAndRun(() -> {
+                                isExecutingCommand = false;
+                                if (shouldListen && !isDestroyed) scheduleNextVadMonitor(1000L);
+                            });
+                        });
+                    }
+                    return true;
+                }
+                if (!lookup.suggestions.isEmpty()) {
+                    pendingContactSuggestions = lookup.suggestions;
+                    pendingSuggestionSimHint = simHint;
+                    pendingSimOptions = null;
+                    pendingAppOptions = null;
+                    pendingCallTargetAsk = false;
+                    pendingChoiceSetAtMs = System.currentTimeMillis();
+                    promptAndListenForChoice(buildContactSuggestionPrompt(targetName, lookup.suggestions), null);
+                    return true;
+                }
+                pendingCallTargetAsk = true;
+                pendingChoiceSetAtMs = System.currentTimeMillis();
+                promptAndListenForChoice(
+                    "Contacts mein " + targetName + " nahi mila Boss — kisi aur ka naam boliye?",
+                    null
+                );
+                return true;
+            }
         }
 
         RidingCallManager.CallPlaceResult callRes =
@@ -2703,23 +2941,27 @@ public class BackgroundListenService extends Service {
             pendingSimPhoneNumber = match.phoneNumber;
             pendingSimOptions = callRes.simOptions;
             pendingAppOptions = null;
+            pendingCallTargetAsk = false;
             pendingChoiceSetAtMs = System.currentTimeMillis();
-            promptAndListenForChoice(buildSimChoicePrompt(match.displayName, callRes.simOptions), null);
+            String simPrompt = (wantsRecent ? "Recent call " + match.displayName + " ki thi — " : "")
+                + buildSimChoicePrompt(match.displayName, callRes.simOptions);
+            promptAndListenForChoice(simPrompt, null);
             return true;
         }
 
         final String reply;
+        String recentTag = wantsRecent ? "Recent call — " : "";
         if (callRes.callAlreadyActive) {
             reply = "female".equals(voiceGender)
-                ? match.displayName + " ko doosri call dial kar rahi hoon Boss — Android auto-merge allow nahi karta, dialer par Merge tap kar dein."
-                : match.displayName + " ko doosri call dial kar raha hoon Boss — Android auto-merge allow nahi karta, dialer par Merge tap kar dein.";
+                ? recentTag + match.displayName + " ko doosri call dial kar rahi hoon Boss — Android auto-merge allow nahi karta, dialer par Merge tap kar dein."
+                : recentTag + match.displayName + " ko doosri call dial kar raha hoon Boss — Android auto-merge allow nahi karta, dialer par Merge tap kar dein.";
         } else if (!callRes.initiated && callRes.intent != null) {
             postActionFallbackNotification("Call " + match.displayName, callRes.intent);
             reply = match.displayName + " ko call karne ke liye notification tap karein ya Allow BG Launch ON karein, Boss.";
         } else {
             reply = "female".equals(voiceGender)
-                ? match.displayName + " ko call laga rahi hoon, Boss!"
-                : match.displayName + " ko call laga raha hoon, Boss!";
+                ? recentTag + match.displayName + " ko call laga rahi hoon, Boss!"
+                : recentTag + match.displayName + " ko call laga raha hoon, Boss!";
         }
 
         if (mainHandler != null) {
@@ -2739,6 +2981,9 @@ public class BackgroundListenService extends Service {
     private void executeCommandInBackground(String cmd) {
         isExecutingCommand = true;
         if (tryResolvePendingChoice(cmd)) {
+            return;
+        }
+        if (tryLocalFastRidingMode(cmd)) {
             return;
         }
         if (tryLocalFastMediaControl(cmd)) {
@@ -2914,6 +3159,11 @@ public class BackgroundListenService extends Service {
                 AlarmStore.appendPendingBgHistory(this, logEntry);
             } catch (Exception ignored) {}
 
+            final String awaitingAfterReply =
+                nextWebSession != null ? nextWebSession.optString("awaitingStep", "").trim() : "";
+            final boolean expectsFollowUp =
+                !awaitingAfterReply.isEmpty() || finalReply.trim().endsWith("?");
+
             if (mainHandler != null) {
                 mainHandler.post(() -> {
                     if (finalDeviceAction != null) {
@@ -2921,6 +3171,19 @@ public class BackgroundListenService extends Service {
                             Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this);
                         DeviceActionExecutor.ActionResult res =
                             DeviceActionExecutor.executeDeviceActionJson(this, finalDeviceAction);
+                        if (res.needsContactSuggestion && res.contactSuggestions != null && !res.contactSuggestions.isEmpty()) {
+                            pendingContactSuggestions = res.contactSuggestions;
+                            pendingSuggestionSimHint = res.pendingContactSimHint;
+                            pendingSimOptions = null;
+                            pendingAppOptions = null;
+                            pendingCallTargetAsk = false;
+                            pendingChoiceSetAtMs = System.currentTimeMillis();
+                            promptAndListenForChoice(
+                                buildContactSuggestionPrompt(res.queriedContactName, res.contactSuggestions),
+                                null
+                            );
+                            return;
+                        }
                         if (res.needsSimChoice && res.simOptions != null && !res.simOptions.isEmpty()) {
                             pendingSimContactName = res.simContactName;
                             pendingSimPhoneNumber = res.simPhoneNumber;
@@ -2944,6 +3207,25 @@ public class BackgroundListenService extends Service {
                                 postActionFallbackNotification(label, res.fallbackIntent);
                             }
                         }
+                    }
+
+                    if ("call_target".equals(awaitingAfterReply)) {
+                        pendingCallTargetAsk = true;
+                        pendingChoiceSetAtMs = System.currentTimeMillis();
+                    }
+
+                    if (expectsFollowUp && shouldListen && !isDestroyed) {
+                        allowBargeInDuringTts = false;
+                        requestTransientDuckFocus();
+                        speakText(finalReply, finalSpeak);
+                        waitUntilTtsDoneAndRun(() -> {
+                            if (shouldListen && !isDestroyed && mainHandler != null) {
+                                mainHandler.postDelayed(() -> startSpeechRecognitionOnce(true, false), 450L);
+                            } else {
+                                isExecutingCommand = false;
+                            }
+                        });
+                        return;
                     }
 
                     allowBargeInDuringTts = true;

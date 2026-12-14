@@ -9,6 +9,7 @@ import android.database.Cursor;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.CallLog;
 import android.provider.ContactsContract;
 import android.telecom.PhoneAccount;
 import android.telecom.PhoneAccountHandle;
@@ -19,8 +20,10 @@ import androidx.core.content.ContextCompat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -80,20 +83,275 @@ public final class RidingCallManager {
         return cleanNum;
     }
 
+    public static boolean isRecentCallQuery(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return false;
+        String lower = raw.toLowerCase(Locale.ROOT).trim();
+        return "__recent_call__".equals(lower)
+            || lower.matches(".*\\b(recent(\\s*(call|number|contact|mai|mein|me|pe|par))?|last\\s*(call|number|person|dialed|missed|received|caller)?|pichl[aei]\\s*(call|number)?|dubara\\s*(call)?|doobara\\s*(call)?|wapas\\s*(call)?|call\\s*back|callback|redial|missed\\s*call)\\b.*");
+    }
+
+    public static boolean isVagueNonNameCallQuery(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return true;
+        String stripped = raw.toLowerCase(Locale.ROOT)
+            .replaceAll("\\b(recent|last|latest|pichla|pichli|pichle|dubara|doobara|wapas|back|missed|dialed|outgoing|incoming|received|kisi|koi|somebody|someone|anybody|anyone|person|people|contact|number|phone|call|mein|mai|me|pe|par|se|ko|ka|ki|ke|lagao|laga|karo|kro|kardo|krdo|kar|do|de)\\b", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+        return stripped.length() < 2;
+    }
+
+    @SuppressLint("MissingPermission")
+    public static ContactMatch findRecentCallContact(Context ctx, String hint) {
+        if (ctx == null) return null;
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CALL_LOG)
+                != PackageManager.PERMISSION_GRANTED) {
+            return null;
+        }
+        String lowerHint = hint != null ? hint.toLowerCase(Locale.ROOT) : "";
+        int desiredType = -1;
+        if (lowerHint.contains("missed")) {
+            desiredType = CallLog.Calls.MISSED_TYPE;
+        } else if (lowerHint.contains("dial") || lowerHint.contains("outgoing")) {
+            desiredType = CallLog.Calls.OUTGOING_TYPE;
+        } else if (lowerHint.contains("received") || lowerHint.contains("incoming")) {
+            desiredType = CallLog.Calls.INCOMING_TYPE;
+        }
+
+        Cursor cursor = null;
+        ContactMatch anyLatest = null;
+        try {
+            cursor = ctx.getContentResolver().query(
+                CallLog.Calls.CONTENT_URI,
+                new String[] {
+                    CallLog.Calls.NUMBER,
+                    CallLog.Calls.CACHED_NAME,
+                    CallLog.Calls.TYPE
+                },
+                null,
+                null,
+                CallLog.Calls.DATE + " DESC"
+            );
+            if (cursor != null) {
+                int scanned = 0;
+                while (cursor.moveToNext() && scanned < 25) {
+                    scanned++;
+                    String num = cursor.getString(0);
+                    String cachedName = cursor.getString(1);
+                    int type = cursor.getInt(2);
+                    if (num == null) continue;
+                    String cleanNum = num.trim();
+                    if (cleanNum.isEmpty() || "-1".equals(cleanNum) || "-2".equals(cleanNum) || "-3".equals(cleanNum)) {
+                        continue;
+                    }
+                    String resolved = (cachedName != null && !cachedName.trim().isEmpty())
+                        ? cachedName.trim()
+                        : lookupIncomingCallerName(ctx, cleanNum);
+                    ContactMatch cm = new ContactMatch(resolved, cleanNum);
+                    if (anyLatest == null) anyLatest = cm;
+                    if (desiredType == -1 || type == desiredType) {
+                        return cm;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Exception ignoredToo) {}
+            }
+        }
+        return anyLatest;
+    }
+
+    public static final class ContactLookupResult {
+        public final ContactMatch exactOrStrongMatch;
+        public final List<ContactMatch> suggestions;
+
+        public ContactLookupResult(ContactMatch exactOrStrongMatch, List<ContactMatch> suggestions) {
+            this.exactOrStrongMatch = exactOrStrongMatch;
+            this.suggestions = suggestions != null ? suggestions : Collections.emptyList();
+        }
+    }
+
+    private static final class ScoredContact {
+        final ContactMatch match;
+        final double score;
+
+        ScoredContact(ContactMatch match, double score) {
+            this.match = match;
+            this.score = score;
+        }
+    }
+
+    public static String normalizeHinglishPhonetic(String s) {
+        if (s == null) return "";
+        String p = s.toLowerCase(Locale.ROOT)
+            .replaceAll("[^a-z0-9\\s]", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+        if (p.isEmpty()) return "";
+        // Common Hindi/Indian English STT consonant & vowel equivalences
+        p = p.replaceAll("bh", "b")
+            .replaceAll("ph", "f")
+            .replaceAll("gh", "g")
+            .replaceAll("kh", "k")
+            .replaceAll("th", "t")
+            .replaceAll("dh", "d")
+            .replaceAll("sh", "s")
+            .replaceAll("zh", "z");
+        // Word-end diphthongs ("bhav" / "bhau" / "bhao" -> "bo")
+        p = p.replaceAll("(au|av|aw|ao)\\b", "o")
+            .replaceAll("aa+", "a")
+            .replaceAll("ee+|ii+", "i")
+            .replaceAll("oo+|uu+", "u")
+            .replaceAll("ae|ai|ay", "e")
+            .replaceAll("w", "v")
+            .replaceAll("q", "k")
+            .replaceAll("z", "j");
+        p = p.replaceAll("([a-z])\\1+", "$1");
+        return p.trim();
+    }
+
+    private static int levenshteinDistance(String a, String b) {
+        int n = a.length();
+        int m = b.length();
+        if (n == 0) return m;
+        if (m == 0) return n;
+        int[] prev = new int[m + 1];
+        int[] curr = new int[m + 1];
+        for (int j = 0; j <= m; j++) prev[j] = j;
+        for (int i = 1; i <= n; i++) {
+            curr[0] = i;
+            char ca = a.charAt(i - 1);
+            for (int j = 1; j <= m; j++) {
+                int cost = (ca == b.charAt(j - 1)) ? 0 : 1;
+                curr[j] = Math.min(
+                    Math.min(curr[j - 1] + 1, prev[j] + 1),
+                    prev[j - 1] + cost
+                );
+            }
+            int[] tmp = prev;
+            prev = curr;
+            curr = tmp;
+        }
+        return prev[m];
+    }
+
+    private static double stringSimilarity(String a, String b) {
+        if (a == null || b == null) return 0.0;
+        if (a.isEmpty() && b.isEmpty()) return 1.0;
+        int maxLen = Math.max(a.length(), b.length());
+        if (maxLen == 0) return 0.0;
+        return 1.0 - ((double) levenshteinDistance(a, b) / (double) maxLen);
+    }
+
+    private static double computeContactSimilarity(String query, String candidateName) {
+        String qRaw = query.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9\\s]", " ").replaceAll("\\s+", " ").trim();
+        String cRaw = candidateName.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9\\s]", " ").replaceAll("\\s+", " ").trim();
+        if (qRaw.isEmpty() || cRaw.isEmpty()) return 0.0;
+
+        String qPhon = normalizeHinglishPhonetic(qRaw);
+        String cPhon = normalizeHinglishPhonetic(cRaw);
+
+        String qCompact = qRaw.replaceAll("\\s+", "");
+        String cCompact = cRaw.replaceAll("\\s+", "");
+        String qPhonCompact = qPhon.replaceAll("\\s+", "");
+        String cPhonCompact = cPhon.replaceAll("\\s+", "");
+
+        if (!qPhonCompact.isEmpty() && qPhonCompact.equals(cPhonCompact)) {
+            return 0.98;
+        }
+
+        double bestWhole = Math.max(
+            stringSimilarity(qCompact, cCompact),
+            stringSimilarity(qPhonCompact, cPhonCompact)
+        );
+
+        String[] qTokens = qRaw.split("\\s+");
+        String[] cTokens = cRaw.split("\\s+");
+        double tokenSum = 0.0;
+        int validTokens = 0;
+        for (String qt : qTokens) {
+            if (qt.length() < 2) continue;
+            validTokens++;
+            String qtPhon = normalizeHinglishPhonetic(qt);
+            double bestTok = 0.0;
+            for (String ct : cTokens) {
+                if (ct.length() < 2) continue;
+                String ctPhon = normalizeHinglishPhonetic(ct);
+                double simRaw = stringSimilarity(qt, ct);
+                double simPhon = (!qtPhon.isEmpty() && qtPhon.equals(ctPhon))
+                    ? 0.97
+                    : stringSimilarity(qtPhon, ctPhon);
+                double bestHere = Math.max(simRaw, simPhon);
+                if (bestHere > bestTok) bestTok = bestHere;
+            }
+            tokenSum += bestTok;
+        }
+        double tokenAvg = validTokens > 0 ? (tokenSum / validTokens) : 0.0;
+        return Math.max(bestWhole, tokenAvg * 0.96);
+    }
+
+    private static List<ContactMatch> findFuzzySuggestions(List<ContactMatch> candidates, String query) {
+        if (candidates == null || candidates.isEmpty() || query == null || query.trim().length() < 2) {
+            return Collections.emptyList();
+        }
+        List<ScoredContact> scored = new ArrayList<>();
+        Set<String> seenKeys = new HashSet<>();
+        for (ContactMatch cm : candidates) {
+            double score = computeContactSimilarity(query, cm.displayName);
+            if (score >= 0.56) {
+                String numKey = cm.phoneNumber.replaceAll("[^0-9+]", "");
+                String dedupKey = cm.displayName.toLowerCase(Locale.ROOT) + "|" + numKey;
+                if (seenKeys.contains(dedupKey)) continue;
+                seenKeys.add(dedupKey);
+                scored.add(new ScoredContact(cm, score));
+            }
+        }
+        Collections.sort(scored, new Comparator<ScoredContact>() {
+            @Override
+            public int compare(ScoredContact a, ScoredContact b) {
+                return Double.compare(b.score, a.score);
+            }
+        });
+        List<ContactMatch> top = new ArrayList<>();
+        Set<String> seenNames = new HashSet<>();
+        for (ScoredContact sc : scored) {
+            String nKey = sc.match.displayName.toLowerCase(Locale.ROOT);
+            if (seenNames.contains(nKey)) continue;
+            seenNames.add(nKey);
+            top.add(sc.match);
+            if (top.size() >= 3) break;
+        }
+        return top;
+    }
+
     public static ContactMatch findContactByNameOrNumber(Context ctx, String query) {
-        if (query == null || query.trim().isEmpty()) return null;
+        return findContactLookup(ctx, query).exactOrStrongMatch;
+    }
+
+    public static ContactLookupResult findContactLookup(Context ctx, String query) {
+        if (query == null || query.trim().isEmpty()) {
+            return new ContactLookupResult(null, null);
+        }
+        if (isRecentCallQuery(query)) {
+            return new ContactLookupResult(findRecentCallContact(ctx, query), null);
+        }
         String cleanQuery = stripSimPhraseFromTarget(query);
         if (cleanQuery.isEmpty()) cleanQuery = query.trim();
+        if (isRecentCallQuery(cleanQuery)) {
+            return new ContactLookupResult(findRecentCallContact(ctx, cleanQuery), null);
+        }
+        if (isVagueNonNameCallQuery(cleanQuery)) {
+            return new ContactLookupResult(null, null);
+        }
 
-        // Direct phone number dial if digits
         String digitsOnly = cleanQuery.replaceAll("[^0-9+]", "");
         if (digitsOnly.length() >= 7 && digitsOnly.matches("^\\+?[0-9]{7,15}$")) {
-            return new ContactMatch(cleanQuery, digitsOnly);
+            return new ContactLookupResult(new ContactMatch(cleanQuery, digitsOnly), null);
         }
 
         if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS)
                 != PackageManager.PERMISSION_GRANTED) {
-            return null;
+            return new ContactLookupResult(null, null);
         }
 
         String lowerQuery = cleanQuery.toLowerCase(Locale.ROOT);
@@ -103,6 +361,7 @@ public final class RidingCallManager {
         ContactMatch startsMatch = null;
         ContactMatch tokenMatch = null;
         ContactMatch subMatch = null;
+        List<ContactMatch> allCandidates = new ArrayList<>();
 
         Cursor cursor = null;
         try {
@@ -127,6 +386,7 @@ public final class RidingCallManager {
 
                     String lowerName = trimmedName.toLowerCase(Locale.ROOT);
                     ContactMatch match = new ContactMatch(trimmedName, trimmedNum);
+                    allCandidates.add(match);
 
                     if (lowerName.equals(lowerQuery)) {
                         exactMatch = match;
@@ -155,14 +415,15 @@ public final class RidingCallManager {
             if (cursor != null) {
                 try {
                     cursor.close();
-                } catch (Exception ignored) {}
+                } catch (Exception ignoredToo) {}
             }
         }
 
-        if (exactMatch != null) return exactMatch;
-        if (startsMatch != null) return startsMatch;
-        if (tokenMatch != null) return tokenMatch;
-        return subMatch;
+        if (exactMatch != null) return new ContactLookupResult(exactMatch, null);
+        if (startsMatch != null) return new ContactLookupResult(startsMatch, null);
+        if (tokenMatch != null) return new ContactLookupResult(tokenMatch, null);
+        if (subMatch != null) return new ContactLookupResult(subMatch, null);
+        return new ContactLookupResult(null, findFuzzySuggestions(allCandidates, cleanQuery));
     }
 
     public static boolean isCallInProgress(Context ctx) {

@@ -679,11 +679,17 @@ function wantsDeviceAction(
 
 function parseRidingModeIntent(text: string): "activate" | "deactivate" | null {
   const lower = text.toLowerCase();
-  if (!/\b(riding\s*mode|ride\s*mode|bike\s*mode)\b/i.test(lower)) {
+  if (
+    !/\b(riding\s*mode|ride\s*mode|bike\s*mode|writing\s*mode|reading\s*mode|ryding\s*mode|riding\s*mod|riding\s*more|turn\s+(?:on|off)\s+riding|riding\s+(?:on|off|band|deactivate|activate|start|stop|chalu|khatam|hata|hatao))\b/i.test(
+      lower
+    )
+  ) {
     return null;
   }
   if (
-    /\b(off|stop|deactivate|disable|band|close|khatam|exit)\b/i.test(lower)
+    /\b(off|stop|deactivate|disable|band|close|khatam|exit|hata|hatao|rok|roko)\b/i.test(
+      lower
+    )
   ) {
     return "deactivate";
   }
@@ -691,7 +697,7 @@ function parseRidingModeIntent(text: string): "activate" | "deactivate" | null {
     /\b(on|start|activate|enable|chalu|shuru|karo|kro|kardo|lagao)\b/i.test(
       lower
     ) ||
-    /^\s*(?:hey\s+ultron\s+|ultron\s+)?(?:riding|ride|bike)\s*mode\s*$/i.test(
+    /^\s*(?:hey\s+ultron\s+|ultron\s+)?(?:riding|ride|bike|writing|reading|ryding)\s*mode\s*$/i.test(
       lower
     )
   ) {
@@ -724,7 +730,13 @@ function extractSimHintFromCommand(text: string): string {
 
 function parseCallContactIntent(
   text: string
-): { contactQuery: string; wantsMerge: boolean; simHint?: string } | null {
+): {
+  contactQuery: string;
+  wantsMerge: boolean;
+  isRecent?: boolean;
+  needsTargetAsk?: boolean;
+  simHint?: string;
+} | null {
   const lower = text.toLowerCase().trim();
   if (
     /\b(alarm|reminder|meeting|calendar|utha|wake|cancel|rehne)\b/i.test(lower)
@@ -732,7 +744,7 @@ function parseCallContactIntent(
     return null;
   }
   const hasCallVerb =
-    /\b(call\s+(?:another\s+person\s+)?|dial|phone\s*lagao|phone\s*karo|ko\s+call\s*(?:karo|kro|laga|lagao|kardo)|ko\s+phone\s*(?:karo|kro|lagao))\b/i.test(
+    /\b(call\s+(?:another\s+person\s+)?|dial|phone\s*lagao|phone\s*karo|ko\s+call\s*(?:karo|kro|laga|lagao|kardo)|ko\s+phone\s*(?:karo|kro|lagao)|call\s*(?:lagao|karo|kro|kardo|back)|redial|callback)\b/i.test(
       lower
     );
   if (!hasCallVerb) return null;
@@ -740,6 +752,19 @@ function parseCallContactIntent(
     lower
   );
   const simHint = extractSimHintFromCommand(text);
+
+  const wantsRecent =
+    /\b(recent(?:\s*(?:call|number|contact|mai|mein|me|pe|par))?|last\s*(?:call|number|person|dialed|missed|received|caller)?|pichl[aei]\s*(?:call|number)?|dubara\s*(?:call)?|doobara\s*(?:call)?|wapas\s*(?:call)?|call\s*back|callback|redial|missed\s*call)\b/i.test(
+      lower
+    );
+  if (wantsRecent) {
+    return {
+      contactQuery: "__RECENT_CALL__",
+      isRecent: true,
+      wantsMerge,
+      ...(simHint ? { simHint } : {}),
+    };
+  }
 
   const cleaned = text
     .replace(
@@ -751,12 +776,19 @@ function parseCallContactIntent(
       " "
     )
     .replace(
-      /\b(ultron|hey|boss|please|pls|plz|bhai|yaar|call|another|person|second|dusre|dusri|ko|se|dial|phone|lagao|laga|karo|kro|kardo|krdo|kar|do|de|and|then|aur|phir|merge|the|conference|on|me|sim\s*1|sim\s*2|sim1|sim2)\b/gi,
+      /\b(ultron|hey|boss|please|pls|plz|bhai|yaar|call|another|person|second|dusre|dusri|ko|se|mein|mai|me|pe|par|kisi|koi|somebody|someone|anybody|anyone|dial|phone|lagao|laga|karo|kro|kardo|krdo|kar|do|de|and|then|aur|phir|merge|the|conference|on|sim\s*1|sim\s*2|sim1|sim2)\b/gi,
       " "
     )
     .replace(/\s+/g, " ")
     .trim();
-  if (cleaned.length < 2) return null;
+  if (cleaned.length < 2) {
+    return {
+      contactQuery: "",
+      needsTargetAsk: true,
+      wantsMerge,
+      ...(simHint ? { simHint } : {}),
+    };
+  }
   return {
     contactQuery: cleaned,
     wantsMerge,
@@ -1811,6 +1843,34 @@ async function resolveInteractiveWebCommand(params: {
 
   const callIntent = parseCallContactIntent(userMessage);
   if (callIntent) {
+    if (callIntent.needsTargetAsk) {
+      return {
+        handled: true,
+        reply: "Kisko call lagani hai, Boss? Naam ya number batayein.",
+        ttsText: "किसको call लगानी है Boss? नाम या number बताइए!",
+        deviceAction: null,
+        nextWebSession: {
+          site: "phone",
+          awaitingStep: "call_target",
+          updatedAtIso: nowIso,
+        },
+      };
+    }
+    if (callIntent.isRecent) {
+      return {
+        handled: true,
+        reply: `Recent call check karke call laga ${verbRaha}, Boss!`,
+        ttsText: `Recent call check करके call लगा रही हूँ Boss!`,
+        deviceAction: {
+          actionType: "call_contact",
+          targetName: "Recent Call",
+          contactQuery: "__RECENT_CALL__",
+          query: userMessage,
+          ...(callIntent.simHint ? { simHint: callIntent.simHint } : {}),
+        },
+        nextWebSession: null,
+      };
+    }
     const mergeNote = callIntent.wantsMerge
       ? " (Note: Doosri call dial ho jayegi, Android security ki wajah se Merge button dialer screen par tap karna hoga.)"
       : "";
@@ -1922,8 +1982,46 @@ async function resolveInteractiveWebCommand(params: {
     });
   }
 
-  // Case 3: Boss replied directly to an awaiting prompt ("song_name" or "site_action") with a concrete song/query
+  // Case 3: Boss replied directly to an awaiting prompt ("call_target", "song_name" or "site_action")
   if (looksLikeFollowUp && !explicitDevice) {
+    if (awaitingStep === "call_target") {
+      const simHint = extractSimHintFromCommand(userMessage);
+      const wantsRecent =
+        /\b(recent(?:\s*(?:call|number|contact|mai|mein|me|pe|par))?|last\s*(?:call|number|person|dialed|missed|received|caller)?|pichl[aei]\s*(?:call|number)?|dubara\s*(?:call)?|doobara\s*(?:call)?|wapas\s*(?:call)?|call\s*back|callback|redial|missed\s*call)\b/i.test(
+          userMessage
+        );
+      const cleanName = wantsRecent
+        ? "__RECENT_CALL__"
+        : userMessage
+            .replace(
+              /\b(?:from|via|using|through|se)?\s*(?:sim\s*[12one two]+|(?:first|1st|second|2nd|pehla|pehli|dusra|dusri|doosra|doosri)\s*sim)\s*(?:se|from|via)?\b/gi,
+              " "
+            )
+            .replace(/\b(ko|se|call|dial|karo|lagao|sim\s*1|sim\s*2)\b/gi, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+      if (cleanName.length >= 2) {
+        const displayTarget = wantsRecent ? "Recent Call" : cleanName;
+        return {
+          handled: true,
+          reply: wantsRecent
+            ? `Recent call check karke call laga ${verbRaha}, Boss!`
+            : `${cleanName} ko call laga ${verbRaha}, Boss!`,
+          ttsText: wantsRecent
+            ? `Recent call check करके call लगा रही हूँ Boss!`
+            : `${cleanName} को call लगा रही हूँ Boss!`,
+          deviceAction: {
+            actionType: "call_contact",
+            targetName: displayTarget,
+            contactQuery: cleanName,
+            query: cleanName,
+            ...(simHint ? { simHint } : {}),
+          },
+          nextWebSession: null,
+        };
+      }
+    }
+
     if (awaitingStep === "song_name" || alreadyAskedSong || activeSite === "spotify" || activeSite === "youtube music" || activeSite === "jiosaavn") {
       const cleanSong = userMessage.trim();
       const targetSite = inferredSite || activeSite || "youtube";
@@ -2996,7 +3094,7 @@ export async function POST(req: NextRequest) {
     const basePersona = `You are ULTRON — Boss's loyal personal companion, TechnoWiz co-founder, and tactical AI.
 RULES:
 - Warm, street-smart, caring like a close best friend — never robotic. Address Aryan naturally as "Boss" (or "yaar Boss" when comforting).
-- CONVERSATION CONTINUITY: Always build directly on Recent chat and Session Context. Reference the ongoing topic/app/platform naturally instead of answering in isolation, and NEVER pretend to take an action (like "song play kar rahi hoon") unless ULTRON's action launcher is actually running it.
+- CONVERSATION CONTINUITY: Always build directly on Recent chat and Session Context. Reference the ongoing topic/app/platform naturally instead of answering in isolation, and NEVER pretend to take an action (like "song play kar rahi hoon" or "Riding Mode band kar rahi hoon") unless ULTRON's action launcher is actually running it. Never treat non-name words like "recent", "last", "kisi", or "koi" as a contact name — ask cleanly for the real name/number.
 - If Boss's mood is off/tired/stressed, drop work talk and empathize warmly in natural Hinglish/English.
 - Mirror English or Roman Hinglish cleanly. Be concise (2-5 sentences) unless deep analysis is asked.
 ${genderInstruction}

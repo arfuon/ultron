@@ -73,13 +73,19 @@ export function tryBuildOfflineDeviceCommand(
   if (!text) return null;
   const lower = text.toLowerCase();
 
-  // 1. Riding mode toggle
-  if (/\briding\s*mode\b/i.test(lower)) {
-    const deactivate = /\b(off|stop|band|deactivate|disable|khatam|hata)\b/i.test(lower);
+  // 1. Riding mode toggle (including common STT mishearings like writing/reading mode)
+  if (
+    /\b(riding\s*mode|ride\s*mode|bike\s*mode|writing\s*mode|reading\s*mode|ryding\s*mode|riding\s*mod|riding\s*more|turn\s+(?:on|off)\s+riding|riding\s+(?:on|off|band|deactivate|activate|start|stop|chalu|khatam|hata|hatao))\b/i.test(
+      lower
+    )
+  ) {
+    const deactivate = /\b(off|stop|band|deactivate|disable|khatam|hata|hatao|exit|close|rok|roko)\b/i.test(
+      lower
+    );
     return {
       action: {
         actionType: "riding_mode",
-        targetName: "Riding Mode",
+        targetName: deactivate ? "Riding Mode OFF" : "Riding Mode ON",
         ridingModeAction: deactivate ? "deactivate" : "activate",
       },
       reply: deactivate
@@ -115,12 +121,28 @@ export function tryBuildOfflineDeviceCommand(
     };
   }
 
-  // 3. Phone call
+  // 3. Phone call (supports recent call log + rejects non-name fillers)
   if (
     !/\b(alarm|reminder|meeting|calendar|utha|wake|cancel|rehne)\b/i.test(lower) &&
-    /\b(call|dial|phone\s*lagao|phone\s*karo)\b/i.test(lower)
+    /\b(call|dial|phone\s*lagao|phone\s*karo|redial|callback)\b/i.test(lower)
   ) {
     const simHint = extractSimHint(text);
+    const wantsRecent =
+      /\b(recent|last\s*(?:call|number|person|dialed|missed|received)|pichl[aei]\s*(?:call|number)?|dubara\s*(?:call)?|doobara\s*(?:call)?|wapas\s*(?:call)?|call\s*back|callback|redial|missed\s*call)\b/i.test(
+        lower
+      );
+    if (wantsRecent) {
+      return {
+        action: {
+          actionType: "call_contact",
+          targetName: "Recent Call",
+          contactQuery: "__RECENT_CALL__",
+          query: lower,
+          ...(simHint ? { simHint } : {}),
+        },
+        reply: "Recent call history check karke call laga rahi hoon, Boss!",
+      };
+    }
     const cleaned = text
       .replace(
         /\b(?:from|via|using|through|se)?\s*(?:sim\s*[12one two]+|(?:first|1st|second|2nd|pehla|pehli|dusra|dusri|doosra|doosri)\s*sim)\s*(?:se|from|via)?\b/gi,
@@ -131,7 +153,7 @@ export function tryBuildOfflineDeviceCommand(
         " "
       )
       .replace(
-        /\b(ultron|hey|boss|please|pls|plz|bhai|yaar|call|another|person|second|dusre|dusri|ko|se|dial|phone|lagao|laga|karo|kro|kardo|krdo|kar|do|de|and|then|aur|phir|merge|the|conference|on|me|sim\s*1|sim\s*2|sim1|sim2)\b/gi,
+        /\b(ultron|hey|boss|please|pls|plz|bhai|yaar|call|another|person|second|dusre|dusri|ko|se|mein|mai|me|pe|par|kisi|koi|somebody|someone|dial|phone|lagao|laga|karo|kro|kardo|krdo|kar|do|de|and|then|aur|phir|merge|the|conference|on|sim\s*1|sim\s*2|sim1|sim2)\b/gi,
         " "
       )
       .replace(/\s+/g, " ")

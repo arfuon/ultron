@@ -117,6 +117,10 @@ public final class DeviceActionExecutor {
         public final boolean needsAppChoice;
         public final String requestedAppName;
         public final List<AppCandidate> appOptions;
+        public final boolean needsContactSuggestion;
+        public final String queriedContactName;
+        public final String pendingContactSimHint;
+        public final List<RidingCallManager.ContactMatch> contactSuggestions;
 
         public ActionResult(
             boolean opened,
@@ -135,6 +139,10 @@ public final class DeviceActionExecutor {
             this.needsAppChoice = false;
             this.requestedAppName = "";
             this.appOptions = Collections.emptyList();
+            this.needsContactSuggestion = false;
+            this.queriedContactName = "";
+            this.pendingContactSimHint = "";
+            this.contactSuggestions = Collections.emptyList();
         }
 
         public static ActionResult forSimChoice(
@@ -150,6 +158,14 @@ public final class DeviceActionExecutor {
             List<AppCandidate> options
         ) {
             return new ActionResult(appName, options);
+        }
+
+        public static ActionResult forContactSuggestions(
+            String queriedName,
+            String simHint,
+            List<RidingCallManager.ContactMatch> suggestions
+        ) {
+            return new ActionResult(queriedName, simHint, suggestions);
         }
 
         private ActionResult(
@@ -169,6 +185,10 @@ public final class DeviceActionExecutor {
             this.needsAppChoice = false;
             this.requestedAppName = "";
             this.appOptions = Collections.emptyList();
+            this.needsContactSuggestion = false;
+            this.queriedContactName = "";
+            this.pendingContactSimHint = "";
+            this.contactSuggestions = Collections.emptyList();
         }
 
         private ActionResult(
@@ -186,6 +206,32 @@ public final class DeviceActionExecutor {
             this.needsAppChoice = true;
             this.requestedAppName = requestedAppName != null ? requestedAppName : "";
             this.appOptions = appOptions != null ? appOptions : Collections.emptyList();
+            this.needsContactSuggestion = false;
+            this.queriedContactName = "";
+            this.pendingContactSimHint = "";
+            this.contactSuggestions = Collections.emptyList();
+        }
+
+        private ActionResult(
+            String queriedContactName,
+            String pendingContactSimHint,
+            List<RidingCallManager.ContactMatch> contactSuggestions
+        ) {
+            this.opened = false;
+            this.packageName = "";
+            this.usedFallbackUrl = false;
+            this.fallbackIntent = null;
+            this.needsSimChoice = false;
+            this.simContactName = "";
+            this.simPhoneNumber = "";
+            this.simOptions = Collections.emptyList();
+            this.needsAppChoice = false;
+            this.requestedAppName = "";
+            this.appOptions = Collections.emptyList();
+            this.needsContactSuggestion = true;
+            this.queriedContactName = queriedContactName != null ? queriedContactName : "";
+            this.pendingContactSimHint = pendingContactSimHint != null ? pendingContactSimHint : "";
+            this.contactSuggestions = contactSuggestions != null ? contactSuggestions : Collections.emptyList();
         }
     }
 
@@ -838,8 +884,12 @@ public final class DeviceActionExecutor {
             String contactQuery = actionObj.optString("contactQuery", !query.isEmpty() ? query : targetName);
             String simHint = actionObj.optString("simHint", "");
             int simSlot = actionObj.optInt("simSlot", 0);
-            RidingCallManager.ContactMatch match = RidingCallManager.findContactByNameOrNumber(ctx, contactQuery);
+            RidingCallManager.ContactLookupResult lookup = RidingCallManager.findContactLookup(ctx, contactQuery);
+            RidingCallManager.ContactMatch match = lookup.exactOrStrongMatch;
             if (match == null) {
+                if (!lookup.suggestions.isEmpty()) {
+                    return ActionResult.forContactSuggestions(contactQuery, simHint, lookup.suggestions);
+                }
                 return new ActionResult(false, "", false, null);
             }
             RidingCallManager.CallPlaceResult callRes = RidingCallManager.placeCallWithSimHint(

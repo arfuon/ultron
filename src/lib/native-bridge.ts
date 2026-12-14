@@ -3,6 +3,7 @@
 import type {
   DeviceActionSpec,
   NativeAppOption,
+  NativeContactOption,
   NativeSimOption,
   PendingNativeChoice,
   ReminderItem,
@@ -27,10 +28,14 @@ export interface CallContactResult {
   displayName?: string;
   phoneNumber?: string;
   notFound?: boolean;
+  isRecent?: boolean;
   needPermission?: boolean;
   callAlreadyActive?: boolean;
   usedDialerFallback?: boolean;
   needsChoice?: boolean;
+  needsContactConfirm?: boolean;
+  queriedName?: string;
+  contactSuggestions?: NativeContactOption[];
   simOptions?: NativeSimOption[];
 }
 
@@ -669,6 +674,9 @@ export async function executeDeviceAction(
   executed: boolean;
   usedFallback?: boolean;
   resolvedUrl: string;
+  resolvedDisplayName?: string;
+  notFound?: boolean;
+  needPermission?: boolean;
   pendingChoice?: PendingNativeChoice;
 }> {
   const resolvedUrl = resolveDeviceActionUrl(action);
@@ -692,24 +700,53 @@ export async function executeDeviceAction(
             ...(action.simHint ? { simHint: action.simHint } : {}),
             ...(action.simSlot ? { simSlot: action.simSlot } : {}),
           });
-          if (res?.needsChoice && res.simOptions && res.simOptions.length >= 2) {
-            const cName = res.displayName || contactTarget;
-            const listStr = res.simOptions.map((s) => s.label).join(" ya ");
+          if (res?.needsContactConfirm && res.contactSuggestions?.length) {
+            const heard = res.queriedName || contactTarget;
+            const list = res.contactSuggestions;
+            const promptText =
+              list.length === 1
+                ? `"${heard}" nahi mila Boss — kya aap ${list[0].displayName} ko call karna chahte hain? Haan ya Nahi boliye.`
+                : `"${heard}" nahi mila Boss — kya inmein se kisi ko call karu: ${list
+                    .map((c, idx) => `${idx + 1}) ${c.displayName}`)
+                    .join(" ya ")}?`;
             return {
               executed: false,
               resolvedUrl,
+              pendingChoice: {
+                kind: "contact_confirm",
+                queriedName: heard,
+                simHint: action.simHint,
+                contactOptions: list,
+                promptText,
+              },
+            };
+          }
+          if (res?.needsChoice && res.simOptions && res.simOptions.length >= 2) {
+            const cName = res.displayName || contactTarget;
+            const listStr = res.simOptions.map((s) => s.label).join(" ya ");
+            const isRecentPrefix =
+              contactTarget === "__RECENT_CALL__" || res.isRecent
+                ? `Recent call ${cName} ki thi — `
+                : "";
+            return {
+              executed: false,
+              resolvedUrl,
+              resolvedDisplayName: cName,
               pendingChoice: {
                 kind: "sim",
                 contactName: cName,
                 phoneNumber: res.phoneNumber,
                 simOptions: res.simOptions,
-                promptText: `Do SIM hain Boss: ${listStr} — ${cName} ko kis SIM se call karu?`,
+                promptText: `${isRecentPrefix}Do SIM hain Boss: ${listStr} — ${cName} ko kis SIM se call karu?`,
               },
             };
           }
           return {
             executed: Boolean(res?.initiated),
             usedFallback: Boolean(res?.usedDialerFallback),
+            resolvedDisplayName: res?.displayName,
+            notFound: Boolean(res?.notFound),
+            needPermission: Boolean(res?.needPermission),
             resolvedUrl,
           };
         }

@@ -111,7 +111,7 @@ export type DeviceActionType =
   | "call_contact"
   | "riding_mode";
 
-export type WebSessionStep = "site_action" | "song_name";
+export type WebSessionStep = "site_action" | "song_name" | "call_target";
 
 export interface ActiveWebSession {
   site: string;
@@ -162,15 +162,23 @@ export interface NativeAppOption {
   isClonedProfile?: boolean;
 }
 
+export interface NativeContactOption {
+  displayName: string;
+  phoneNumber: string;
+}
+
 export interface PendingNativeChoice {
-  kind: "sim" | "app";
+  kind: "sim" | "app" | "contact_confirm";
   promptText: string;
   contactName?: string;
   phoneNumber?: string;
+  queriedName?: string;
+  simHint?: string;
   appName?: string;
   fallbackUrl?: string;
   simOptions?: NativeSimOption[];
   appOptions?: NativeAppOption[];
+  contactOptions?: NativeContactOption[];
 }
 
 export interface DeviceActionSpec {

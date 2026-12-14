@@ -97,6 +97,7 @@ import type {
   MemoryItem,
   MusicTasteMutation,
   NativeAppOption,
+  NativeContactOption,
   NativeSimOption,
   PendingNativeChoice,
   ReminderItem,
@@ -188,6 +189,7 @@ export default function UltronHomePage() {
   const speechInterruptedRef = useRef(false);
   const bgPausedForUiRef = useRef(false);
   const pendingNativeChoiceRef = useRef<PendingNativeChoice | null>(null);
+  const pendingFollowUpInputRef = useRef(false);
   const sendMessageRef = useRef<
     (text: string, fromVoice?: boolean) => Promise<void>
   >(async () => {});
@@ -513,9 +515,15 @@ export default function UltronHomePage() {
           if (speechInterruptedRef.current) {
             return;
           }
+          const wantFollowUpMic = pendingFollowUpInputRef.current;
+          pendingFollowUpInputRef.current = false;
+          const canListenHere =
+            typeof document === "undefined" ||
+            document.visibilityState === "visible";
           if (
-            lastInputWasVoiceRef.current &&
-            followUpRef.current &&
+            canListenHere &&
+            ((lastInputWasVoiceRef.current && followUpRef.current) ||
+              wantFollowUpMic) &&
             !meetingActiveRef.current &&
             !callModalOpenRef.current &&
             Boolean(getSpeechRecognitionCtor())
@@ -540,7 +548,11 @@ export default function UltronHomePage() {
   const handleSelectNativeChoice = useCallback(
     async (
       choice: PendingNativeChoice,
-      picked: { sim?: NativeSimOption; app?: NativeAppOption },
+      picked: {
+        sim?: NativeSimOption;
+        app?: NativeAppOption;
+        contact?: NativeContactOption;
+      },
       userEchoText?: string
     ) => {
       if (busyRef.current) return;
@@ -551,7 +563,10 @@ export default function UltronHomePage() {
       stopWakeListener();
 
       const labelText =
-        picked.sim?.label || picked.app?.label || "Selection";
+        picked.sim?.label ||
+        picked.app?.label ||
+        picked.contact?.displayName ||
+        "Selection";
       const userMsg: ChatMessage = {
         id: createMemoryId(),
         role: "user",
@@ -561,9 +576,35 @@ export default function UltronHomePage() {
 
       let replyText = "";
       let spawnedAction: DeviceActionSpec | null = null;
+      let chainedChoice: PendingNativeChoice | null = null;
 
       try {
-        if (choice.kind === "sim" && picked.sim) {
+        if (choice.kind === "contact_confirm" && picked.contact) {
+          const pickedName = picked.contact.displayName;
+          const res = await callNativeContact(pickedName, {
+            phoneNumber: picked.contact.phoneNumber,
+            simHint: choice.simHint,
+          });
+          if (res?.needsChoice && res.simOptions && res.simOptions.length >= 2) {
+            const simList = res.simOptions.map((s) => s.label).join(" ya ");
+            chainedChoice = {
+              kind: "sim",
+              contactName: pickedName,
+              phoneNumber: picked.contact.phoneNumber,
+              simOptions: res.simOptions,
+              promptText: `Do SIM hain Boss: ${simList} — ${pickedName} ko kis SIM se call karu?`,
+            };
+            pendingNativeChoiceRef.current = chainedChoice;
+            replyText = chainedChoice.promptText;
+          } else {
+            replyText = `${pickedName} ko call laga rahi hoon, Boss!`;
+            spawnedAction = {
+              actionType: "call_contact",
+              targetName: pickedName,
+              contactQuery: pickedName,
+            };
+          }
+        } else if (choice.kind === "sim" && picked.sim) {
           const cName = choice.contactName || "Contact";
           await callNativeContact(cName, {
             simSlot: picked.sim.slotIndex,
@@ -606,6 +647,7 @@ export default function UltronHomePage() {
         text: replyText || `${labelText} done, Boss!`,
         timestamp: new Date().toISOString(),
         deviceAction: spawnedAction,
+        nativeChoice: chainedChoice,
       };
 
       setMessages((prev) => {
@@ -614,10 +656,12 @@ export default function UltronHomePage() {
         return updated;
       });
       busyRef.current = false;
+      pendingFollowUpInputRef.current = Boolean(chainedChoice);
 
       if (voiceEnabled && assistantMsg.text) {
         await speakReply(assistantMsg.text);
       } else {
+        pendingFollowUpInputRef.current = false;
         setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
       }
     },
@@ -644,7 +688,7 @@ export default function UltronHomePage() {
       if (activeChoice && attachmentsToSend.length === 0 && safeClean) {
         const lower = safeClean.toLowerCase();
         if (
-          /\b(cancel|rehne\s*do|mat\s*karo|chhodo|chhod|nahi|nope)\b/i.test(lower)
+          /\b(cancel|rehne\s*do|mat\s*karo|chhodo|chhod|nahi|nope|na|no)\b/i.test(lower)
         ) {
           pendingNativeChoiceRef.current = null;
           lastInputWasVoiceRef.current = fromVoice;
@@ -671,7 +715,45 @@ export default function UltronHomePage() {
           return;
         }
 
-        if (activeChoice.kind === "sim" && activeChoice.simOptions?.length) {
+        if (
+          activeChoice.kind === "contact_confirm" &&
+          activeChoice.contactOptions?.length
+        ) {
+          let pickedContact: NativeContactOption | undefined;
+          if (
+            /\b(haan|hanji|ha|yes|yeah|yep|yup|ok|okay|theek\s*hai|kar\s*do|kardo|lagao|laga\s*do|dial|1|first|pehla|pehli|one|ek|yahi|wohi|wahi|same)\b/i.test(
+              lower
+            )
+          ) {
+            pickedContact = activeChoice.contactOptions[0];
+          } else if (
+            activeChoice.contactOptions.length >= 2 &&
+            /\b(2|two|do|second|2nd|dusra|dusri|doosra|doosri)\b/i.test(lower)
+          ) {
+            pickedContact = activeChoice.contactOptions[1];
+          } else if (
+            activeChoice.contactOptions.length >= 3 &&
+            /\b(3|three|teen|third|3rd|tisra|tisri|teesra|teesri)\b/i.test(lower)
+          ) {
+            pickedContact = activeChoice.contactOptions[2];
+          } else {
+            pickedContact = activeChoice.contactOptions.find((c) => {
+              const nameL = c.displayName.toLowerCase();
+              return lower
+                .split(/\s+/)
+                .some((w) => w.length >= 3 && nameL.includes(w));
+            });
+          }
+          if (pickedContact) {
+            lastInputWasVoiceRef.current = fromVoice;
+            await handleSelectNativeChoice(
+              activeChoice,
+              { contact: pickedContact },
+              displayText
+            );
+            return;
+          }
+        } else if (activeChoice.kind === "sim" && activeChoice.simOptions?.length) {
           let matchedSim: NativeSimOption | undefined;
           if (
             /\b(1|one|ek|first|1st|pehla|pehli|sim\s*1|sim1)\b/i.test(lower)
@@ -1024,6 +1106,8 @@ export default function UltronHomePage() {
         }
 
         let overridePendingChoice: PendingNativeChoice | null = null;
+        let overrideCallNotFoundMsg: string | null = null;
+        let overrideCallResolvedName: string | null = null;
         if (donePayload?.deviceAction) {
           const action = donePayload.deviceAction;
           if (action.actionType === "riding_mode") {
@@ -1044,6 +1128,21 @@ export default function UltronHomePage() {
             if (execRes.pendingChoice) {
               overridePendingChoice = execRes.pendingChoice;
               pendingNativeChoiceRef.current = execRes.pendingChoice;
+            } else if (action.actionType === "call_contact") {
+              if (execRes.notFound) {
+                overrideCallNotFoundMsg = execRes.needPermission
+                  ? "Contacts ya Call Log permission allow nahi hai Boss — Riding Mode Permissions tap karke allow karein."
+                  : "Contacts ya recent call list mein koi match nahi mila Boss — kisko call karu?";
+                const phoneSess: ActiveWebSession = {
+                  site: "phone",
+                  awaitingStep: "call_target",
+                  updatedAtIso: new Date().toISOString(),
+                };
+                activeWebSessionRef.current = phoneSess;
+                setActiveWebSession(phoneSess);
+              } else if (execRes.resolvedDisplayName) {
+                overrideCallResolvedName = execRes.resolvedDisplayName;
+              }
             }
           } else {
             void executeDeviceAction(action).then((execRes) => {
@@ -1061,7 +1160,11 @@ export default function UltronHomePage() {
           }
         }
 
-        if (donePayload && "webSession" in donePayload) {
+        if (
+          !overrideCallNotFoundMsg &&
+          donePayload &&
+          "webSession" in donePayload
+        ) {
           const nextSess = donePayload.webSession ?? null;
           activeWebSessionRef.current = nextSess;
           setActiveWebSession(nextSess);
@@ -1069,10 +1172,16 @@ export default function UltronHomePage() {
 
         const finalText = overridePendingChoice
           ? overridePendingChoice.promptText
+          : overrideCallNotFoundMsg
+          ? overrideCallNotFoundMsg
+          : overrideCallResolvedName &&
+            donePayload?.deviceAction?.contactQuery === "__RECENT_CALL__"
+          ? `Recent call — ${overrideCallResolvedName} ko call laga rahi hoon, Boss!`
           : donePayload?.reply || streamedText.trim() || "Systems ready, Boss.";
-        const effectiveTtsText = overridePendingChoice
-          ? undefined
-          : donePayload?.ttsText;
+        const effectiveTtsText =
+          overridePendingChoice || overrideCallNotFoundMsg || overrideCallResolvedName
+            ? undefined
+            : donePayload?.ttsText;
 
         const assistantMsg: ChatMessage = {
           id: assistantId,
@@ -1084,9 +1193,17 @@ export default function UltronHomePage() {
           reminderAction: donePayload?.reminderAction || null,
           documentAction: donePayload?.documentAction || null,
           uiDesignAction: donePayload?.uiDesignAction || null,
-          deviceAction: overridePendingChoice
-            ? null
-            : donePayload?.deviceAction || null,
+          deviceAction:
+            overridePendingChoice || overrideCallNotFoundMsg
+              ? null
+              : donePayload?.deviceAction
+              ? {
+                  ...donePayload.deviceAction,
+                  ...(overrideCallResolvedName
+                    ? { targetName: overrideCallResolvedName }
+                    : {}),
+                }
+              : null,
           nativeChoice: overridePendingChoice,
           savedMemoriesCount: savedCount,
         };
@@ -1097,9 +1214,16 @@ export default function UltronHomePage() {
 
         busyRef.current = false;
         chatAbortRef.current = null;
+        pendingFollowUpInputRef.current = Boolean(
+          overridePendingChoice ||
+            overrideCallNotFoundMsg ||
+            donePayload?.webSession?.awaitingStep ||
+            finalText.trim().endsWith("?")
+        );
         if (voiceEnabled && assistantMsg.text) {
           await speakReply(assistantMsg.text, effectiveTtsText);
         } else {
+          pendingFollowUpInputRef.current = false;
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
         }
       } catch (err) {
@@ -1245,7 +1369,7 @@ export default function UltronHomePage() {
               // Ignore
             }
           }
-        }, isFollowUp ? 6000 : 45000);
+        }, isFollowUp ? 8500 : 45000);
       };
 
       rec.onresult = (event) => {
@@ -2985,6 +3109,23 @@ export default function UltronHomePage() {
 
                 {msg.nativeChoice && (
                   <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-[11px] font-mono text-amber-100">
+                    {msg.nativeChoice.kind === "contact_confirm" &&
+                      msg.nativeChoice.contactOptions?.map((contactOpt, idx) => (
+                        <button
+                          key={`${contactOpt.displayName}-${contactOpt.phoneNumber}-${idx}`}
+                          type="button"
+                          onClick={() =>
+                            void handleSelectNativeChoice(
+                              msg.nativeChoice as PendingNativeChoice,
+                              { contact: contactOpt }
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2.5 py-1 text-[11px] text-emerald-100 hover:bg-emerald-500/35 transition cursor-pointer"
+                        >
+                          <Phone className="w-3 h-3" />
+                          Call {contactOpt.displayName}
+                        </button>
+                      ))}
                     {msg.nativeChoice.kind === "sim" &&
                       msg.nativeChoice.simOptions?.map((sim) => (
                         <button
