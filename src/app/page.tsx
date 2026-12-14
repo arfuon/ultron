@@ -59,6 +59,7 @@ import {
   upsertReminder,
 } from "@/lib/memory";
 import {
+  callNativeContact,
   consumePendingNativeBgCommand,
   consumePendingNativeBgHistory,
   consumePendingNativeLaunchAction,
@@ -78,6 +79,10 @@ import {
 } from "@/lib/native-bridge";
 import { syncReminderToCloud } from "@/lib/push-client";
 import { sanitizePg13Text } from "@/lib/pg13";
+import {
+  getNetworkQuality,
+  tryBuildOfflineDeviceCommand,
+} from "@/lib/offline-commands";
 import type {
   ActiveWebSession,
   AttachmentKind,
@@ -91,6 +96,9 @@ import type {
   MemoryCategory,
   MemoryItem,
   MusicTasteMutation,
+  NativeAppOption,
+  NativeSimOption,
+  PendingNativeChoice,
   ReminderItem,
   UiDesignSpec,
 } from "@/lib/types";
@@ -179,6 +187,7 @@ export default function UltronHomePage() {
   const chatAbortRef = useRef<AbortController | null>(null);
   const speechInterruptedRef = useRef(false);
   const bgPausedForUiRef = useRef(false);
+  const pendingNativeChoiceRef = useRef<PendingNativeChoice | null>(null);
   const sendMessageRef = useRef<
     (text: string, fromVoice?: boolean) => Promise<void>
   >(async () => {});
@@ -528,6 +537,93 @@ export default function UltronHomePage() {
     [voiceEnabled]
   );
 
+  const handleSelectNativeChoice = useCallback(
+    async (
+      choice: PendingNativeChoice,
+      picked: { sim?: NativeSimOption; app?: NativeAppOption },
+      userEchoText?: string
+    ) => {
+      if (busyRef.current) return;
+      pendingNativeChoiceRef.current = null;
+      busyRef.current = true;
+      setCoreState("thinking");
+      stopSpeaking();
+      stopWakeListener();
+
+      const labelText =
+        picked.sim?.label || picked.app?.label || "Selection";
+      const userMsg: ChatMessage = {
+        id: createMemoryId(),
+        role: "user",
+        text: userEchoText || labelText,
+        timestamp: new Date().toISOString(),
+      };
+
+      let replyText = "";
+      let spawnedAction: DeviceActionSpec | null = null;
+
+      try {
+        if (choice.kind === "sim" && picked.sim) {
+          const cName = choice.contactName || "Contact";
+          await callNativeContact(cName, {
+            simSlot: picked.sim.slotIndex,
+            simHint: picked.sim.label,
+            phoneNumber: choice.phoneNumber,
+          });
+          replyText = `${picked.sim.label} se ${cName} ko call laga rahi hoon, Boss!`;
+          spawnedAction = {
+            actionType: "call_contact",
+            targetName: cName,
+            contactQuery: cName,
+            simSlot: picked.sim.slotIndex,
+            simHint: picked.sim.label,
+          };
+        } else if (choice.kind === "app" && picked.app) {
+          await executeDeviceAction({
+            actionType: "open_app",
+            targetName: picked.app.label,
+            appHint: picked.app.label,
+            url: choice.fallbackUrl,
+            selectedPackage: picked.app.packageName,
+            userSerial: picked.app.userSerial,
+          });
+          replyText = `${picked.app.label} open kar rahi hoon, Boss!`;
+          spawnedAction = {
+            actionType: "open_app",
+            targetName: picked.app.label,
+            appHint: picked.app.label,
+            selectedPackage: picked.app.packageName,
+            userSerial: picked.app.userSerial,
+          };
+        }
+      } catch {
+        replyText = `${labelText} execute karte waqt error aa gaya, Boss.`;
+      }
+
+      const assistantMsg: ChatMessage = {
+        id: createMemoryId(),
+        role: "assistant",
+        text: replyText || `${labelText} done, Boss!`,
+        timestamp: new Date().toISOString(),
+        deviceAction: spawnedAction,
+      };
+
+      setMessages((prev) => {
+        const updated = [...prev, userMsg, assistantMsg];
+        saveChatHistory(updated);
+        return updated;
+      });
+      busyRef.current = false;
+
+      if (voiceEnabled && assistantMsg.text) {
+        await speakReply(assistantMsg.text);
+      } else {
+        setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+      }
+    },
+    [speakReply, stopWakeListener, voiceEnabled]
+  );
+
   const sendMessage = useCallback(
     async (
       rawText: string,
@@ -542,6 +638,117 @@ export default function UltronHomePage() {
       const displayText =
         safeClean ||
         `[Attached ${attachmentsToSend.length} file${attachmentsToSend.length > 1 ? "s" : ""}]`;
+
+      // Intercept replies when waiting on Dual-SIM or Dual-App selection
+      const activeChoice = pendingNativeChoiceRef.current;
+      if (activeChoice && attachmentsToSend.length === 0 && safeClean) {
+        const lower = safeClean.toLowerCase();
+        if (
+          /\b(cancel|rehne\s*do|mat\s*karo|chhodo|chhod|nahi|nope)\b/i.test(lower)
+        ) {
+          pendingNativeChoiceRef.current = null;
+          lastInputWasVoiceRef.current = fromVoice;
+          const userMsg: ChatMessage = {
+            id: createMemoryId(),
+            role: "user",
+            text: displayText,
+            timestamp: new Date().toISOString(),
+          };
+          const replyMsg: ChatMessage = {
+            id: createMemoryId(),
+            role: "assistant",
+            text: "Theek hai Boss, cancel kar diya.",
+            timestamp: new Date().toISOString(),
+          };
+          setMessages((prev) => {
+            const updated = [...prev, userMsg, replyMsg];
+            saveChatHistory(updated);
+            return updated;
+          });
+          if (voiceEnabled) {
+            await speakReply(replyMsg.text);
+          }
+          return;
+        }
+
+        if (activeChoice.kind === "sim" && activeChoice.simOptions?.length) {
+          let matchedSim: NativeSimOption | undefined;
+          if (
+            /\b(1|one|ek|first|1st|pehla|pehli|sim\s*1|sim1)\b/i.test(lower)
+          ) {
+            matchedSim =
+              activeChoice.simOptions.find((s) => s.slotIndex === 1) ||
+              activeChoice.simOptions[0];
+          } else if (
+            /\b(2|two|do|second|2nd|dusra|dusri|doosra|doosri|sim\s*2|sim2)\b/i.test(
+              lower
+            )
+          ) {
+            matchedSim =
+              activeChoice.simOptions.find((s) => s.slotIndex === 2) ||
+              activeChoice.simOptions[1];
+          } else {
+            matchedSim = activeChoice.simOptions.find((s) => {
+              const hay = `${s.carrierName || ""} ${s.label}`.toLowerCase();
+              return lower
+                .split(/\s+/)
+                .some((w) => w.length >= 2 && hay.includes(w));
+            });
+          }
+          if (matchedSim) {
+            lastInputWasVoiceRef.current = fromVoice;
+            await handleSelectNativeChoice(
+              activeChoice,
+              { sim: matchedSim },
+              displayText
+            );
+            return;
+          }
+        } else if (
+          activeChoice.kind === "app" &&
+          activeChoice.appOptions?.length
+        ) {
+          let matchedApp: NativeAppOption | undefined;
+          if (
+            /\b(2|two|do|second|2nd|dusra|dusri|doosra|doosri|dual|clone|cloned|parallel|work)\b/i.test(
+              lower
+            )
+          ) {
+            matchedApp =
+              activeChoice.appOptions.find(
+                (a) =>
+                  a.isClonedProfile ||
+                  /\b(dual|business|lite|clone)\b/i.test(a.label)
+              ) || activeChoice.appOptions[1];
+          } else if (
+            /\b(1|one|ek|first|1st|pehla|pehli|main|original|primary|normal)\b/i.test(
+              lower
+            )
+          ) {
+            matchedApp =
+              activeChoice.appOptions.find((a) => !a.isClonedProfile) ||
+              activeChoice.appOptions[0];
+          } else {
+            matchedApp = activeChoice.appOptions.find((a) => {
+              const lbl = a.label.toLowerCase();
+              return lower
+                .split(/\s+/)
+                .some((w) => w.length >= 3 && lbl.includes(w));
+            });
+          }
+          if (matchedApp) {
+            lastInputWasVoiceRef.current = fromVoice;
+            await handleSelectNativeChoice(
+              activeChoice,
+              { app: matchedApp },
+              displayText
+            );
+            return;
+          }
+        }
+        // Clear stale prompt if Boss moved on to another command
+        pendingNativeChoiceRef.current = null;
+      }
 
       lastInputWasVoiceRef.current = fromVoice;
       busyRef.current = true;
@@ -584,6 +791,81 @@ export default function UltronHomePage() {
       setMessages([...historyWithUser, placeholderAssistant]);
       saveChatHistory(historyWithUser);
 
+      const netStatus = getNetworkQuality();
+
+      const runOfflineFallback = async (reasonLabel: string): Promise<boolean> => {
+        if (attachmentsToSend.length > 0) return false;
+        const offlineCmd = tryBuildOfflineDeviceCommand(safeClean);
+        if (!offlineCmd) {
+          if (netStatus.offline || reasonLabel === "timeout" || reasonLabel === "network") {
+            const offMsg: ChatMessage = {
+              id: assistantId,
+              role: "assistant",
+              text: "Network offline/weak hai Boss — Call, Open App, Media (next/pause) aur Riding Mode bina net ke chalenge; baaki sawaal network aate hi poochein.",
+              timestamp: new Date().toISOString(),
+            };
+            const upd = [...historyWithUser, offMsg];
+            setMessages(upd);
+            saveChatHistory(upd);
+            busyRef.current = false;
+            if (voiceEnabled) {
+              await speakReply(offMsg.text);
+            } else {
+              setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+            }
+            return true;
+          }
+          return false;
+        }
+
+        let finalAction: DeviceActionSpec | null = offlineCmd.action;
+        let replyText = offlineCmd.reply;
+        let pendingChoice: PendingNativeChoice | null = null;
+
+        if (offlineCmd.action.actionType === "riding_mode") {
+          const enable = offlineCmd.action.ridingModeAction !== "deactivate";
+          setRidingModeActive(enable);
+          ridingModeRef.current = enable;
+        }
+        if (androidRuntime) {
+          const execRes = await executeDeviceAction(offlineCmd.action);
+          if (execRes.pendingChoice) {
+            pendingChoice = execRes.pendingChoice;
+            pendingNativeChoiceRef.current = execRes.pendingChoice;
+            replyText = execRes.pendingChoice.promptText;
+            finalAction = null;
+          }
+        }
+
+        const offMsg: ChatMessage = {
+          id: assistantId,
+          role: "assistant",
+          text: replyText,
+          timestamp: new Date().toISOString(),
+          deviceAction: finalAction,
+          nativeChoice: pendingChoice,
+        };
+        const upd = [...historyWithUser, offMsg];
+        setMessages(upd);
+        saveChatHistory(upd);
+        busyRef.current = false;
+        if (voiceEnabled && offMsg.text) {
+          await speakReply(offMsg.text);
+        } else {
+          setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+        }
+        return true;
+      };
+
+      // Completely offline -> don't stall on dead TCP socket, run offline device command directly
+      if (netStatus.offline) {
+        const handled = await runOfflineFallback("offline");
+        if (handled) return;
+      }
+
+      let requestTimedOut = false;
+      let chatTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
       try {
         const currentMemories = loadMemories();
         const relevantMemories = selectRelevantMemories(
@@ -595,6 +877,11 @@ export default function UltronHomePage() {
 
         const chatController = new AbortController();
         chatAbortRef.current = chatController;
+        const headerTimeoutMs = netStatus.weak ? 10000 : 28000;
+        chatTimeoutTimer = setTimeout(() => {
+          requestTimedOut = true;
+          chatController.abort();
+        }, headerTimeoutMs);
 
         const resp = await fetch("/api/chat?stream=1", {
           method: "POST",
@@ -628,6 +915,10 @@ export default function UltronHomePage() {
             previousInteractionId: interactionId,
           }),
         });
+        if (chatTimeoutTimer) {
+          clearTimeout(chatTimeoutTimer);
+          chatTimeoutTimer = null;
+        }
 
         if (!resp.ok || !resp.body) {
           const errJson = (await resp.json().catch(() => ({}))) as {
@@ -732,6 +1023,7 @@ export default function UltronHomePage() {
           applyMusicTasteMutation(donePayload.tasteMutation);
         }
 
+        let overridePendingChoice: PendingNativeChoice | null = null;
         if (donePayload?.deviceAction) {
           const action = donePayload.deviceAction;
           if (action.actionType === "riding_mode") {
@@ -743,18 +1035,30 @@ export default function UltronHomePage() {
               setBgListenActive(true);
             }
           }
-          void executeDeviceAction(action).then((execRes) => {
+          if (
+            androidRuntime &&
+            (action.actionType === "call_contact" || action.actionType === "open_app")
+          ) {
+            const execRes = await executeDeviceAction(action);
             recordMediaFromDeviceAction(action, execRes.resolvedUrl);
-            if (action.actionType === "riding_mode") {
-              void getNativeRidingModeStatus().then((st) => {
-                if (st) {
-                  setRidingModeActive(Boolean(st.active));
-                  ridingModeRef.current = Boolean(st.active);
-                  setRidingPermsReady(st.ridingReady !== false);
-                }
-              });
+            if (execRes.pendingChoice) {
+              overridePendingChoice = execRes.pendingChoice;
+              pendingNativeChoiceRef.current = execRes.pendingChoice;
             }
-          });
+          } else {
+            void executeDeviceAction(action).then((execRes) => {
+              recordMediaFromDeviceAction(action, execRes.resolvedUrl);
+              if (action.actionType === "riding_mode") {
+                void getNativeRidingModeStatus().then((st) => {
+                  if (st) {
+                    setRidingModeActive(Boolean(st.active));
+                    ridingModeRef.current = Boolean(st.active);
+                    setRidingPermsReady(st.ridingReady !== false);
+                  }
+                });
+              }
+            });
+          }
         }
 
         if (donePayload && "webSession" in donePayload) {
@@ -763,8 +1067,12 @@ export default function UltronHomePage() {
           setActiveWebSession(nextSess);
         }
 
-        const finalText =
-          donePayload?.reply || streamedText.trim() || "Systems ready, Boss.";
+        const finalText = overridePendingChoice
+          ? overridePendingChoice.promptText
+          : donePayload?.reply || streamedText.trim() || "Systems ready, Boss.";
+        const effectiveTtsText = overridePendingChoice
+          ? undefined
+          : donePayload?.ttsText;
 
         const assistantMsg: ChatMessage = {
           id: assistantId,
@@ -776,7 +1084,10 @@ export default function UltronHomePage() {
           reminderAction: donePayload?.reminderAction || null,
           documentAction: donePayload?.documentAction || null,
           uiDesignAction: donePayload?.uiDesignAction || null,
-          deviceAction: donePayload?.deviceAction || null,
+          deviceAction: overridePendingChoice
+            ? null
+            : donePayload?.deviceAction || null,
+          nativeChoice: overridePendingChoice,
           savedMemoriesCount: savedCount,
         };
 
@@ -787,18 +1098,30 @@ export default function UltronHomePage() {
         busyRef.current = false;
         chatAbortRef.current = null;
         if (voiceEnabled && assistantMsg.text) {
-          await speakReply(assistantMsg.text, donePayload?.ttsText);
+          await speakReply(assistantMsg.text, effectiveTtsText);
         } else {
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
         }
       } catch (err) {
+        if (chatTimeoutTimer) {
+          clearTimeout(chatTimeoutTimer);
+          chatTimeoutTimer = null;
+        }
         chatAbortRef.current = null;
-        busyRef.current = false;
-        if (err instanceof DOMException && err.name === "AbortError") {
+        if (err instanceof DOMException && err.name === "AbortError" && !requestTimedOut) {
+          busyRef.current = false;
           setMessages(historyWithUser);
           saveChatHistory(historyWithUser);
           return;
         }
+
+        // Fall back to local offline commands only when network actually timed out or failed
+        const handledOffline = await runOfflineFallback(
+          requestTimedOut ? "timeout" : "network"
+        );
+        if (handledOffline) return;
+
+        busyRef.current = false;
         const errMsg =
           err instanceof Error ? err.message : "Communication link disrupted.";
         setStatusError(errMsg);
@@ -816,6 +1139,7 @@ export default function UltronHomePage() {
     },
     [
       androidRuntime,
+      handleSelectNativeChoice,
       interactionId,
       messages,
       pendingAttachments,
@@ -2656,6 +2980,45 @@ export default function UltronHomePage() {
                       minute: "2-digit",
                     })}
                     )
+                  </div>
+                )}
+
+                {msg.nativeChoice && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-[11px] font-mono text-amber-100">
+                    {msg.nativeChoice.kind === "sim" &&
+                      msg.nativeChoice.simOptions?.map((sim) => (
+                        <button
+                          key={sim.slotIndex}
+                          type="button"
+                          onClick={() =>
+                            void handleSelectNativeChoice(
+                              msg.nativeChoice as PendingNativeChoice,
+                              { sim }
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2.5 py-1 text-[11px] text-emerald-100 hover:bg-emerald-500/35 transition cursor-pointer"
+                        >
+                          <Phone className="w-3 h-3" />
+                          {sim.label}
+                        </button>
+                      ))}
+                    {msg.nativeChoice.kind === "app" &&
+                      msg.nativeChoice.appOptions?.map((appOpt, idx) => (
+                        <button
+                          key={`${appOpt.packageName}-${appOpt.userSerial}`}
+                          type="button"
+                          onClick={() =>
+                            void handleSelectNativeChoice(
+                              msg.nativeChoice as PendingNativeChoice,
+                              { app: appOpt }
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/50 bg-cyan-500/20 px-2.5 py-1 text-[11px] text-cyan-100 hover:bg-cyan-500/35 transition cursor-pointer"
+                        >
+                          <Smartphone className="w-3 h-3" />
+                          {idx + 1}. {appOpt.label}
+                        </button>
+                      ))}
                   </div>
                 )}
 

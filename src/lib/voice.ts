@@ -1,6 +1,8 @@
 "use client";
 
 import { loadPg13Enabled, loadVoiceGender, loadWakeWord } from "./memory";
+import { speakOfflineNative, stopOfflineSpeechNative } from "./native-bridge";
+import { getNetworkQuality } from "./offline-commands";
 import type { VoiceGender } from "./types";
 
 export interface SpeechRecognitionEventLike {
@@ -674,6 +676,14 @@ export function stopSpeaking(): void {
     activePcmCtx.close().catch(() => {});
     activePcmCtx = null;
   }
+  stopOfflineSpeechNative();
+  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // Ignore synthesis cancel error
+    }
+  }
   if (activePlaybackCancel) {
     const finish = activePlaybackCancel;
     activePlaybackCancel = null;
@@ -804,9 +814,75 @@ export interface SpeakOptions {
   onError?: (err: string) => void;
 }
 
+async function speakWithOfflineFallback(
+  text: string,
+  options: SpeakOptions,
+  signal: AbortSignal
+): Promise<boolean> {
+  if (signal.aborted) return false;
+  const clean = text.replace(/[*#_`~]/g, " ").replace(/\s+/g, " ").trim();
+  if (!clean) return false;
+  const voiceGender = options.voiceGender || loadVoiceGender();
+
+  options.onStart?.();
+  options.onLevel?.(0.32);
+
+  // 1. Prefer Android native TextToSpeech engine inside Capacitor APK
+  const nativeSpoken = await speakOfflineNative(clean, voiceGender);
+  if (signal.aborted) {
+    options.onLevel?.(0);
+    return false;
+  }
+  if (nativeSpoken) {
+    options.onLevel?.(0);
+    options.onEnd?.();
+    return true;
+  }
+
+  // 2. Fallback to browser Web Speech API (desktop/mobile browser offline/weak net)
+  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    const spoken = await new Promise<boolean>((resolve) => {
+      try {
+        const synth = window.speechSynthesis;
+        synth.cancel();
+        const utter = new SpeechSynthesisUtterance(clean);
+        utter.lang = "en-IN";
+        utter.rate = 1.02;
+        utter.pitch = voiceGender === "female" ? 1.08 : 0.88;
+        let done = false;
+        const finish = (ok: boolean) => {
+          if (done) return;
+          done = true;
+          clearTimeout(guard);
+          resolve(ok);
+        };
+        const guard = setTimeout(() => finish(true), 14000);
+        utter.onend = () => finish(true);
+        utter.onerror = () => finish(false);
+        synth.speak(utter);
+      } catch {
+        resolve(false);
+      }
+    });
+    if (signal.aborted) {
+      options.onLevel?.(0);
+      return false;
+    }
+    if (spoken) {
+      options.onLevel?.(0);
+      options.onEnd?.();
+      return true;
+    }
+  }
+
+  options.onLevel?.(0);
+  return false;
+}
+
 /**
  * Streams neural TTS audio from /api/tts using MediaSource (for MP3 streams)
  * or Web Audio PCM playback (for Gemini fallback) with Blob fallback on iOS Safari.
+ * Automatically falls back to offline device TTS ONLY when offline or /api/tts stalls/fails.
  */
 export async function speakWithElevenLabs(
   text: string,
@@ -821,9 +897,27 @@ export async function speakWithElevenLabs(
 
   const controller = new AbortController();
   activeAbort = controller;
+  const net = getNetworkQuality();
+  let timedOut = false;
+  let ttsTimer: ReturnType<typeof setTimeout> | null = null;
 
   try {
+    if (net.offline) {
+      const ok = await speakWithOfflineFallback(cleanText, options, controller.signal);
+      if (!ok && !controller.signal.aborted) {
+        options.onError?.("Offline voice synthesis unavailable on this device.");
+        options.onEnd?.();
+      }
+      return;
+    }
+
     const voiceGender = options.voiceGender || loadVoiceGender();
+    const firstByteTimeoutMs = net.weak ? 3200 : 7500;
+    ttsTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, firstByteTimeoutMs);
+
     const resp = await fetch("/api/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -835,6 +929,10 @@ export async function speakWithElevenLabs(
       }),
       signal: controller.signal,
     });
+    if (ttsTimer) {
+      clearTimeout(ttsTimer);
+      ttsTimer = null;
+    }
 
     if (!resp.ok || !resp.body) {
       const errData = (await resp.json().catch(() => ({}))) as {
@@ -1081,11 +1179,28 @@ export async function speakWithElevenLabs(
       });
     }
   } catch (err) {
+    if (ttsTimer) {
+      clearTimeout(ttsTimer);
+      ttsTimer = null;
+    }
     activePlaybackCancel = null;
-    if (controller.signal.aborted) {
+    if (controller.signal.aborted && !timedOut) {
       options.onLevel?.(0);
       return;
     }
+
+    // Weak network / timeout / upstream TTS failure -> try offline device TTS fallback
+    const fallbackCtrl = new AbortController();
+    activeAbort = fallbackCtrl;
+    const offlineOk = await speakWithOfflineFallback(
+      cleanText,
+      options,
+      fallbackCtrl.signal
+    );
+    if (offlineOk || fallbackCtrl.signal.aborted) {
+      return;
+    }
+
     const msg = err instanceof Error ? err.message : "Voice synthesis error";
     options.onLevel?.(0);
     options.onError?.(msg);

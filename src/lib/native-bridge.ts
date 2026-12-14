@@ -1,6 +1,13 @@
 "use client";
 
-import type { DeviceActionSpec, ReminderItem, VoiceGender } from "./types";
+import type {
+  DeviceActionSpec,
+  NativeAppOption,
+  NativeSimOption,
+  PendingNativeChoice,
+  ReminderItem,
+  VoiceGender,
+} from "./types";
 
 export interface NativePermissionStatus {
   notifications: boolean;
@@ -18,10 +25,13 @@ export interface NativeRidingStatus extends NativePermissionStatus {
 export interface CallContactResult {
   initiated: boolean;
   displayName?: string;
+  phoneNumber?: string;
   notFound?: boolean;
   needPermission?: boolean;
   callAlreadyActive?: boolean;
   usedDialerFallback?: boolean;
+  needsChoice?: boolean;
+  simOptions?: NativeSimOption[];
 }
 
 export interface NativeRingtoneSettings {
@@ -74,7 +84,15 @@ interface UltronAlarmPlugin {
   launchApp?: (options: {
     appName: string;
     fallbackUrl?: string;
-  }) => Promise<{ opened: boolean; packageName?: string; usedFallbackUrl?: boolean }>;
+    selectedPackage?: string;
+    userSerial?: number;
+  }) => Promise<{
+    opened: boolean;
+    packageName?: string;
+    usedFallbackUrl?: boolean;
+    needsChoice?: boolean;
+    appOptions?: NativeAppOption[];
+  }>;
   playMedia?: (options: {
     query: string;
     appName?: string;
@@ -110,9 +128,19 @@ interface UltronAlarmPlugin {
   }) => Promise<NativeRidingStatus>;
   getRidingModeStatus?: () => Promise<NativeRidingStatus>;
   requestRidingPermissions?: () => Promise<NativeRidingStatus>;
-  callContact?: (options: { name: string }) => Promise<CallContactResult>;
+  callContact?: (options: {
+    name: string;
+    simHint?: string;
+    simSlot?: number;
+    phoneNumber?: string;
+  }) => Promise<CallContactResult>;
   acceptIncomingCall?: () => Promise<{ accepted: boolean }>;
   declineIncomingCall?: () => Promise<{ declined: boolean }>;
+  speakOffline?: (options: {
+    text: string;
+    voiceGender?: VoiceGender;
+  }) => Promise<{ spoken: boolean }>;
+  stopOfflineSpeech?: () => Promise<{ stopped: boolean }>;
 }
 
 interface CapacitorWindow extends Window {
@@ -414,14 +442,42 @@ export async function requestNativeRidingPermissions(): Promise<NativeRidingStat
   }
 }
 
-export async function callNativeContact(name: string): Promise<CallContactResult | null> {
+export async function callNativeContact(
+  name: string,
+  options?: { simHint?: string; simSlot?: number; phoneNumber?: string }
+): Promise<CallContactResult | null> {
   const plugin = getUltronAlarmPlugin();
   if (!plugin || !plugin.callContact) return null;
   try {
-    return await plugin.callContact({ name });
+    return await plugin.callContact({
+      name,
+      ...(options?.simHint ? { simHint: options.simHint } : {}),
+      ...(options?.simSlot ? { simSlot: options.simSlot } : {}),
+      ...(options?.phoneNumber ? { phoneNumber: options.phoneNumber } : {}),
+    });
   } catch {
     return null;
   }
+}
+
+export async function speakOfflineNative(
+  text: string,
+  voiceGender: VoiceGender = "male"
+): Promise<boolean> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.speakOffline) return false;
+  try {
+    const res = await plugin.speakOffline({ text, voiceGender });
+    return Boolean(res?.spoken);
+  } catch {
+    return false;
+  }
+}
+
+export function stopOfflineSpeechNative(): void {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !plugin.stopOfflineSpeech) return;
+  void plugin.stopOfflineSpeech().catch(() => {});
 }
 
 export async function startGoogleOAuthLogin(relativeLoginPath: string): Promise<void> {
@@ -613,6 +669,7 @@ export async function executeDeviceAction(
   executed: boolean;
   usedFallback?: boolean;
   resolvedUrl: string;
+  pendingChoice?: PendingNativeChoice;
 }> {
   const resolvedUrl = resolveDeviceActionUrl(action);
   const plugin = getUltronAlarmPlugin();
@@ -630,7 +687,26 @@ export async function executeDeviceAction(
       if (action.actionType === "call_contact") {
         if (plugin.callContact) {
           const contactTarget = action.contactQuery || action.query || action.targetName;
-          const res = await plugin.callContact({ name: contactTarget });
+          const res = await plugin.callContact({
+            name: contactTarget,
+            ...(action.simHint ? { simHint: action.simHint } : {}),
+            ...(action.simSlot ? { simSlot: action.simSlot } : {}),
+          });
+          if (res?.needsChoice && res.simOptions && res.simOptions.length >= 2) {
+            const cName = res.displayName || contactTarget;
+            const listStr = res.simOptions.map((s) => s.label).join(" ya ");
+            return {
+              executed: false,
+              resolvedUrl,
+              pendingChoice: {
+                kind: "sim",
+                contactName: cName,
+                phoneNumber: res.phoneNumber,
+                simOptions: res.simOptions,
+                promptText: `Do SIM hain Boss: ${listStr} — ${cName} ko kis SIM se call karu?`,
+              },
+            };
+          }
           return {
             executed: Boolean(res?.initiated),
             usedFallback: Boolean(res?.usedDialerFallback),
@@ -647,10 +723,29 @@ export async function executeDeviceAction(
         return { executed: false, resolvedUrl };
       }
       if (action.actionType === "open_app" && plugin.launchApp) {
+        const requestedName = action.appHint || action.targetName;
         const res = await plugin.launchApp({
-          appName: action.appHint || action.targetName,
+          appName: requestedName,
           fallbackUrl: resolvedUrl,
+          ...(action.selectedPackage ? { selectedPackage: action.selectedPackage } : {}),
+          ...(typeof action.userSerial === "number" ? { userSerial: action.userSerial } : {}),
         });
+        if (res?.needsChoice && res.appOptions && res.appOptions.length >= 2) {
+          const listStr = res.appOptions
+            .map((opt, idx) => `${idx + 1}) ${opt.label}`)
+            .join(" ya ");
+          return {
+            executed: false,
+            resolvedUrl,
+            pendingChoice: {
+              kind: "app",
+              appName: requestedName,
+              fallbackUrl: resolvedUrl,
+              appOptions: res.appOptions,
+              promptText: `Aapke phone mein ${res.appOptions.length} apps mile hain Boss: ${listStr} — kaunsa open karu?`,
+            },
+          };
+        }
         return {
           executed: Boolean(res?.opened),
           usedFallback: Boolean(res?.usedFallbackUrl),

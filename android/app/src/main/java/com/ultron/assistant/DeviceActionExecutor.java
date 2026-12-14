@@ -1,21 +1,32 @@
 package com.ultron.assistant;
 
 import android.app.SearchManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.LauncherActivityInfo;
+import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Process;
 import android.os.SystemClock;
+import android.os.UserHandle;
+import android.os.UserManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.KeyEvent;
 import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.json.JSONObject;
 
 /**
@@ -75,11 +86,37 @@ public final class DeviceActionExecutor {
         KNOWN_PACKAGES.put("chatgpt", "com.openai.chatgpt");
     }
 
+    public static final class AppCandidate {
+        public final String label;
+        public final String packageName;
+        public final long userSerial;
+        public final boolean isClonedProfile;
+
+        public AppCandidate(
+            String label,
+            String packageName,
+            long userSerial,
+            boolean isClonedProfile
+        ) {
+            this.label = label != null ? label : "";
+            this.packageName = packageName != null ? packageName : "";
+            this.userSerial = userSerial;
+            this.isClonedProfile = isClonedProfile;
+        }
+    }
+
     public static final class ActionResult {
         public final boolean opened;
         public final String packageName;
         public final boolean usedFallbackUrl;
         public final Intent fallbackIntent;
+        public final boolean needsSimChoice;
+        public final String simContactName;
+        public final String simPhoneNumber;
+        public final List<RidingCallManager.SimSlot> simOptions;
+        public final boolean needsAppChoice;
+        public final String requestedAppName;
+        public final List<AppCandidate> appOptions;
 
         public ActionResult(
             boolean opened,
@@ -91,6 +128,64 @@ public final class DeviceActionExecutor {
             this.packageName = packageName;
             this.usedFallbackUrl = usedFallbackUrl;
             this.fallbackIntent = fallbackIntent;
+            this.needsSimChoice = false;
+            this.simContactName = "";
+            this.simPhoneNumber = "";
+            this.simOptions = Collections.emptyList();
+            this.needsAppChoice = false;
+            this.requestedAppName = "";
+            this.appOptions = Collections.emptyList();
+        }
+
+        public static ActionResult forSimChoice(
+            String contactName,
+            String phoneNumber,
+            List<RidingCallManager.SimSlot> options
+        ) {
+            return new ActionResult(true, contactName, phoneNumber, options);
+        }
+
+        public static ActionResult forAppChoice(
+            String appName,
+            List<AppCandidate> options
+        ) {
+            return new ActionResult(appName, options);
+        }
+
+        private ActionResult(
+            boolean needsSimChoice,
+            String simContactName,
+            String simPhoneNumber,
+            List<RidingCallManager.SimSlot> simOptions
+        ) {
+            this.opened = false;
+            this.packageName = "";
+            this.usedFallbackUrl = false;
+            this.fallbackIntent = null;
+            this.needsSimChoice = needsSimChoice;
+            this.simContactName = simContactName != null ? simContactName : "";
+            this.simPhoneNumber = simPhoneNumber != null ? simPhoneNumber : "";
+            this.simOptions = simOptions != null ? simOptions : Collections.emptyList();
+            this.needsAppChoice = false;
+            this.requestedAppName = "";
+            this.appOptions = Collections.emptyList();
+        }
+
+        private ActionResult(
+            String requestedAppName,
+            List<AppCandidate> appOptions
+        ) {
+            this.opened = false;
+            this.packageName = "";
+            this.usedFallbackUrl = false;
+            this.fallbackIntent = null;
+            this.needsSimChoice = false;
+            this.simContactName = "";
+            this.simPhoneNumber = "";
+            this.simOptions = Collections.emptyList();
+            this.needsAppChoice = true;
+            this.requestedAppName = requestedAppName != null ? requestedAppName : "";
+            this.appOptions = appOptions != null ? appOptions : Collections.emptyList();
         }
     }
 
@@ -250,11 +345,219 @@ public final class DeviceActionExecutor {
         return null;
     }
 
+    private static boolean containsDualModifier(String lower) {
+        return lower.matches(".*\\b(dual|clone|cloned|parallel|work|second|2nd|dusra|dusri|doosra|doosri|2)\\b.*");
+    }
+
+    private static boolean containsPrimaryModifier(String lower) {
+        return lower.matches(".*\\b(main|original|primary|first|1st|pehla|pehli|1)\\b.*");
+    }
+
+    private static String stripDualModifiers(String lower) {
+        return lower
+            .replaceAll("\\b(dual|clone|cloned|parallel|work|second|2nd|dusra|dusri|doosra|doosri|main|original|primary|first|1st|pehla|pehli|wala|wali|app|copy|version|1|2)\\b", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+    }
+
+    public static List<AppCandidate> findMatchingAppCandidates(Context ctx, String appHint) {
+        List<AppCandidate> matches = new ArrayList<>();
+        if (ctx == null || appHint == null || appHint.trim().isEmpty()) return matches;
+        String clean = appHint.trim().toLowerCase(Locale.ROOT);
+        if ("what's app".equals(clean) || "whats app".equals(clean) || "what app".equals(clean)) {
+            clean = "whatsapp";
+        }
+        String stripped = stripDualModifiers(clean);
+        if (!stripped.isEmpty()) clean = stripped;
+        clean = clean.replace("what's app", "whatsapp").replace("whats app", "whatsapp").trim();
+        String compact = clean.replaceAll("[\\s'\\-_]+", "");
+        if ("settings".equals(clean) || "camera".equals(clean)) return matches;
+
+        PackageManager pm = ctx.getPackageManager();
+        long primarySerial = -1L;
+
+        // Gather all launchable entries across User 0 + Dual/Clone/Work profiles via LauncherApps
+        List<AppCandidate> allLaunchables = new ArrayList<>();
+        Set<String> seenKeys = new HashSet<>();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                LauncherApps la = (LauncherApps) ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE);
+                UserManager um = (UserManager) ctx.getSystemService(Context.USER_SERVICE);
+                if (la != null && um != null) {
+                    UserHandle myUser = Process.myUserHandle();
+                    primarySerial = um.getSerialNumberForUser(myUser);
+                    List<UserHandle> profiles = um.getUserProfiles();
+                    for (UserHandle uh : profiles) {
+                        long serial = um.getSerialNumberForUser(uh);
+                        boolean cloned = !uh.equals(myUser);
+                        List<LauncherActivityInfo> acts = la.getActivityList(null, uh);
+                        for (LauncherActivityInfo info : acts) {
+                            if (info == null || info.getApplicationInfo() == null) continue;
+                            String pkg = info.getApplicationInfo().packageName;
+                            String key = pkg + "@" + serial;
+                            if (seenKeys.contains(key)) continue;
+                            seenKeys.add(key);
+                            CharSequence cs = info.getLabel();
+                            String label = cs != null ? cs.toString().trim() : pkg;
+                            allLaunchables.add(new AppCandidate(label, pkg, serial, cloned));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // Fallback to PackageManager if LauncherApps didn't populate User 0
+        if (allLaunchables.isEmpty()) {
+            try {
+                Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
+                mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> apps = pm.queryIntentActivities(mainIntent, 0);
+                for (ResolveInfo info : apps) {
+                    if (info.activityInfo == null) continue;
+                    String pkg = info.activityInfo.packageName;
+                    String key = pkg + "@-1";
+                    if (seenKeys.contains(key)) continue;
+                    seenKeys.add(key);
+                    CharSequence cs = info.loadLabel(pm);
+                    String label = cs != null ? cs.toString().trim() : pkg;
+                    allLaunchables.add(new AppCandidate(label, pkg, -1L, false));
+                }
+            } catch (Exception ignored) {}
+        }
+
+        boolean explicitPkgQuery = clean.contains(".");
+        String knownPkg = KNOWN_PACKAGES.get(clean);
+        boolean isYtFamilyQuery = compact.equals("youtube") || compact.equals("yt")
+            || compact.contains("revanced") || compact.contains("rvx") || compact.equals("vanced");
+        String preferredYtPkg = isYtFamilyQuery ? resolveBestYouTubePackage(ctx) : null;
+
+        // Collect matching candidates
+        for (AppCandidate cand : allLaunchables) {
+            String rawLabel = cand.label.trim();
+            String lLower = rawLabel.toLowerCase(Locale.ROOT);
+            String lCompact = lLower.replaceAll("[\\s'\\-_]+", "");
+            String pkgLower = cand.packageName.toLowerCase(Locale.ROOT);
+
+            boolean matched = false;
+            if (explicitPkgQuery) {
+                matched = pkgLower.equals(clean);
+            } else if (isYtFamilyQuery && preferredYtPkg != null) {
+                // Keep Boss's ReVanced preference for YouTube unless Boss has dual clones of it
+                matched = pkgLower.equals(preferredYtPkg.toLowerCase(Locale.ROOT));
+            } else if (knownPkg != null && pkgLower.equals(knownPkg)) {
+                matched = true;
+            } else if (lLower.equals(clean) || lCompact.equals(compact)) {
+                matched = true;
+            } else if ("whatsapp".equals(compact) && ("com.whatsapp".equals(pkgLower) || "com.whatsapp.w4b".equals(pkgLower))) {
+                matched = true;
+            } else if ("telegram".equals(compact) && ("org.telegram.messenger".equals(pkgLower) || "org.thunderdog.challegram".equals(pkgLower) || lLower.startsWith("telegram"))) {
+                matched = true;
+            } else if ("instagram".equals(compact) && (pkgLower.startsWith("com.instagram.") || lLower.equals("instagram") || lLower.startsWith("instagram "))) {
+                matched = true;
+            } else if ("facebook".equals(compact) && (pkgLower.equals("com.facebook.katana") || pkgLower.equals("com.facebook.lite") || lLower.equals("facebook") || lLower.equals("facebook lite"))) {
+                matched = true;
+            } else if (clean.length() >= 3 && (lLower.equals(clean) || lLower.startsWith(clean + " ") || lLower.startsWith(clean + " ("))) {
+                // Avoid generic "google" expanding to unrelated Google Drive/Docs/Photos when exact "Google" matches
+                if (!"google".equals(clean)) {
+                    matched = true;
+                }
+            }
+
+            if (matched) {
+                matches.add(cand);
+            }
+        }
+
+        if (matches.size() <= 1) return matches;
+
+        // Friendly label disambiguation when same package appears across User 0 + Clone profile
+        Map<String, Integer> pkgCount = new HashMap<>();
+        for (AppCandidate c : matches) {
+            Integer prev = pkgCount.get(c.packageName);
+            pkgCount.put(c.packageName, prev != null ? prev + 1 : 1);
+        }
+        List<AppCandidate> labeled = new ArrayList<>(matches.size());
+        for (AppCandidate c : matches) {
+            Integer count = pkgCount.get(c.packageName);
+            String finalLabel = c.label;
+            if (count != null && count > 1) {
+                if (c.isClonedProfile && !finalLabel.toLowerCase(Locale.ROOT).contains("dual")
+                        && !finalLabel.toLowerCase(Locale.ROOT).contains("clone")) {
+                    finalLabel = finalLabel + " (Dual)";
+                } else if (!c.isClonedProfile && !finalLabel.toLowerCase(Locale.ROOT).contains("main")) {
+                    finalLabel = finalLabel + " (Main)";
+                }
+            } else if (c.isClonedProfile && !finalLabel.toLowerCase(Locale.ROOT).contains("dual")) {
+                finalLabel = finalLabel + " (Dual)";
+            }
+            labeled.add(new AppCandidate(finalLabel, c.packageName, c.userSerial, c.isClonedProfile));
+        }
+        return labeled;
+    }
+
+    public static boolean launchAppCandidate(Context ctx, AppCandidate candidate) {
+        if (ctx == null || candidate == null || candidate.packageName.isEmpty()) return false;
+        boolean allowLegacyFallback = !candidate.isClonedProfile;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && candidate.userSerial >= 0L) {
+            try {
+                LauncherApps la = (LauncherApps) ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE);
+                UserManager um = (UserManager) ctx.getSystemService(Context.USER_SERVICE);
+                if (la != null && um != null) {
+                    UserHandle uh = um.getUserForSerialNumber(candidate.userSerial);
+                    if (uh != null && Process.myUserHandle().equals(uh)) {
+                        allowLegacyFallback = true;
+                    }
+                    if (uh != null) {
+                        List<LauncherActivityInfo> acts = la.getActivityList(candidate.packageName, uh);
+                        if (acts != null && !acts.isEmpty()) {
+                            ComponentName comp = acts.get(0).getComponentName();
+                            la.startMainActivity(comp, uh, null, null);
+                            return true;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        if (allowLegacyFallback) {
+            try {
+                Intent launchIntent = ctx.getPackageManager().getLaunchIntentForPackage(candidate.packageName);
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(launchIntent);
+                    return true;
+                }
+            } catch (Exception ignored) {}
+        }
+        return false;
+    }
+
     public static ActionResult launchApp(Context ctx, String appName, String fallbackUrl) {
+        return launchAppSpecific(ctx, appName, fallbackUrl, null, -1L);
+    }
+
+    public static ActionResult launchAppSpecific(
+        Context ctx,
+        String appName,
+        String fallbackUrl,
+        String explicitPackage,
+        long explicitUserSerial
+    ) {
         String clean = appName != null ? appName.trim().toLowerCase(Locale.ROOT) : "";
         Intent pendingFallback = null;
 
         try {
+            if (explicitPackage != null && !explicitPackage.trim().isEmpty()) {
+                AppCandidate target = new AppCandidate(
+                    appName != null ? appName : explicitPackage,
+                    explicitPackage.trim(),
+                    explicitUserSerial,
+                    explicitUserSerial >= 0L
+                );
+                if (launchAppCandidate(ctx, target)) {
+                    return new ActionResult(true, target.packageName, false, null);
+                }
+            }
+
             if ("settings".equals(clean)) {
                 Intent stIntent = new Intent(Settings.ACTION_SETTINGS);
                 stIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -268,6 +571,48 @@ public final class DeviceActionExecutor {
                 pendingFallback = camIntent;
                 ctx.startActivity(camIntent);
                 return new ActionResult(true, "", false, camIntent);
+            }
+
+            List<AppCandidate> candidates = findMatchingAppCandidates(ctx, clean);
+            if (candidates.size() >= 2) {
+                AppCandidate preselected = null;
+                if (containsDualModifier(clean)) {
+                    for (AppCandidate c : candidates) {
+                        if (c.isClonedProfile
+                                || c.label.toLowerCase(Locale.ROOT).contains("dual")
+                                || c.label.toLowerCase(Locale.ROOT).contains("business")) {
+                            preselected = c;
+                            break;
+                        }
+                    }
+                    if (preselected == null) preselected = candidates.get(1);
+                } else if (containsPrimaryModifier(clean)) {
+                    for (AppCandidate c : candidates) {
+                        if (!c.isClonedProfile) {
+                            preselected = c;
+                            break;
+                        }
+                    }
+                    if (preselected == null) preselected = candidates.get(0);
+                }
+
+                if (preselected != null) {
+                    if (launchAppCandidate(ctx, preselected)) {
+                        return new ActionResult(true, preselected.packageName, false, null);
+                    }
+                } else {
+                    return ActionResult.forAppChoice(
+                        !appName.trim().isEmpty() ? appName.trim() : clean,
+                        candidates
+                    );
+                }
+            } else if (candidates.size() == 1) {
+                AppCandidate sole = candidates.get(0);
+                if (launchAppCandidate(ctx, sole)) {
+                    Intent fi = ctx.getPackageManager().getLaunchIntentForPackage(sole.packageName);
+                    if (fi != null) fi.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    return new ActionResult(true, sole.packageName, false, fi);
+                }
             }
 
             String pkg = resolvePackageName(ctx, clean);
@@ -491,11 +836,18 @@ public final class DeviceActionExecutor {
 
         if ("call_contact".equals(actionType)) {
             String contactQuery = actionObj.optString("contactQuery", !query.isEmpty() ? query : targetName);
+            String simHint = actionObj.optString("simHint", "");
+            int simSlot = actionObj.optInt("simSlot", 0);
             RidingCallManager.ContactMatch match = RidingCallManager.findContactByNameOrNumber(ctx, contactQuery);
             if (match == null) {
                 return new ActionResult(false, "", false, null);
             }
-            RidingCallManager.CallPlaceResult callRes = RidingCallManager.placeCall(ctx, match.phoneNumber, match.displayName);
+            RidingCallManager.CallPlaceResult callRes = RidingCallManager.placeCallWithSimHint(
+                ctx, match.phoneNumber, match.displayName, simHint, simSlot
+            );
+            if (callRes.needsSimChoice) {
+                return ActionResult.forSimChoice(match.displayName, match.phoneNumber, callRes.simOptions);
+            }
             return new ActionResult(callRes.initiated, "", callRes.usedDialerFallback, callRes.intent);
         }
 

@@ -43,12 +43,25 @@
   <body>
     <div class="card">
       <h2>ULTRON CORE</h2>
-      <p>
-        Connecting to Ultron server... Make sure mobile data or Wi-Fi is active.
+      <p id="net-msg">
+        Connecting to Ultron server... Make sure mobile data or Wi-Fi is active. Background voice ("Hey Ultron") and offline alarms stay ready even without internet.
       </p>
-      <button onclick="window.location.replace('https://ultron-seven-beta.vercel.app')">
+      <button onclick="retryUltronConnect()">
         Retry Connection
       </button>
     </div>
+    <script>
+      function retryUltronConnect() {
+        var msg = document.getElementById("net-msg");
+        if (msg) msg.textContent = "Reconnecting to Ultron core...";
+        window.location.replace("https://ultron-seven-beta.vercel.app");
+      }
+      window.addEventListener("online", function () {
+        setTimeout(retryUltronConnect, 600);
+      });
+      setInterval(function () {
+        if (navigator.onLine) retryUltronConnect();
+      }, 6000);
+    </script>
   </body>
 </html>

@@ -11,8 +11,12 @@ import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -26,12 +30,20 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.UUID;
 import org.json.JSONObject;
 
 @CapacitorPlugin(name = "UltronAlarm")
 public class UltronAlarmPlugin extends Plugin {
     private static final int REQ_CODE_PERMS = 9101;
+    private TextToSpeech offlineTts = null;
+    private volatile boolean offlineTtsReady = false;
+    private volatile String activeOfflineUttId = "";
+    private final Object offlineLock = new Object();
+    private PluginCall pendingSpeakCall = null;
+    private final Handler pluginHandler = new Handler(Looper.getMainLooper());
 
     @PluginMethod
     public void scheduleCallAlarm(PluginCall call) {
@@ -337,8 +349,16 @@ public class UltronAlarmPlugin extends Plugin {
     public void launchApp(PluginCall call) {
         String appName = call.getString("appName", "");
         String fallbackUrl = call.getString("fallbackUrl", "");
-        DeviceActionExecutor.ActionResult res =
-            DeviceActionExecutor.launchApp(getContext(), appName, fallbackUrl);
+        String selectedPackage = call.getString("selectedPackage", "");
+        long userSerial = call.getData() != null ? call.getData().optLong("userSerial", -1L) : -1L;
+
+        DeviceActionExecutor.ActionResult res = DeviceActionExecutor.launchAppSpecific(
+            getContext(),
+            appName,
+            fallbackUrl,
+            selectedPackage,
+            userSerial
+        );
         JSObject ret = new JSObject();
         ret.put("opened", res.opened);
         if (res.packageName != null && !res.packageName.isEmpty()) {
@@ -346,6 +366,19 @@ public class UltronAlarmPlugin extends Plugin {
         }
         if (res.usedFallbackUrl) {
             ret.put("usedFallbackUrl", true);
+        }
+        if (res.needsAppChoice && res.appOptions != null && !res.appOptions.isEmpty()) {
+            ret.put("needsChoice", true);
+            JSArray arr = new JSArray();
+            for (DeviceActionExecutor.AppCandidate c : res.appOptions) {
+                JSObject o = new JSObject();
+                o.put("label", c.label);
+                o.put("packageName", c.packageName);
+                o.put("userSerial", c.userSerial);
+                o.put("isClonedProfile", c.isClonedProfile);
+                arr.put(o);
+            }
+            ret.put("appOptions", arr);
         }
         call.resolve(ret);
     }
@@ -619,14 +652,29 @@ public class UltronAlarmPlugin extends Plugin {
     public void callContact(PluginCall call) {
         Context ctx = getContext();
         String nameOrNum = call.getString("name", "");
+        String simHint = call.getString("simHint", "");
+        Integer simSlotObj = call.getInt("simSlot", 0);
+        int simSlot = simSlotObj != null ? simSlotObj : 0;
+        String directPhone = call.getString("phoneNumber", "");
+
         JSObject ret = new JSObject();
-        if (nameOrNum == null || nameOrNum.trim().isEmpty()) {
+        if ((nameOrNum == null || nameOrNum.trim().isEmpty())
+                && (directPhone == null || directPhone.trim().isEmpty())) {
             ret.put("initiated", false);
             call.resolve(ret);
             return;
         }
-        RidingCallManager.ContactMatch match =
-            RidingCallManager.findContactByNameOrNumber(ctx, nameOrNum);
+
+        RidingCallManager.ContactMatch match;
+        if (directPhone != null && !directPhone.trim().isEmpty()) {
+            String safeName = (nameOrNum != null && !nameOrNum.trim().isEmpty())
+                ? nameOrNum.trim()
+                : directPhone.trim();
+            match = new RidingCallManager.ContactMatch(safeName, directPhone.trim());
+        } else {
+            match = RidingCallManager.findContactByNameOrNumber(ctx, nameOrNum);
+        }
+
         if (match == null) {
             boolean hasContacts = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS)
                 == PackageManager.PERMISSION_GRANTED;
@@ -636,8 +684,37 @@ public class UltronAlarmPlugin extends Plugin {
             call.resolve(ret);
             return;
         }
-        RidingCallManager.CallPlaceResult res =
-            RidingCallManager.placeCall(ctx, match.phoneNumber, match.displayName);
+
+        if (simHint == null || simHint.trim().isEmpty()) {
+            simHint = RidingCallManager.extractSimHint(nameOrNum);
+        }
+
+        RidingCallManager.CallPlaceResult res = RidingCallManager.placeCallWithSimHint(
+            ctx,
+            match.phoneNumber,
+            match.displayName,
+            simHint,
+            simSlot
+        );
+        if (res.needsSimChoice && res.simOptions != null && !res.simOptions.isEmpty()) {
+            ret.put("initiated", false);
+            ret.put("needsChoice", true);
+            ret.put("displayName", match.displayName);
+            ret.put("phoneNumber", match.phoneNumber);
+            ret.put("callAlreadyActive", res.callAlreadyActive);
+            JSArray arr = new JSArray();
+            for (RidingCallManager.SimSlot slot : res.simOptions) {
+                JSObject o = new JSObject();
+                o.put("slotIndex", slot.slotIndex);
+                o.put("label", slot.label);
+                o.put("carrierName", slot.carrierName);
+                arr.put(o);
+            }
+            ret.put("simOptions", arr);
+            call.resolve(ret);
+            return;
+        }
+
         ret.put("initiated", res.initiated);
         ret.put("displayName", res.resolvedName);
         ret.put("callAlreadyActive", res.callAlreadyActive);
@@ -703,5 +780,122 @@ public class UltronAlarmPlugin extends Plugin {
         status.put("overlay", overlay);
         status.put("ridingReady", contacts && phoneState && callLog && callPhone && answerCalls);
         return status;
+    }
+
+    private void resolvePendingOfflineSpeak(boolean spoken) {
+        PluginCall call;
+        synchronized (offlineLock) {
+            call = pendingSpeakCall;
+            pendingSpeakCall = null;
+            activeOfflineUttId = "";
+        }
+        if (call != null) {
+            JSObject ret = new JSObject();
+            ret.put("spoken", spoken);
+            call.resolve(ret);
+        }
+    }
+
+    private void speakOfflineInternal(String text, float pitch) {
+        if (offlineTts == null || !offlineTtsReady) {
+            resolvePendingOfflineSpeak(false);
+            return;
+        }
+        String uttId = "ultron_off_" + UUID.randomUUID().toString();
+        synchronized (offlineLock) {
+            activeOfflineUttId = uttId;
+        }
+        try {
+            offlineTts.setPitch(pitch);
+            offlineTts.setSpeechRate(1.02f);
+            offlineTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, uttId);
+            // Safety resolve timeout so JS promise never hangs if engine drops callback
+            pluginHandler.postDelayed(() -> {
+                synchronized (offlineLock) {
+                    if (!uttId.equals(activeOfflineUttId)) return;
+                }
+                resolvePendingOfflineSpeak(true);
+            }, Math.min(18000L, Math.max(3500L, text.length() * 90L)));
+        } catch (Exception e) {
+            resolvePendingOfflineSpeak(false);
+        }
+    }
+
+    @PluginMethod
+    public void speakOffline(PluginCall call) {
+        String rawText = call.getString("text", "");
+        String gender = call.getString("voiceGender", "male");
+        final String clean = rawText != null ? rawText.replaceAll("[*#_`~]", " ").replaceAll("\\s+", " ").trim() : "";
+        if (clean.isEmpty()) {
+            JSObject ret = new JSObject();
+            ret.put("spoken", false);
+            call.resolve(ret);
+            return;
+        }
+        final float pitch = "female".equalsIgnoreCase(gender) ? 1.08f : 0.88f;
+
+        resolvePendingOfflineSpeak(false);
+        synchronized (offlineLock) {
+            pendingSpeakCall = call;
+        }
+
+        if (offlineTts != null && offlineTtsReady) {
+            speakOfflineInternal(clean, pitch);
+            return;
+        }
+
+        offlineTts = new TextToSpeech(getContext(), status -> {
+            offlineTtsReady = (status == TextToSpeech.SUCCESS);
+            if (!offlineTtsReady || offlineTts == null) {
+                resolvePendingOfflineSpeak(false);
+                return;
+            }
+            try {
+                offlineTts.setLanguage(Locale.forLanguageTag("en-IN"));
+                offlineTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override public void onStart(String utteranceId) {}
+                    @Override public void onDone(String utteranceId) {
+                        synchronized (offlineLock) {
+                            if (!utteranceId.equals(activeOfflineUttId)) return;
+                        }
+                        resolvePendingOfflineSpeak(true);
+                    }
+                    @Override @SuppressWarnings("deprecation")
+                    public void onError(String utteranceId) {
+                        synchronized (offlineLock) {
+                            if (!utteranceId.equals(activeOfflineUttId)) return;
+                        }
+                        resolvePendingOfflineSpeak(false);
+                    }
+                });
+            } catch (Exception ignored) {}
+            speakOfflineInternal(clean, pitch);
+        });
+    }
+
+    @PluginMethod
+    public void stopOfflineSpeech(PluginCall call) {
+        try {
+            if (offlineTts != null) {
+                offlineTts.stop();
+            }
+        } catch (Exception ignored) {}
+        resolvePendingOfflineSpeak(false);
+        JSObject ret = new JSObject();
+        ret.put("stopped", true);
+        call.resolve(ret);
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        resolvePendingOfflineSpeak(false);
+        try {
+            if (offlineTts != null) {
+                offlineTts.stop();
+                offlineTts.shutdown();
+                offlineTts = null;
+            }
+        } catch (Exception ignored) {}
+        super.handleOnDestroy();
     }
 }

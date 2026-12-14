@@ -700,9 +700,31 @@ function parseRidingModeIntent(text: string): "activate" | "deactivate" | null {
   return "activate";
 }
 
+function extractSimHintFromCommand(text: string): string {
+  const lower = text.toLowerCase();
+  if (
+    /\b(sim\s*1|sim1|sim\s*one|first\s*sim|1st\s*sim|pehla\s*sim|pehli\s*sim|sim\s*pehla|sim\s*pehli)\b/i.test(
+      lower
+    )
+  ) {
+    return "sim 1";
+  }
+  if (
+    /\b(sim\s*2|sim2|sim\s*two|second\s*sim|2nd\s*sim|dusra\s*sim|dusri\s*sim|doosra\s*sim|doosri\s*sim|sim\s*dusra|sim\s*dusri)\b/i.test(
+      lower
+    )
+  ) {
+    return "sim 2";
+  }
+  const carrierMatch = lower.match(/\b(jio|airtel|vodafone|bsnl|mtnl|idea)\b/i);
+  if (carrierMatch) return carrierMatch[1].toLowerCase();
+  if (/\bvi\s*(?:sim|se|number)\b/i.test(lower)) return "vi";
+  return "";
+}
+
 function parseCallContactIntent(
   text: string
-): { contactQuery: string; wantsMerge: boolean } | null {
+): { contactQuery: string; wantsMerge: boolean; simHint?: string } | null {
   const lower = text.toLowerCase().trim();
   if (
     /\b(alarm|reminder|meeting|calendar|utha|wake|cancel|rehne)\b/i.test(lower)
@@ -717,16 +739,29 @@ function parseCallContactIntent(
   const wantsMerge = /\b(merge|conference|another\s*person|second\s*call|dusri\s*call)\b/i.test(
     lower
   );
+  const simHint = extractSimHintFromCommand(text);
 
   const cleaned = text
     .replace(
-      /\b(ultron|hey|boss|please|pls|plz|bhai|yaar|call|another|person|second|dusre|dusri|ko|se|dial|phone|lagao|laga|karo|kro|kardo|krdo|kar|do|de|and|then|aur|phir|merge|the|conference|on|me)\b/gi,
+      /\b(?:from|via|using|through|se)?\s*(?:sim\s*[12one two]+|(?:first|1st|second|2nd|pehla|pehli|dusra|dusri|doosra|doosri)\s*sim)\s*(?:se|from|via)?\b/gi,
+      " "
+    )
+    .replace(
+      /\b(?:jio|airtel|vodafone|bsnl|mtnl|idea|vi)\s*(?:sim)?\s*(?:se|from|via)\b/gi,
+      " "
+    )
+    .replace(
+      /\b(ultron|hey|boss|please|pls|plz|bhai|yaar|call|another|person|second|dusre|dusri|ko|se|dial|phone|lagao|laga|karo|kro|kardo|krdo|kar|do|de|and|then|aur|phir|merge|the|conference|on|me|sim\s*1|sim\s*2|sim1|sim2)\b/gi,
       " "
     )
     .replace(/\s+/g, " ")
     .trim();
   if (cleaned.length < 2) return null;
-  return { contactQuery: cleaned, wantsMerge };
+  return {
+    contactQuery: cleaned,
+    wantsMerge,
+    ...(simHint ? { simHint } : {}),
+  };
 }
 
 function getMediaTransportCommand(
@@ -1790,6 +1825,7 @@ async function resolveInteractiveWebCommand(params: {
         targetName: callIntent.contactQuery,
         contactQuery: callIntent.contactQuery,
         query: callIntent.contactQuery,
+        ...(callIntent.simHint ? { simHint: callIntent.simHint } : {}),
       },
       nextWebSession: null,
     };

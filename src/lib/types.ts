@@ -149,6 +149,30 @@ export interface MusicTasteMutation {
   videoId?: string;
 }
 
+export interface NativeSimOption {
+  slotIndex: number;
+  label: string;
+  carrierName?: string;
+}
+
+export interface NativeAppOption {
+  label: string;
+  packageName: string;
+  userSerial: number;
+  isClonedProfile?: boolean;
+}
+
+export interface PendingNativeChoice {
+  kind: "sim" | "app";
+  promptText: string;
+  contactName?: string;
+  phoneNumber?: string;
+  appName?: string;
+  fallbackUrl?: string;
+  simOptions?: NativeSimOption[];
+  appOptions?: NativeAppOption[];
+}
+
 export interface DeviceActionSpec {
   actionType: DeviceActionType;
   targetName: string;
@@ -159,6 +183,10 @@ export interface DeviceActionSpec {
   followUpStep?: WebSessionStep | null;
   mediaCommand?: "next" | "previous" | "pause" | "play" | null;
   contactQuery?: string;
+  simHint?: string;
+  simSlot?: number;
+  selectedPackage?: string;
+  userSerial?: number;
   ridingModeAction?: "activate" | "deactivate" | null;
 }
 
@@ -173,6 +201,7 @@ export interface ChatMessage {
   documentAction?: DocumentDraftSpec | null;
   uiDesignAction?: UiDesignSpec | null;
   deviceAction?: DeviceActionSpec | null;
+  nativeChoice?: PendingNativeChoice | null;
   attachments?: Array<{
     id: string;
     name: string;

@@ -10,9 +10,19 @@ import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.ContactsContract;
+import android.telecom.PhoneAccount;
+import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
 import androidx.core.content.ContextCompat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Helper for ULTRON Riding Mode: incoming caller lookup, TelecomManager accept/decline,
@@ -72,7 +82,8 @@ public final class RidingCallManager {
 
     public static ContactMatch findContactByNameOrNumber(Context ctx, String query) {
         if (query == null || query.trim().isEmpty()) return null;
-        String cleanQuery = query.trim();
+        String cleanQuery = stripSimPhraseFromTarget(query);
+        if (cleanQuery.isEmpty()) cleanQuery = query.trim();
 
         // Direct phone number dial if digits
         String digitsOnly = cleanQuery.replaceAll("[^0-9+]", "");
@@ -165,12 +176,28 @@ public final class RidingCallManager {
         }
     }
 
+    public static final class SimSlot {
+        public final int slotIndex; // 1-based (1, 2)
+        public final String label;  // e.g. "SIM 1 (Jio)"
+        public final String carrierName;
+        public final PhoneAccountHandle handle;
+
+        public SimSlot(int slotIndex, String label, String carrierName, PhoneAccountHandle handle) {
+            this.slotIndex = slotIndex;
+            this.label = label;
+            this.carrierName = carrierName != null ? carrierName : "";
+            this.handle = handle;
+        }
+    }
+
     public static final class CallPlaceResult {
         public final boolean initiated;
         public final boolean usedDialerFallback;
         public final boolean callAlreadyActive;
         public final String resolvedName;
         public final Intent intent;
+        public final boolean needsSimChoice;
+        public final List<SimSlot> simOptions;
 
         public CallPlaceResult(
             boolean initiated,
@@ -179,20 +206,236 @@ public final class RidingCallManager {
             String resolvedName,
             Intent intent
         ) {
+            this(initiated, usedDialerFallback, callAlreadyActive, resolvedName, intent, false, null);
+        }
+
+        public CallPlaceResult(
+            boolean initiated,
+            boolean usedDialerFallback,
+            boolean callAlreadyActive,
+            String resolvedName,
+            Intent intent,
+            boolean needsSimChoice,
+            List<SimSlot> simOptions
+        ) {
             this.initiated = initiated;
             this.usedDialerFallback = usedDialerFallback;
             this.callAlreadyActive = callAlreadyActive;
             this.resolvedName = resolvedName;
             this.intent = intent;
+            this.needsSimChoice = needsSimChoice;
+            this.simOptions = simOptions != null ? simOptions : Collections.emptyList();
         }
     }
 
     @SuppressLint("MissingPermission")
+    @SuppressWarnings("deprecation")
+    public static List<SimSlot> getAvailableSims(Context ctx) {
+        List<SimSlot> result = new ArrayList<>();
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return result;
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_PHONE_STATE)
+                != PackageManager.PERMISSION_GRANTED) {
+            return result;
+        }
+        try {
+            TelecomManager tm = (TelecomManager) ctx.getSystemService(Context.TELECOM_SERVICE);
+            if (tm == null) return result;
+            List<PhoneAccountHandle> handles = tm.getCallCapablePhoneAccounts();
+            if (handles == null || handles.isEmpty()) return result;
+
+            List<SubscriptionInfo> activeSubs = null;
+            try {
+                SubscriptionManager sm =
+                    (SubscriptionManager) ctx.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
+                if (sm != null) {
+                    activeSubs = sm.getActiveSubscriptionInfoList();
+                }
+            } catch (Exception ignored) {}
+
+            for (int i = 0; i < handles.size(); i++) {
+                PhoneAccountHandle handle = handles.get(i);
+                if (handle == null) continue;
+                PhoneAccount acct = null;
+                try {
+                    acct = tm.getPhoneAccount(handle);
+                } catch (Exception ignored) {}
+                String acctLabel = (acct != null && acct.getLabel() != null)
+                    ? acct.getLabel().toString().trim()
+                    : "";
+                String shortDesc = (acct != null && acct.getShortDescription() != null)
+                    ? acct.getShortDescription().toString().trim()
+                    : "";
+
+                SubscriptionInfo matchedSub = null;
+                String handleId = handle.getId() != null ? handle.getId() : "";
+                if (activeSubs != null && !activeSubs.isEmpty()) {
+                    for (SubscriptionInfo sub : activeSubs) {
+                        String subIdStr = String.valueOf(sub.getSubscriptionId());
+                        String iccId = sub.getIccId() != null ? sub.getIccId() : "";
+                        if (subIdStr.equals(handleId)
+                                || (!iccId.isEmpty() && handleId.contains(iccId))) {
+                            matchedSub = sub;
+                            break;
+                        }
+                    }
+                    if (matchedSub == null && activeSubs.size() == handles.size()) {
+                        matchedSub = activeSubs.get(i);
+                    }
+                }
+
+                int slotNum = (matchedSub != null && matchedSub.getSimSlotIndex() >= 0)
+                    ? matchedSub.getSimSlotIndex() + 1
+                    : (i + 1);
+
+                String carrier = "";
+                if (matchedSub != null) {
+                    CharSequence disp = matchedSub.getDisplayName();
+                    CharSequence car = matchedSub.getCarrierName();
+                    if (car != null && !car.toString().trim().isEmpty()) {
+                        carrier = car.toString().trim();
+                    } else if (disp != null && !disp.toString().trim().isEmpty()) {
+                        carrier = disp.toString().trim();
+                    }
+                }
+                if (carrier.isEmpty()) {
+                    carrier = !acctLabel.isEmpty() ? acctLabel : shortDesc;
+                }
+                carrier = carrier.replaceAll("(?i)^sim\\s*[12]\\s*[-:|()]?\\s*", "").trim();
+
+                String fullLabel = !carrier.isEmpty()
+                    ? "SIM " + slotNum + " (" + carrier + ")"
+                    : "SIM " + slotNum;
+                result.add(new SimSlot(slotNum, fullLabel, carrier, handle));
+            }
+
+            Collections.sort(result, new Comparator<SimSlot>() {
+                @Override
+                public int compare(SimSlot a, SimSlot b) {
+                    return Integer.compare(a.slotIndex, b.slotIndex);
+                }
+            });
+        } catch (Exception ignored) {}
+        return result;
+    }
+
+    public static String extractSimHint(String text) {
+        if (text == null || text.trim().isEmpty()) return "";
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (lower.matches(".*\\b(sim\\s*1|sim1|sim\\s*one|first\\s*sim|1st\\s*sim|pehla\\s*sim|pehli\\s*sim|sim\\s*pehla|sim\\s*pehli)\\b.*")) {
+            return "sim 1";
+        }
+        if (lower.matches(".*\\b(sim\\s*2|sim2|sim\\s*two|second\\s*sim|2nd\\s*sim|dusra\\s*sim|dusri\\s*sim|doosra\\s*sim|doosri\\s*sim|sim\\s*dusra|sim\\s*dusri)\\b.*")) {
+            return "sim 2";
+        }
+        Matcher carrierMatcher = Pattern
+            .compile("\\b(jio|airtel|vodafone|bsnl|mtnl|idea)\\b", Pattern.CASE_INSENSITIVE)
+            .matcher(lower);
+        if (carrierMatcher.find()) {
+            return carrierMatcher.group(1).toLowerCase(Locale.ROOT);
+        }
+        if (lower.matches(".*\\bvi\\s*(?:sim|se|number)\\b.*")) {
+            return "vi";
+        }
+        return "";
+    }
+
+    public static String stripSimPhraseFromTarget(String raw) {
+        if (raw == null) return "";
+        return raw
+            .replaceAll("(?i)\\b(?:from|via|using|through|se)?\\s*(?:sim\\s*[12one two]+|(?:first|1st|second|2nd|pehla|pehli|dusra|dusri|doosra|doosri)\\s*sim)\\s*(?:se|from|via)?\\b", " ")
+            .replaceAll("(?i)\\b(?:jio|airtel|vodafone|bsnl|mtnl|idea|vi)\\s*(?:sim)?\\s*(?:se|from|via)\\b", " ")
+            .replaceAll("(?i)\\b(?:sim\\s*1|sim\\s*2|sim1|sim2)\\b", " ")
+            .replaceAll("\\s+", " ")
+            .trim();
+    }
+
+    public static SimSlot matchRequestedSim(List<SimSlot> sims, String simHint) {
+        if (sims == null || sims.isEmpty() || simHint == null || simHint.trim().isEmpty()) {
+            return null;
+        }
+        String norm = simHint.toLowerCase(Locale.ROOT).trim();
+        if (norm.equals("1") || norm.equals("one") || norm.equals("ek")
+                || norm.contains("sim 1") || norm.contains("sim1")
+                || norm.contains("first") || norm.contains("1st")
+                || norm.contains("pehla") || norm.contains("pehli")) {
+            for (SimSlot s : sims) {
+                if (s.slotIndex == 1) return s;
+            }
+            return sims.get(0);
+        }
+        if (norm.equals("2") || norm.equals("two") || norm.equals("do")
+                || norm.contains("sim 2") || norm.contains("sim2")
+                || norm.contains("second") || norm.contains("2nd")
+                || norm.contains("dusra") || norm.contains("dusri")
+                || norm.contains("doosra") || norm.contains("doosri")) {
+            for (SimSlot s : sims) {
+                if (s.slotIndex == 2) return s;
+            }
+            if (sims.size() >= 2) return sims.get(1);
+        }
+        SimSlot carrierMatch = null;
+        int matchCount = 0;
+        for (SimSlot s : sims) {
+            String hay = (s.carrierName + " " + s.label).toLowerCase(Locale.ROOT);
+            if (!norm.isEmpty() && hay.contains(norm)) {
+                carrierMatch = s;
+                matchCount++;
+            } else {
+                String[] words = norm.split("\\s+");
+                for (String w : words) {
+                    if (w.length() >= 2 && hay.contains(w)) {
+                        carrierMatch = s;
+                        matchCount++;
+                        break;
+                    }
+                }
+            }
+        }
+        return matchCount == 1 ? carrierMatch : null;
+    }
+
     public static CallPlaceResult placeCall(Context ctx, String phoneNumber, String displayName) {
+        return placeCallWithSimHint(ctx, phoneNumber, displayName, null, 0);
+    }
+
+    @SuppressLint("MissingPermission")
+    public static CallPlaceResult placeCallWithSimHint(
+        Context ctx,
+        String phoneNumber,
+        String displayName,
+        String simHint,
+        int explicitSimSlot
+    ) {
         boolean alreadyInCall = isCallInProgress(ctx);
         String cleanNumber = phoneNumber != null ? phoneNumber.replaceAll("\\s+", "") : "";
         if (cleanNumber.isEmpty()) {
             return new CallPlaceResult(false, false, alreadyInCall, displayName, null);
+        }
+
+        List<SimSlot> sims = getAvailableSims(ctx);
+        PhoneAccountHandle selectedHandle = null;
+
+        if (explicitSimSlot >= 1 && !sims.isEmpty()) {
+            for (SimSlot s : sims) {
+                if (s.slotIndex == explicitSimSlot) {
+                    selectedHandle = s.handle;
+                    break;
+                }
+            }
+            if (selectedHandle == null && explicitSimSlot <= sims.size()) {
+                selectedHandle = sims.get(explicitSimSlot - 1).handle;
+            }
+        } else if (simHint != null && !simHint.trim().isEmpty()) {
+            SimSlot matched = matchRequestedSim(sims, simHint);
+            if (matched != null) {
+                selectedHandle = matched.handle;
+            } else if (sims.size() >= 2) {
+                return new CallPlaceResult(false, false, alreadyInCall, displayName, null, true, sims);
+            }
+        } else if (sims.size() >= 2) {
+            return new CallPlaceResult(false, false, alreadyInCall, displayName, null, true, sims);
+        } else if (sims.size() == 1) {
+            selectedHandle = sims.get(0).handle;
         }
 
         Uri telUri = Uri.fromParts("tel", cleanNumber, null);
@@ -201,6 +444,9 @@ public final class RidingCallManager {
 
         Intent callIntent = new Intent(canCallDirect ? Intent.ACTION_CALL : Intent.ACTION_DIAL, telUri);
         callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (selectedHandle != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            callIntent.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, selectedHandle);
+        }
 
         try {
             ctx.startActivity(callIntent);
