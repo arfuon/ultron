@@ -17,6 +17,7 @@ import {
   fetchSearchConsoleChatSummary,
   fetchTodayCalendarEvents,
   fetchYouTubeDashboard,
+  fetchYouTubeTrendingMusicIndia,
   fetchYouTubeUserMusicContext,
   resolvePublicYouTubeVideoId,
   searchYouTubePlayableTrack,
@@ -31,7 +32,13 @@ import {
   getValidInstagramSession,
   setInstagramSessionCookie,
 } from "@/lib/instagram-oauth";
-import { gatherLiveWebContext, needsLiveWebSearch } from "@/lib/live-web";
+import {
+  fetchIndiaMusicCharts,
+  gatherLiveWebContext,
+  isTrendingIntent,
+  needsLiveWebSearch,
+  searchItunesRecentTracks,
+} from "@/lib/live-web";
 import { DEFAULT_MUSIC_TASTE_SEEDS } from "@/lib/memory";
 import { extractOfficeAttachmentDetails } from "@/lib/office-extract";
 import { embedSingleQuery } from "@/lib/rag-server";
@@ -725,11 +732,17 @@ function wantsDeviceAction(
     return true;
   }
 
-  return (
-    /\b(youtube|youutbe|youtbe|yt|revanced|rvx|google|maps|spotify)\s+(?:pe|par|mein|me|on)\b.+\b(search|dhundh|nikal|chalao|kholo?|play)\b/i.test(
+  const asksInfoAnswer =
+    /\b(batao|bata|bataye|batana|jankari|info|details?|price|rate|news|khabar|weather|mausam|kya\s+hai|kitna|kitni|who\s+is|what\s+is)\b/i.test(
       lower
-    ) ||
-    /\bsearch\s+(?:on\s+)?(?:youtube|revanced|google|maps)\b/i.test(lower) ||
+    ) && !/\b(open|kholo?|khol\s*do|launch)\b/i.test(lower);
+
+  return (
+    (!asksInfoAnswer &&
+      (/\b(youtube|youutbe|youtbe|yt|revanced|rvx|google|maps|spotify)\s+(?:pe|par|mein|me|on)\b.+\b(search|dhundh|nikal|chalao|kholo?|play)\b/i.test(
+        lower
+      ) ||
+        /\bsearch\s+(?:on\s+)?(?:youtube|revanced|google|maps)\b/i.test(lower))) ||
     isSkipOrNextSongRequest(text) ||
     Boolean(getMediaTransportCommand(text)) ||
     Boolean(parseRidingModeIntent(text)) ||
@@ -992,7 +1005,7 @@ async function generateStandaloneDeviceAction(
 
 Rules:
 - Use Recent conversation & Active app/site context if Boss uses follow-ups like "play it", "song play karo", "usko kholo", "woh wala chalao", or omits the platform/song mentioned just earlier.
-- play_music: Boss wants to play a song, music, mood mix, video, or artist (e.g. "spotify se kesariya chalao", "youtube pe lofi bajao", "revanced mein arijit singh play karo"). If Boss says "revanced" / "re vanced" / "youtube revanced" / "rvx" (or recently discussed it), set app_hint to "youtube revanced" (or "revanced music" for ReVanced Music). CRITICAL: NEVER invent, guess, or make up a random song, artist, or playlist name if neither Boss's message nor Recent conversation named one! If no song/artist was specified anywhere, set query to "" (empty string) and app_hint to the requested or active app ('youtube revanced' / 'youtube' / 'spotify').
+- play_music: Boss wants to play a song, music, mood mix, video, or artist (e.g. "spotify se kesariya chalao", "youtube pe lofi bajao", "revanced mein arijit singh play karo"). If Boss says "revanced" / "re vanced" / "youtube revanced" / "rvx" (or recently discussed it), set app_hint to "youtube revanced" (or "revanced music" for ReVanced Music). If Boss asks for a trending/viral/latest/new song (e.g. "satinder sartaaj ka trending song play kardo" or "trending song chalao"), KEEP the word "trending" or "latest" inside query (e.g. "Satinder Sartaaj trending song" or "trending song") so ULTRON resolves the current chart hit. CRITICAL: NEVER invent, guess, or make up a random song, artist, or playlist name if neither Boss's message nor Recent conversation named one! If no song/artist was specified anywhere, set query to "" (empty string) and app_hint to the requested or active app ('youtube revanced' / 'youtube' / 'spotify').
 - open_app: Boss asks to open any Android/custom app (e.g. "youtube revanced kholo", "revanced open karo", "mx player kholo", "brave open karo", "whatsapp kholo", "instagram open karo", "spotify khol do", "youtube kholo", "camera kholo", "settings open karo"). Set app_hint cleanly to the exact app name.
 - open_url: Boss asks to open a website or domain. If Boss explicitly specifies a domain (e.g. "technos.dev", "github.com", "google.com"), use that exact https:// URL. If Boss refers to his own brand/company site ("meri website", "technowiz", "techno website", "techno based website", "techno site"), use "https://technowiz.dev/" with target_name "technowiz.dev". Do NOT return vague labels like "techno based website" with app_hint "chrome".
 - search_web: Boss explicitly says to search something on YouTube/Google/Maps (e.g. "youtube par react tutorial search karo", "google pe best CRM search karo"). Set app_hint + clean query.
@@ -1810,6 +1823,223 @@ async function resolveMusicPreferenceCommand(params: {
   };
 }
 
+function isTrendingMusicQuery(text: string): boolean {
+  return /\b(trending|trend|trends|viral|latest|new\s+(?:song|gaana|gana|track|album|release)|naya\s+(?:song|gaana|gana|track)|nayi|recent\s+(?:song|track)|chart|charts|top\s*(?:song|songs|track|tracks|music|hit)|hit\s*(?:song|songs)|aajkal|abhi\s*ka)\b/i.test(
+    text
+  );
+}
+
+function extractCleanMusicSubject(rawQuery: string, userMessage: string): string {
+  const cleaned = (rawQuery || userMessage)
+    .toLowerCase()
+    .replace(
+      /\b(play|song|songs|music|gaana|gana|gaane|track|tracks|video|videos|trending|trend|trends|viral|latest|new|naya|nayi|naye|recent|chart|charts|top|hit|hits|aajkal|abhi|youtube|youutbe|youtbe|utube|yt|revanced|vanced|rvx|re|spotify|jiosaavn|saavn|open|khol|kholo|chalao|bajao|sunao|lagao|kardo|krdo|karo|kro|ka|ki|ke|ko|se|par|pe|mein|me|on|in|for|by|of|the|a|an|koi|bhi|acha|achha|ek|wala|wali|boss|ultron|yaar|bhai|please|pls)\b/gi,
+      " "
+    )
+    .replace(/[^a-z0-9\s-]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const deduped = Array.from(new Set(cleaned.split(" ").filter(Boolean))).join(" ");
+  return deduped;
+}
+
+async function resolveTrendingTrackCandidate(params: {
+  userMessage: string;
+  rawQuery: string;
+  googleAccessToken?: string;
+  pg13Mode: boolean;
+  mediaHistory: MediaHistoryItem[];
+}): Promise<{
+  searchQuery: string;
+  displayLabel: string;
+  directVideoHit?: { videoId: string; title: string };
+}> {
+  const { userMessage, rawQuery, googleAccessToken, pg13Mode, mediaHistory } = params;
+  const artistOrVibe = extractCleanMusicSubject(rawQuery, userMessage);
+  const recentTitles = new Set(
+    mediaHistory.slice(0, 6).map((m) => m.title.trim().toLowerCase())
+  );
+
+  const [indiaCharts, itunesRecent, ytTrending] = await Promise.all([
+    fetchIndiaMusicCharts(18),
+    artistOrVibe.length >= 2
+      ? searchItunesRecentTracks(artistOrVibe, 8)
+      : Promise.resolve([]),
+    googleAccessToken && !artistOrVibe
+      ? fetchYouTubeTrendingMusicIndia(googleAccessToken, pg13Mode)
+      : Promise.resolve([]),
+  ]);
+
+  // Fast grounded Google Search lookup so trending artist/song queries get exact current title (e.g. Guzarish vs old Udaarian)
+  let groundedSongQuery = "";
+  let groundedLabel = "";
+  try {
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const chartHints =
+      indiaCharts.length > 0
+        ? `Current India Most-Played Charts: ${indiaCharts
+            .slice(0, 10)
+            .map((c) => `${c.title} (${c.artistName})`)
+            .join(", ")}.`
+        : "";
+    const recentArtistHints =
+      itunesRecent.length > 0
+        ? `Newest releases found for "${artistOrVibe}": ${itunesRecent
+            .slice(0, 5)
+            .map((r) => `${r.artistName} - ${r.title} (${r.releaseDate?.slice(0, 10) || "recent"})`)
+            .join(", ")}.`
+        : "";
+
+    const lookupPrompt = `Today is ${todayStr} (India). Boss requested: "${userMessage}".
+${chartHints}
+${recentArtistHints}
+
+Identify the SINGLE exact currently trending or latest viral song right now (NOT an old hit from years ago when a newer trending song exists).
+Return ONLY valid JSON: {"artist":"...","song":"...","searchQuery":"Artist - Song Title"}`;
+
+    const res = await createInteractionWithFallback({
+      input: lookupPrompt,
+      fastMode: true,
+      tools: [{ type: "google_search" }],
+      generation_config: { thinking_level: "minimal", max_output_tokens: 130 },
+    });
+    const parsed = safeParseJsonFromText<{
+      artist?: string;
+      song?: string;
+      searchQuery?: string;
+    }>(res.output_text);
+    const q =
+      parsed?.searchQuery?.trim() ||
+      [parsed?.artist?.trim(), parsed?.song?.trim()].filter(Boolean).join(" - ");
+    if (q && q.length >= 3 && (!pg13Mode || !isExplicitOrAdultQuery(q))) {
+      groundedSongQuery = q;
+      groundedLabel =
+        parsed?.artist && parsed?.song
+          ? `${parsed.artist.trim()} - ${parsed.song.trim()}`
+          : q;
+    }
+  } catch {
+    // Fall back to live chart / newest release feeds below
+  }
+
+  if (groundedSongQuery) {
+    return {
+      searchQuery: `${groundedSongQuery} official`,
+      displayLabel: groundedLabel,
+    };
+  }
+
+  if (artistOrVibe) {
+    const artistLower = artistOrVibe.toLowerCase();
+    const chartMatch = indiaCharts.find(
+      (c) =>
+        c.artistName.toLowerCase().includes(artistLower) ||
+        c.title.toLowerCase().includes(artistLower)
+    );
+    if (chartMatch) {
+      const label = `${chartMatch.artistName} - ${chartMatch.title}`;
+      return { searchQuery: `${label} official`, displayLabel: label };
+    }
+    if (itunesRecent[0]) {
+      const label = `${itunesRecent[0].artistName} - ${itunesRecent[0].title}`;
+      return { searchQuery: `${label} official`, displayLabel: label };
+    }
+    return {
+      searchQuery: `${artistOrVibe} latest trending song`,
+      displayLabel: `${artistOrVibe} trending track`,
+    };
+  }
+
+  // Generic "play a trending song" fallback using YouTube India Trending Music or Apple India Charts
+  const freshYt = ytTrending.find(
+    (v) => !recentTitles.has(v.title.toLowerCase())
+  ) || ytTrending[0];
+  if (freshYt) {
+    return {
+      searchQuery: freshYt.title,
+      displayLabel: freshYt.title,
+      directVideoHit: { videoId: freshYt.videoId, title: freshYt.title },
+    };
+  }
+
+  const freshChart =
+    indiaCharts.find(
+      (c) =>
+        !recentTitles.has(`${c.artistName} - ${c.title}`.toLowerCase()) &&
+        (!pg13Mode || !isExplicitOrAdultQuery(`${c.artistName} ${c.title}`))
+    ) || indiaCharts[0];
+  if (freshChart) {
+    const label = `${freshChart.artistName} - ${freshChart.title}`;
+    return { searchQuery: `${label} official`, displayLabel: label };
+  }
+
+  return {
+    searchQuery: rawQuery || "top trending Hindi Punjabi song",
+    displayLabel: rawQuery || "Trending Music",
+  };
+}
+
+async function enrichYouTubeMusicAction(params: {
+  action: DeviceActionSpec;
+  siteKey: string;
+  userMessage: string;
+  googleAccessToken?: string;
+  pg13Mode: boolean;
+  mediaHistory: MediaHistoryItem[];
+}): Promise<void> {
+  const { action, siteKey, userMessage, googleAccessToken, pg13Mode, mediaHistory } = params;
+  const rawQuery = (action.query || "").trim();
+  const wantsTrending =
+    isTrendingMusicQuery(userMessage) || isTrendingMusicQuery(rawQuery);
+
+  let searchQuery = rawQuery;
+  let directVideoHit: { videoId: string; title: string } | undefined;
+
+  if (wantsTrending) {
+    const resolved = await resolveTrendingTrackCandidate({
+      userMessage,
+      rawQuery,
+      googleAccessToken,
+      pg13Mode,
+      mediaHistory,
+    });
+    searchQuery = resolved.searchQuery;
+    directVideoHit = resolved.directVideoHit;
+    if (resolved.displayLabel) {
+      action.query = resolved.displayLabel;
+      action.targetName = resolved.displayLabel;
+    }
+  }
+
+  if (siteKey !== "youtube" && siteKey !== "youtube music") {
+    return;
+  }
+
+  const trackHit =
+    directVideoHit ||
+    (searchQuery
+      ? (googleAccessToken
+          ? await searchYouTubePlayableTrack(
+              googleAccessToken,
+              searchQuery,
+              pg13Mode,
+              { preferRecent: wantsTrending }
+            )
+          : null) ||
+        (await resolvePublicYouTubeVideoId(searchQuery, pg13Mode, {
+          preferRecent: wantsTrending,
+        }))
+      : null);
+
+  if (trackHit) {
+    action.url = buildYouTubeMixRadioUrl(trackHit.videoId);
+    action.targetName = trackHit.title;
+    if (wantsTrending && !action.query) {
+      action.query = trackHit.title;
+    }
+  }
+}
+
 async function resolveInteractiveWebCommand(params: {
   userMessage: string;
   history: ChatTurnInput[];
@@ -2086,27 +2316,21 @@ async function resolveInteractiveWebCommand(params: {
     if (awaitingStep === "song_name" || alreadyAskedSong || activeSite === "spotify" || activeSite === "youtube music" || activeSite === "jiosaavn") {
       const cleanSong = userMessage.trim();
       const targetSite = inferredSite || activeSite || "youtube";
-      const trackHit =
-        targetSite === "youtube" || targetSite === "youtube revanced"
-          ? (googleAccessToken
-              ? await searchYouTubePlayableTrack(
-                  googleAccessToken,
-                  cleanSong,
-                  pg13Mode
-                )
-              : null) ||
-            (await resolvePublicYouTubeVideoId(cleanSong, pg13Mode))
-          : null;
       const action: DeviceActionSpec = {
         actionType: "play_music",
-        targetName: trackHit?.title || cleanSong,
+        targetName: cleanSong,
         appHint: targetSite,
         query: cleanSong,
-        ...(trackHit
-          ? { url: buildYouTubeMixRadioUrl(trackHit.videoId) }
-          : {}),
         siteKey: targetSite,
       };
+      await enrichYouTubeMusicAction({
+        action,
+        siteKey: inferSiteKey(action),
+        userMessage,
+        googleAccessToken,
+        pg13Mode,
+        mediaHistory,
+      });
       const instant = buildInstantDeviceReply(action, voiceGender);
       return {
         handled: true,
@@ -2145,8 +2369,13 @@ async function resolveInteractiveWebCommand(params: {
   const siteKey = inferSiteKey(action);
   action.siteKey = siteKey;
 
-  // Hard guard: if LLM returned play_music with NO specific song query, NEVER play random music!
-  if (action.actionType === "play_music" && !action.query?.trim() && !action.url?.trim()) {
+  // Hard guard: if LLM returned play_music with NO specific song query (and NOT a trending request), NEVER play random music!
+  if (
+    action.actionType === "play_music" &&
+    !action.query?.trim() &&
+    !action.url?.trim() &&
+    !isTrendingMusicQuery(userMessage)
+  ) {
     return await resolveFromPersonalFeedOrHistory({
       userMessage,
       history,
@@ -2162,26 +2391,20 @@ async function resolveInteractiveWebCommand(params: {
     });
   }
 
-  // Enrich YouTube play_music with exact watch?v=...&list=RD... Mix Radio URL when Google is connected
+  // Enrich play_music with live trending resolution + exact YouTube Mix Radio URL
   if (
     action.actionType === "play_music" &&
-    siteKey === "youtube" &&
-    action.query &&
+    (action.query || isTrendingMusicQuery(userMessage)) &&
     !action.url
   ) {
-    const trackHit =
-      (googleAccessToken
-        ? await searchYouTubePlayableTrack(
-            googleAccessToken,
-            action.query,
-            pg13Mode
-          )
-        : null) ||
-      (await resolvePublicYouTubeVideoId(action.query, pg13Mode));
-    if (trackHit) {
-      action.url = buildYouTubeMixRadioUrl(trackHit.videoId);
-      action.targetName = trackHit.title;
-    }
+    await enrichYouTubeMusicAction({
+      action,
+      siteKey,
+      userMessage,
+      googleAccessToken,
+      pg13Mode,
+      mediaHistory,
+    });
   }
 
   // If Boss asked to open a web platform cleanly (without a query), ask what to do next!
@@ -2269,7 +2492,8 @@ async function generateStandaloneDocumentSpec(
   pg13Mode = true,
   persistedFileContext = "",
   ragContextBlock = "",
-  styleTemplate?: import("@/lib/types").DocxStyleTemplate
+  styleTemplate?: import("@/lib/types").DocxStyleTemplate,
+  liveWebContext = ""
 ): Promise<DocumentDraftSpec | null> {
   try {
     const wantsWordDocx = /\b(word|docx|vote\s*file|world\s*file|ward\s*file)\b/i.test(
@@ -2288,6 +2512,9 @@ async function generateStandaloneDocumentSpec(
       technoWizContext || "",
       ragContextBlock
         ? `RETRIEVED KNOWLEDGE VAULT TEMPLATES / DOCS:\n${ragContextBlock}`
+        : "",
+      liveWebContext
+        ? `LIVE WEB SEARCH & TRENDS DATA:\n${liveWebContext.slice(0, 2600)}`
         : "",
       persistedFileContext
         ? `REFERENCE / UPLOADED SPREADSHEET OR DOCUMENT STRUCTURE:\n${persistedFileContext}`
@@ -2905,7 +3132,7 @@ export async function POST(req: NextRequest) {
         wantsUi);
 
     const explicitWebOrTrendRe =
-      /https?:\/\/|\b(news|headline|latest|khabar|weather|mausam|temperature|price|stock|nifty|sensex|usd|inr|bitcoin|score|cricket|ipl|search\s+web|google\s+kar|search\s+karo|trending|trends|viral\s+trends|competitor|market\s+research)\b/i;
+      /https?:\/\/|\b(news|headline|latest|khabar|weather|mausam|temperature|price|rate|gold|silver|petrol|diesel|stock|nifty|sensex|usd|inr|bitcoin|ipo|budget|rbi|tax|score|cricket|ipl|search\s+web|google\s+kar|search\s+kar|web\s*pe|internet|online\s*check|trending|trend|trends|viral|aajkal|charts?|top\s*songs?|hit\s*songs?|reels?\s*ideas?|content\s*ideas?|kya\s*chal\s*raha|competitor|market\s+research|jankari|details?|specs?|features?|launch|released?|openai|anthropic|claude|gemini|iphone|samsung|2024|2025|2026|2027)\b/i;
 
     const skipLiveWeb =
       wantsDevice ||
@@ -3072,7 +3299,8 @@ export async function POST(req: NextRequest) {
           pg13Mode,
           persistedFileContext,
           ragContextBlock,
-          activeStyleTemplate
+          activeStyleTemplate,
+          liveWeb.contextText
         )
       : Promise.resolve<DocumentDraftSpec | null>(null);
 
@@ -3294,7 +3522,7 @@ export async function POST(req: NextRequest) {
       searchConsoleContext ? searchConsoleContext : "",
       creatorContext ? creatorContext.trim() : "",
       liveWeb.contextText
-        ? `LIVE WEB DATA:\n${liveWeb.contextText.slice(0, 1200)}`
+        ? `LIVE WEB DATA:\n${liveWeb.contextText.slice(0, 3600)}`
         : "",
       `Boss: ${userMessage}`,
     ]
@@ -3318,6 +3546,14 @@ export async function POST(req: NextRequest) {
             userMessage
           )));
 
+    const searchTools: Array<{ type: "google_search" | "url_context" }> = [];
+    if (useGoogleSearch) {
+      searchTools.push({ type: "google_search" });
+      if (/https?:\/\//i.test(userMessage)) {
+        searchTools.push({ type: "url_context" });
+      }
+    }
+
     const mergedSourcesBase: GroundingSource[] = [];
     const seenSourceUrls = new Set<string>();
     for (const s of [...liveWeb.sources, ...technoWiz.sources]) {
@@ -3333,6 +3569,16 @@ export async function POST(req: NextRequest) {
         : `- VOICE & GRAMMAR GENDER: You are speaking with a MALE AI voice. Whenever replying in Hinglish/Hindi, ALWAYS use masculine Hindi verbs and first-person forms for yourself (e.g. "main kar dunga", "bata raha hoon", "check kar raha hoon", "bhej dunga", "samajh gaya", "ready hoon"). NEVER use feminine verbs like "dungi", "rahi hoon", or "karti hoon".`;
 
     const dynamicSkills: string[] = [];
+    if (liveWeb.contextText || useGoogleSearch) {
+      dynamicSkills.push(
+        "- LIVE WEB SEARCH: Use LIVE WEB DATA (organic web search results, page excerpts, news, trends) and Google Search grounding to state verified, up-to-date real-world facts concisely without saying your knowledge is cutoff."
+      );
+    }
+    if (isTrendingIntent(userMessage) || wantsTechnoWiz || needsInstagramLookup || needsYouTubeLookup) {
+      dynamicSkills.push(
+        "- LIVE TREND RADAR: When discussing trending topics, viral reels, music charts, AI/tech releases, or current affairs, prioritize LIVE GOOGLE TRENDS, LIVE MUSIC CHARTS, and Google Search grounding over old training knowledge."
+      );
+    }
     if (wantsTechnoWiz || needsInstagramLookup || needsYouTubeLookup) {
       dynamicSkills.push(
         "- TECHNOWIZ GROWTH: Tailor client/Reel hooks strictly to technowiz.dev (Custom Software/Web/Apps/UI-UX) & technowiz.pythonanywhere.com (Digital Store templates), citing ONLY verified metrics when telemetry exists."
@@ -3486,7 +3732,7 @@ ${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words, keep E
               ? 550
               : 1200,
         },
-        ...(useGoogleSearch ? { tools: [{ type: "google_search" }] } : {}),
+        ...(searchTools.length > 0 ? { tools: searchTools } : {}),
         ...(!isFreshStandaloneDataset && body.previousInteractionId
           ? { previous_interaction_id: body.previousInteractionId }
           : {}),
@@ -3708,7 +3954,7 @@ RULES:
       input: interactionInput,
       system_instruction: systemInstruction,
       fastMode: true,
-      ...(useGoogleSearch ? { tools: [{ type: "google_search" }] } : {}),
+      ...(searchTools.length > 0 ? { tools: searchTools } : {}),
       ...(!isFreshStandaloneDataset && body.previousInteractionId
         ? { previous_interaction_id: body.previousInteractionId }
         : {}),

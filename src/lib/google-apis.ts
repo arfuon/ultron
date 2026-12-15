@@ -670,17 +670,81 @@ export async function fetchFirstVideoInPlaylist(
   }
 }
 
+const YT_TRENDING_CACHE_TTL_MS = 10 * 60 * 1000;
+let cachedYtTrendingMusic: {
+  expiresAt: number;
+  items: Array<{ videoId: string; title: string; channelTitle?: string }>;
+} | null = null;
+
+/**
+ * Fetches live India YouTube Trending Music videos via YouTube Data API v3 (`chart=mostPopular`).
+ */
+export async function fetchYouTubeTrendingMusicIndia(
+  accessToken: string,
+  pg13 = true
+): Promise<Array<{ videoId: string; title: string; channelTitle?: string }>> {
+  if (cachedYtTrendingMusic && Date.now() < cachedYtTrendingMusic.expiresAt) {
+    return pg13
+      ? cachedYtTrendingMusic.items.filter(
+          (i) => !isExplicitMediaTitle(i.title)
+        )
+      : cachedYtTrendingMusic.items;
+  }
+  try {
+    const url = new URL("https://www.googleapis.com/youtube/v3/videos");
+    url.searchParams.set("part", "snippet");
+    url.searchParams.set("chart", "mostPopular");
+    url.searchParams.set("regionCode", "IN");
+    url.searchParams.set("videoCategoryId", "10");
+    url.searchParams.set("maxResults", "18");
+
+    const resp = await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(2200),
+    });
+    if (!resp.ok) return [];
+
+    const data = (await resp.json()) as {
+      items?: Array<{
+        id?: string;
+        snippet?: { title?: string; channelTitle?: string };
+      }>;
+    };
+    const items = (data.items || [])
+      .filter((it) => Boolean(it.id && it.snippet?.title))
+      .map((it) => ({
+        videoId: it.id!,
+        title: it.snippet!.title!.trim(),
+        channelTitle: it.snippet?.channelTitle?.trim(),
+      }));
+
+    if (items.length > 0) {
+      cachedYtTrendingMusic = {
+        expiresAt: Date.now() + YT_TRENDING_CACHE_TTL_MS,
+        items,
+      };
+    }
+
+    return pg13
+      ? items.filter((i) => !isExplicitMediaTitle(i.title))
+      : items;
+  } catch {
+    return [];
+  }
+}
+
 export async function resolvePublicYouTubeVideoId(
   query: string,
-  pg13 = true
+  pg13 = true,
+  options?: { preferRecent?: boolean }
 ): Promise<{ videoId: string; title: string } | null> {
-  try {
-    const clean = query.trim();
-    if (!clean) return null;
-    if (pg13 && isExplicitOrAdultQuery(clean)) return null;
+  const fetchOnce = async (
+    qText: string,
+    extraParam = ""
+  ): Promise<{ videoId: string; title: string } | null> => {
     const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
-      clean
-    )}`;
+      qText
+    )}${extraParam}`;
     const resp = await fetch(searchUrl, {
       headers: {
         "User-Agent":
@@ -701,10 +765,24 @@ export async function resolvePublicYouTubeVideoId(
       const title = m[2];
       if (!videoId) continue;
       if (pg13 && isExplicitMediaTitle(title)) continue;
-      return { videoId, title: title || clean };
+      return { videoId, title: title || qText };
     }
     const fallbackId = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/)?.[1];
-    return fallbackId ? { videoId: fallbackId, title: clean } : null;
+    return fallbackId ? { videoId: fallbackId, title: qText } : null;
+  };
+
+  try {
+    const clean = query.trim();
+    if (!clean) return null;
+    if (pg13 && isExplicitOrAdultQuery(clean)) return null;
+
+    if (options?.preferRecent) {
+      // YouTube filter sp=EgIIBQ%3D%3D ("This year") surfaces current trending/new releases first
+      const recentHit = await fetchOnce(clean, "&sp=EgIIBQ%253D%253D");
+      if (recentHit) return recentHit;
+    }
+
+    return await fetchOnce(clean);
   } catch {
     return null;
   }
@@ -713,21 +791,32 @@ export async function resolvePublicYouTubeVideoId(
 export async function searchYouTubePlayableTrack(
   accessToken: string,
   query: string,
-  pg13 = true
+  pg13 = true,
+  options?: { preferRecent?: boolean; recentDays?: number }
 ): Promise<{ videoId: string; title: string } | null> {
-  try {
-    const clean = query.trim();
-    if (!clean) return null;
-    if (pg13 && isExplicitOrAdultQuery(clean)) return null;
+  const runSearch = async (
+    qText: string,
+    preferRecent: boolean
+  ): Promise<{ videoId: string; title: string } | null> => {
     const url = new URL("https://www.googleapis.com/youtube/v3/search");
     url.searchParams.set("part", "snippet");
     url.searchParams.set("type", "video");
+    url.searchParams.set("regionCode", "IN");
     url.searchParams.set("safeSearch", pg13 ? "strict" : "moderate");
-    url.searchParams.set("maxResults", pg13 ? "4" : "1");
-    url.searchParams.set("q", clean);
+    url.searchParams.set("maxResults", pg13 ? "5" : "2");
+    url.searchParams.set("q", qText);
+    if (preferRecent) {
+      const days = options?.recentDays ?? 180;
+      const sinceIso = new Date(
+        Date.now() - days * 24 * 60 * 60 * 1000
+      ).toISOString();
+      url.searchParams.set("publishedAfter", sinceIso);
+      url.searchParams.set("order", "viewCount");
+    }
 
     const resp = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(2200),
     });
     if (!resp.ok) return null;
 
@@ -746,8 +835,20 @@ export async function searchYouTubePlayableTrack(
     if (!top?.id?.videoId) return null;
     return {
       videoId: top.id.videoId,
-      title: top.snippet?.title || clean,
+      title: top.snippet?.title || qText,
     };
+  };
+
+  try {
+    const clean = query.trim();
+    if (!clean) return null;
+    if (pg13 && isExplicitOrAdultQuery(clean)) return null;
+
+    if (options?.preferRecent) {
+      const recent = await runSearch(clean, true);
+      if (recent) return recent;
+    }
+    return await runSearch(clean, false);
   } catch {
     return null;
   }

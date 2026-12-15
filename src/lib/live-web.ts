@@ -47,7 +47,13 @@ export function extractUrlsFromText(text: string): string[] {
 }
 
 const LIVE_WEB_INTENT_RE =
-  /\b(news|khabar|headlines?|latest|today|aaj|live|current|recent|trending|trend|trends|research|competitor|market|viral|update|weather|mausam|temperature|barish|rain|forecast|stock|share|nifty|sensex|price|rate|bitcoin|crypto|usd|inr|dollar|euro|pound|exchange|match|score|cricket|ipl|election|governor|minister|president|ceo|founder|capital|population|website|web|search|google|find|lookup|explain|define|meaning|compare|difference|who\s+is|what\s+is|when\s+did|where\s+is|why\s+is|how\s+to|how\s+many|how\s+much|kaun|kab|kahan|kaise|kitna|kitni|kitne|kya\s+hota|kya\s+hai|batao|bataye|samjhao|who\s+won|kisne\s+jeeta|2025|2026|2027)\b|\?/i;
+  /\b(news|khabar|headlines?|latest|today|aaj|live|current|recent|trending|trend|trends|research|competitor|market|viral|aajkal|charts?|top\s*songs?|hit\s*songs?|reels?|content\s*ideas?|update|updates|weather|mausam|temperature|barish|rain|forecast|stock|share|nifty|sensex|price|rate|gold|silver|petrol|diesel|bitcoin|crypto|usd|inr|dollar|euro|pound|exchange|ipo|budget|rbi|tax|match|score|cricket|ipl|election|governor|minister|president|ceo|founder|capital|population|website|web|internet|online|search|google|find|lookup|explain|define|meaning|compare|difference|jankari|info|details?|specs?|features?|review|launch|released?|winner|results?|movie|series|singer|album|lyrics|openai|anthropic|claude|gpt|gemini|apple|iphone|samsung|tesla|who\s+is|what\s+is|when\s+did|where\s+is|why\s+is|how\s+to|how\s+many|how\s+much|kaun|kab|kahan|kaise|kitna|kitni|kitne|kya\s+hota|kya\s+hai|batao|bata|bataye|batana|samjhao|who\s+won|kisne\s+jeeta|2024|2025|2026|2027)\b|\?/i;
+
+export function isTrendingIntent(text: string): boolean {
+  return /\b(trending|trend|trends|viral|latest|new|naya|nayi|naye|recent|chart|charts|top\s*songs?|hit\s*songs?|aajkal|abhi\s*kya|kya\s*chal\s*raha|popular)\b/i.test(
+    text
+  );
+}
 
 const NON_SEARCH_CHAT_RE =
   /^(?:hi|hello|hey|namaste|kya haal|kaise ho|how are you|good morning|good night|thanks|thank you|shukriya|ok|okay|bye)\b|\b(reminder|remind me|yaad dilana|yaad dila|meeting set|schedule meeting|mera naam|my name is|yaad rakhna)\b/i;
@@ -55,7 +61,12 @@ const NON_SEARCH_CHAT_RE =
 export function needsLiveWebSearch(text: string): boolean {
   const clean = text.trim();
   if (!clean) return false;
-  if (NON_SEARCH_CHAT_RE.test(clean) && !/\b(news|weather|mausam|price|search|google)\b/i.test(clean)) {
+  if (
+    NON_SEARCH_CHAT_RE.test(clean) &&
+    !/\b(news|weather|mausam|price|rate|search|google|trending|viral|latest)\b/i.test(
+      clean
+    )
+  ) {
     return false;
   }
   return LIVE_WEB_INTENT_RE.test(clean);
@@ -392,6 +403,330 @@ export function buildSearchQuery(raw: string): string {
   return cleaned.length >= 2 ? cleaned : raw.trim();
 }
 
+export interface GoogleTrendItem {
+  title: string;
+  traffic?: string;
+  newsTitle?: string;
+  link?: string;
+}
+
+export interface ChartSongItem {
+  title: string;
+  artistName: string;
+  url?: string;
+  releaseDate?: string;
+}
+
+const TRENDS_CACHE_TTL_MS = 10 * 60 * 1000;
+let cachedGoogleTrends: { expiresAt: number; items: GoogleTrendItem[] } | null = null;
+let cachedIndiaCharts: { expiresAt: number; items: ChartSongItem[] } | null = null;
+
+/**
+ * Fetches live Google Trends Daily RSS for India (geo=IN) with a 10-minute cache.
+ */
+export async function fetchGoogleTrendsIndia(limit = 12): Promise<GoogleTrendItem[]> {
+  if (cachedGoogleTrends && Date.now() < cachedGoogleTrends.expiresAt) {
+    return cachedGoogleTrends.items.slice(0, limit);
+  }
+  try {
+    const resp = await fetch("https://trends.google.com/trending/rss?geo=IN", {
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; UltronBot/1.0)" },
+      signal: AbortSignal.timeout(1800),
+    });
+    if (!resp.ok) return [];
+    const xml = await resp.text();
+    const matches = Array.from(xml.matchAll(/<item>([\s\S]*?)<\/item>/g)).slice(0, 16);
+    const items: GoogleTrendItem[] = [];
+    for (const m of matches) {
+      const block = m[1];
+      const title = decodeHtmlEntities(
+        block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || ""
+      ).trim();
+      const traffic = decodeHtmlEntities(
+        block.match(/<ht:approx_traffic>([\s\S]*?)<\/ht:approx_traffic>/)?.[1] || ""
+      ).trim();
+      const newsTitle = decodeHtmlEntities(
+        block.match(/<ht:news_item_title>([\s\S]*?)<\/ht:news_item_title>/)?.[1] || ""
+      ).trim();
+      const link = decodeHtmlEntities(
+        block.match(/<ht:news_item_url>([\s\S]*?)<\/ht:news_item_url>/)?.[1] ||
+          block.match(/<link>([\s\S]*?)<\/link>/)?.[1] ||
+          ""
+      ).trim();
+      if (!title) continue;
+      items.push({
+        title,
+        ...(traffic ? { traffic } : {}),
+        ...(newsTitle ? { newsTitle } : {}),
+        ...(link ? { link } : {}),
+      });
+    }
+    if (items.length > 0) {
+      cachedGoogleTrends = { expiresAt: Date.now() + TRENDS_CACHE_TTL_MS, items };
+    }
+    return items.slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Fetches live India Top Most-Played Songs RSS JSON (10-minute cache).
+ */
+export async function fetchIndiaMusicCharts(limit = 18): Promise<ChartSongItem[]> {
+  if (cachedIndiaCharts && Date.now() < cachedIndiaCharts.expiresAt) {
+    return cachedIndiaCharts.items.slice(0, limit);
+  }
+  try {
+    const resp = await fetch(
+      "https://rss.applemarketingtools.com/api/v2/in/music/most-played/25/songs.json",
+      {
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; UltronBot/1.0)" },
+        signal: AbortSignal.timeout(1800),
+      }
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      feed?: {
+        results?: Array<{
+          name?: string;
+          artistName?: string;
+          url?: string;
+          releaseDate?: string;
+        }>;
+      };
+    };
+    const items: ChartSongItem[] = (data.feed?.results || [])
+      .filter((r) => Boolean(r.name && r.artistName))
+      .map((r) => ({
+        title: r.name!.trim(),
+        artistName: r.artistName!.trim(),
+        ...(r.url ? { url: r.url } : {}),
+        ...(r.releaseDate ? { releaseDate: r.releaseDate } : {}),
+      }));
+    if (items.length > 0) {
+      cachedIndiaCharts = { expiresAt: Date.now() + TRENDS_CACHE_TTL_MS, items };
+    }
+    return items.slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Searches iTunes India catalog and returns tracks sorted newest-first by releaseDate
+ * so "latest/trending song by Artist" finds new releases rather than old all-time hits.
+ */
+export async function searchItunesRecentTracks(
+  query: string,
+  limit = 8
+): Promise<ChartSongItem[]> {
+  const clean = query.trim();
+  if (!clean) return [];
+  try {
+    const url = new URL("https://itunes.apple.com/search");
+    url.searchParams.set("term", clean);
+    url.searchParams.set("country", "IN");
+    url.searchParams.set("media", "music");
+    url.searchParams.set("entity", "song");
+    url.searchParams.set("limit", "18");
+
+    const resp = await fetch(url.toString(), {
+      signal: AbortSignal.timeout(1800),
+    });
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      results?: Array<{
+        trackName?: string;
+        artistName?: string;
+        trackViewUrl?: string;
+        releaseDate?: string;
+      }>;
+    };
+    const rows = (data.results || [])
+      .filter((r) => Boolean(r.trackName && r.artistName))
+      .map((r) => ({
+        title: r.trackName!.trim(),
+        artistName: r.artistName!.trim(),
+        url: r.trackViewUrl,
+        releaseDate: r.releaseDate || "",
+      }));
+
+    // Deduplicate by lowercase song title and sort newest release first
+    const seen = new Set<string>();
+    const unique: ChartSongItem[] = [];
+    rows.sort((a, b) => (b.releaseDate || "").localeCompare(a.releaseDate || ""));
+    for (const item of rows) {
+      const key = item.title.toLowerCase().replace(/\s*\([^)]*\)/g, "").trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      unique.push(item);
+      if (unique.length >= limit) break;
+    }
+    return unique;
+  } catch {
+    return [];
+  }
+}
+
+export interface WebSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+const WEB_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const webSearchCache = new Map<
+  string,
+  { expiresAt: number; items: WebSearchResult[] }
+>();
+
+function stripHtmlTags(raw: string): string {
+  return decodeHtmlEntities(raw.replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function searchBingRss(query: string, limit = 5): Promise<WebSearchResult[]> {
+  try {
+    const url = new URL("https://www.bing.com/search");
+    url.searchParams.set("q", query);
+    url.searchParams.set("format", "rss");
+    url.searchParams.set("setlang", "en-IN");
+
+    const resp = await fetch(url.toString(), {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!resp.ok) return [];
+    const xml = await resp.text();
+    const matches = Array.from(xml.matchAll(/<item>([\s\S]*?)<\/item>/g)).slice(
+      0,
+      limit + 2
+    );
+    const results: WebSearchResult[] = [];
+    for (const m of matches) {
+      const block = m[1];
+      const title = stripHtmlTags(
+        block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || ""
+      );
+      const link = decodeHtmlEntities(
+        block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || ""
+      ).trim();
+      const snippet = stripHtmlTags(
+        block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || ""
+      );
+      if (!title || !isSafePublicUrl(link)) continue;
+      results.push({ title, url: link, snippet });
+      if (results.length >= limit) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+async function searchDuckDuckGoHtml(
+  query: string,
+  limit = 5
+): Promise<WebSearchResult[]> {
+  try {
+    const url = new URL("https://html.duckduckgo.com/html/");
+    url.searchParams.set("q", query);
+    url.searchParams.set("kl", "in-en");
+
+    const resp = await fetch(url.toString(), {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        Accept: "text/html",
+      },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!resp.ok) return [];
+    const html = await resp.text();
+    const blocks = html.split(/class="result__body"|class="links_main/i).slice(1);
+    const results: WebSearchResult[] = [];
+    for (const block of blocks) {
+      const anchor = block.match(
+        /class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i
+      );
+      if (!anchor) continue;
+      let resolvedUrl = decodeHtmlEntities(anchor[1]).trim();
+      if (resolvedUrl.startsWith("//")) {
+        resolvedUrl = `https:${resolvedUrl}`;
+      }
+      if (resolvedUrl.includes("uddg=")) {
+        try {
+          const parsed = new URL(resolvedUrl, "https://duckduckgo.com");
+          const uddg = parsed.searchParams.get("uddg");
+          if (uddg) resolvedUrl = uddg;
+        } catch {
+          // Keep original href
+        }
+      }
+      if (!isSafePublicUrl(resolvedUrl)) continue;
+      const title = stripHtmlTags(anchor[2]);
+      const snippetMatch = block.match(
+        /class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/i
+      );
+      const snippet = snippetMatch ? stripHtmlTags(snippetMatch[1]) : "";
+      if (!title) continue;
+      results.push({ title, url: resolvedUrl, snippet });
+      if (results.length >= limit) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Multi-engine real-time web search (Bing Search RSS + DuckDuckGo HTML) with 5-min cache.
+ */
+export async function searchLiveWeb(
+  query: string,
+  limit = 6
+): Promise<WebSearchResult[]> {
+  const clean = query.trim();
+  if (!clean) return [];
+  const cacheKey = clean.toLowerCase();
+  const hit = webSearchCache.get(cacheKey);
+  if (hit && Date.now() < hit.expiresAt) {
+    return hit.items.slice(0, limit);
+  }
+
+  const [bingItems, ddgItems] = await Promise.all([
+    searchBingRss(clean, limit),
+    searchDuckDuckGoHtml(clean, limit),
+  ]);
+
+  const seenUrls = new Set<string>();
+  const merged: WebSearchResult[] = [];
+  for (const item of [...bingItems, ...ddgItems]) {
+    const normUrl = item.url.replace(/#.*$/, "").replace(/\/+$/, "");
+    if (seenUrls.has(normUrl)) continue;
+    seenUrls.add(normUrl);
+    merged.push(item);
+    if (merged.length >= 10) break;
+  }
+
+  if (merged.length > 0) {
+    if (webSearchCache.size > 80) {
+      webSearchCache.clear();
+    }
+    webSearchCache.set(cacheKey, {
+      expiresAt: Date.now() + WEB_SEARCH_CACHE_TTL_MS,
+      items: merged,
+    });
+  }
+
+  return merged.slice(0, limit);
+}
+
 export async function gatherLiveWebContext(
   userMessage: string,
   pg13 = true
@@ -404,6 +739,7 @@ export async function gatherLiveWebContext(
   }
   const urls = extractUrlsFromText(userMessage);
   const shouldSearch = needsLiveWebSearch(userMessage);
+  const wantsTrends = isTrendingIntent(userMessage);
 
   if (urls.length === 0 && !shouldSearch) {
     return { contextText: "", sources: [] };
@@ -411,15 +747,27 @@ export async function gatherLiveWebContext(
 
   const cleanQuery = buildSearchQuery(userMessage);
 
-  const [siteResults, newsResults, ddgResult, wikiResult, weatherResult, forexResult] =
-    await Promise.all([
-      Promise.all(urls.map((u) => fetchWebsiteSnippet(u))),
-      shouldSearch ? fetchGoogleNewsRss(cleanQuery, 5) : Promise.resolve([]),
-      shouldSearch ? fetchDuckDuckGoInstant(cleanQuery) : Promise.resolve(null),
-      shouldSearch ? fetchWikipediaSummary(cleanQuery) : Promise.resolve(null),
-      shouldSearch ? fetchLiveWeather(userMessage) : Promise.resolve(null),
-      shouldSearch ? fetchLiveForexRate(userMessage) : Promise.resolve(null),
-    ]);
+  const [
+    siteResults,
+    webResults,
+    newsResults,
+    ddgResult,
+    wikiResult,
+    weatherResult,
+    forexResult,
+    trendsIndia,
+    indiaCharts,
+  ] = await Promise.all([
+    Promise.all(urls.map((u) => fetchWebsiteSnippet(u))),
+    shouldSearch ? searchLiveWeb(cleanQuery, 6) : Promise.resolve([]),
+    shouldSearch ? fetchGoogleNewsRss(cleanQuery, 5) : Promise.resolve([]),
+    shouldSearch ? fetchDuckDuckGoInstant(cleanQuery) : Promise.resolve(null),
+    shouldSearch ? fetchWikipediaSummary(cleanQuery) : Promise.resolve(null),
+    shouldSearch ? fetchLiveWeather(userMessage) : Promise.resolve(null),
+    shouldSearch ? fetchLiveForexRate(userMessage) : Promise.resolve(null),
+    wantsTrends ? fetchGoogleTrendsIndia(10) : Promise.resolve([]),
+    wantsTrends ? fetchIndiaMusicCharts(12) : Promise.resolve([]),
+  ]);
 
   const sections: string[] = [];
   const sources: GroundingSource[] = [];
@@ -443,6 +791,40 @@ export async function gatherLiveWebContext(
     }
   }
 
+  if (webResults.length > 0) {
+    sections.push(
+      "LIVE WEB SEARCH RESULTS:\n" +
+        webResults
+          .map(
+            (w, idx) =>
+              `${idx + 1}. ${w.title} (${w.url})${w.snippet ? `\n   ${w.snippet}` : ""}`
+          )
+          .join("\n")
+    );
+    for (const w of webResults.slice(0, 4)) {
+      if (!seenUrls.has(w.url)) {
+        seenUrls.add(w.url);
+        sources.push({ title: w.title, url: w.url });
+      }
+    }
+
+    // Read top organic web page excerpt when user explicitly asks for deep details/specs/info
+    if (
+      urls.length === 0 &&
+      webResults[0]?.url &&
+      /\b(details?|specs?|features?|review|price|compare|jankari|info|explain|batao|bata)\b/i.test(
+        userMessage
+      )
+    ) {
+      const topSnippet = await fetchWebsiteSnippet(webResults[0].url);
+      if (topSnippet?.excerpt) {
+        sections.push(
+          `TOP WEB RESULT PAGE EXCERPT (${topSnippet.title} - ${topSnippet.url}):\n${topSnippet.excerpt.slice(0, 1400)}`
+        );
+      }
+    }
+  }
+
   if (wikiResult) {
     sections.push(
       `WIKIPEDIA SUMMARY (${wikiResult.title}): ${wikiResult.extract}`
@@ -461,6 +843,34 @@ export async function gatherLiveWebContext(
       seenUrls.add(ddgResult.url);
       sources.push({ title: ddgResult.heading, url: ddgResult.url });
     }
+  }
+
+  if (trendsIndia.length > 0) {
+    sections.push(
+      "LIVE GOOGLE TRENDS (INDIA RIGHT NOW):\n" +
+        trendsIndia
+          .map(
+            (t, idx) =>
+              `${idx + 1}. ${t.title}${t.traffic ? ` (${t.traffic} searches)` : ""}${
+                t.newsTitle ? ` — ${t.newsTitle}` : ""
+              }`
+          )
+          .join("\n")
+    );
+  }
+
+  if (indiaCharts.length > 0) {
+    sections.push(
+      "LIVE INDIA TOP TRENDING SONGS (MUSIC CHARTS RIGHT NOW):\n" +
+        indiaCharts
+          .map(
+            (c, idx) =>
+              `${idx + 1}. ${c.title} — ${c.artistName}${
+                c.releaseDate ? ` (${c.releaseDate.slice(0, 10)})` : ""
+              }`
+          )
+          .join("\n")
+    );
   }
 
   if (newsResults.length > 0) {
