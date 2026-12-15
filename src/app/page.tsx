@@ -80,6 +80,15 @@ import {
 import { syncReminderToCloud } from "@/lib/push-client";
 import { sanitizePg13Text } from "@/lib/pg13";
 import {
+  buildChatRagPayloadForQuery,
+  buildRagPayloadForQuery,
+  embedChatTurnsAndSave,
+  embedMemoriesInBackground,
+  loadChatRagEntries,
+  loadRagVault,
+  upsertRagDocument,
+} from "@/lib/rag-store";
+import {
   getNetworkQuality,
   tryBuildOfflineDeviceCommand,
 } from "@/lib/offline-commands";
@@ -91,6 +100,7 @@ import type {
   ChatMessage,
   DeviceActionSpec,
   DocumentDraftSpec,
+  DocxStyleTemplate,
   GroundingSource,
   MeetingSummary,
   MemoryCategory,
@@ -150,6 +160,10 @@ export default function UltronHomePage() {
   const [pendingAttachments, setPendingAttachments] = useState<
     ChatAttachment[]
   >([]);
+  const [vaultDocCount, setVaultDocCount] = useState(0);
+  const [chatRagCount, setChatRagCount] = useState(0);
+  const [indexingAttId, setIndexingAttId] = useState<string | null>(null);
+  const [savedVaultAttIds, setSavedVaultAttIds] = useState<string[]>([]);
   const [speechLang, setSpeechLang] = useState<SpeechLang>("en-IN");
   const [speechSupported, setSpeechSupported] = useState(true);
   const [secureContextOk, setSecureContextOk] = useState(true);
@@ -190,6 +204,8 @@ export default function UltronHomePage() {
   const bgPausedForUiRef = useRef(false);
   const pendingNativeChoiceRef = useRef<PendingNativeChoice | null>(null);
   const pendingFollowUpInputRef = useRef(false);
+  const latestFileContextRef = useRef<string>("");
+  const latestDocStyleTemplateRef = useRef<DocxStyleTemplate | undefined>(undefined);
   const sendMessageRef = useRef<
     (text: string, fromVoice?: boolean) => Promise<void>
   >(async () => {});
@@ -199,9 +215,51 @@ export default function UltronHomePage() {
 
   useEffect(() => {
     let removeVisListener: (() => void) | null = null;
+    let backfillTimer: ReturnType<typeof setTimeout> | null = null;
     queueMicrotask(() => {
-      setMessages(loadChatHistory());
-      setMemories(loadMemories());
+      const initialHistory = loadChatHistory();
+      const initialMems = loadMemories();
+      setMessages(initialHistory);
+      setMemories(initialMems);
+      setVaultDocCount(loadRagVault().length);
+      setChatRagCount(loadChatRagEntries().length);
+      backfillTimer = setTimeout(() => {
+        // Backfill missing vector embeddings for existing memories and past chat turns
+        const unembeddedMems = loadMemories().filter(
+          (m) => !Array.isArray(m.embedding) || m.embedding.length === 0
+        );
+        if (unembeddedMems.length > 0) {
+          void embedMemoriesInBackground((updatedMems) => {
+            setMemories(updatedMems);
+          });
+        }
+        const storedChat = loadChatHistory();
+        const existingRag = loadChatRagEntries();
+        if (storedChat.length >= 2 && existingRag.length === 0) {
+          const pairs: Array<{
+            userText: string;
+            assistantText: string;
+            createdAtIso?: string;
+          }> = [];
+          for (let i = 0; i < storedChat.length - 1; i++) {
+            if (
+              storedChat[i].role === "user" &&
+              storedChat[i + 1].role === "assistant"
+            ) {
+              pairs.push({
+                userText: storedChat[i].text,
+                assistantText: storedChat[i + 1].text,
+                createdAtIso: storedChat[i + 1].timestamp,
+              });
+            }
+          }
+          if (pairs.length > 0) {
+            void embedChatTurnsAndSave(pairs.slice(-16), (cnt) => {
+              setChatRagCount(cnt);
+            });
+          }
+        }
+      }, 2500);
       const savedPg13 = loadPg13Enabled();
       setPg13Enabled(savedPg13);
       pg13EnabledRef.current = savedPg13;
@@ -271,6 +329,20 @@ export default function UltronHomePage() {
               }
             }
             if (addedMsgs.length > 0) {
+              const bgTurns = bgLogs
+                .filter((l) => l.userText && l.replyText)
+                .map((l) => ({
+                  userText: l.userText!,
+                  assistantText: l.replyText!,
+                  createdAtIso: l.timestamp
+                    ? new Date(l.timestamp).toISOString()
+                    : new Date().toISOString(),
+                }));
+              if (bgTurns.length > 0) {
+                void embedChatTurnsAndSave(bgTurns, (cnt) => {
+                  setChatRagCount(cnt);
+                });
+              }
               setMessages((prev) => {
                 const next = [...prev, ...addedMsgs];
                 saveChatHistory(next);
@@ -375,6 +447,7 @@ export default function UltronHomePage() {
     window.addEventListener("ultron-reminder-fired", onReminderFired);
     window.addEventListener("ultron-call-active", onCallActive);
     return () => {
+      if (backfillTimer) clearTimeout(backfillTimer);
       removeVisListener?.();
       window.removeEventListener("ultron-bg-voice-command", onBgVoiceCommand);
       window.removeEventListener("ultron-quick-listen", onQuickListen);
@@ -952,7 +1025,8 @@ export default function UltronHomePage() {
         const currentMemories = loadMemories();
         const relevantMemories = selectRelevantMemories(
           currentMemories,
-          displayText
+          displayText,
+          32
         );
         const timeZone =
           Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";
@@ -964,6 +1038,69 @@ export default function UltronHomePage() {
           requestTimedOut = true;
           chatController.abort();
         }, headerTimeoutMs);
+
+        const isFreshDatasetTurn =
+          attachmentsToSend.length > 0 ||
+          (clean.length > 380 &&
+            !/\b(excel|sheet|csv|uploaded\s*file|pichl[aei]\s*(?:file|leads?|list)|puran[aei]|pehle\s*wal[aei]|merge|combine)\b/i.test(
+              clean
+            ));
+
+        if (isFreshDatasetTurn) {
+          latestFileContextRef.current = "";
+          latestDocStyleTemplateRef.current = undefined;
+          if (typeof window !== "undefined") {
+            window.localStorage.removeItem("ultron_latest_file_context_v1");
+            window.localStorage.removeItem("ultron_latest_doc_style_v1");
+          }
+        }
+
+        let persistedFileCtx: string | undefined = latestFileContextRef.current || undefined;
+        if (!persistedFileCtx && !isFreshDatasetTurn && typeof window !== "undefined") {
+          const rawStored = window.localStorage.getItem("ultron_latest_file_context_v1");
+          if (rawStored) {
+            try {
+              const parsed = JSON.parse(rawStored) as {
+                text?: string;
+                savedAtMs?: number;
+              };
+              if (
+                parsed?.text &&
+                parsed.savedAtMs &&
+                Date.now() - parsed.savedAtMs < 20 * 60 * 1000
+              ) {
+                persistedFileCtx = parsed.text;
+              } else {
+                window.localStorage.removeItem("ultron_latest_file_context_v1");
+              }
+            } catch {
+              window.localStorage.removeItem("ultron_latest_file_context_v1");
+            }
+          }
+        }
+
+        let persistedStyleTemplate: DocxStyleTemplate | undefined =
+          latestDocStyleTemplateRef.current;
+        if (!persistedStyleTemplate && !isFreshDatasetTurn && typeof window !== "undefined") {
+          const rawSt = window.localStorage.getItem("ultron_latest_doc_style_v1");
+          if (rawSt) {
+            try {
+              persistedStyleTemplate = JSON.parse(rawSt) as DocxStyleTemplate;
+            } catch {
+              window.localStorage.removeItem("ultron_latest_doc_style_v1");
+            }
+          }
+        }
+        const ragDocsPayload = buildRagPayloadForQuery(displayText);
+        const recentUserTexts = new Set(
+          historyWithUser
+            .slice(-8)
+            .filter((m) => m.role === "user")
+            .map((m) => m.text.trim().toLowerCase().slice(0, 120))
+        );
+        const chatRagPayload = isFreshDatasetTurn
+          ? []
+          : buildChatRagPayloadForQuery(displayText, recentUserTexts);
 
         const resp = await fetch("/api/chat?stream=1", {
           method: "POST",
@@ -982,19 +1119,27 @@ export default function UltronHomePage() {
                 textContent,
               })
             ),
-            history: historyWithUser.slice(-8).map((m) => ({
-              role: m.role,
-              text: m.text,
-            })),
+            history: isFreshDatasetTurn
+              ? []
+              : historyWithUser.slice(-8).map((m) => ({
+                  role: m.role,
+                  text: m.text,
+                })),
             memories: relevantMemories,
-            webSession: activeWebSessionRef.current,
+            webSession: isFreshDatasetTurn ? null : activeWebSessionRef.current,
             mediaHistory: loadMediaHistory().slice(0, 12),
             musicTaste: loadMusicTaste(),
             ridingMode: ridingModeRef.current,
             pg13Mode: pg13EnabledRef.current,
             timeZone,
             voiceGender: loadVoiceGender(),
-            previousInteractionId: interactionId,
+            previousInteractionId: isFreshDatasetTurn ? undefined : interactionId,
+            fileContext: persistedFileCtx,
+            ...(persistedStyleTemplate
+              ? { docStyleTemplate: persistedStyleTemplate }
+              : {}),
+            ...(ragDocsPayload.length > 0 ? { ragDocs: ragDocsPayload } : {}),
+            ...(chatRagPayload.length > 0 ? { chatRag: chatRagPayload } : {}),
           }),
         });
         if (chatTimeoutTimer) {
@@ -1025,6 +1170,8 @@ export default function UltronHomePage() {
           deviceAction?: DeviceActionSpec | null;
           tasteMutation?: MusicTasteMutation | null;
           webSession?: ActiveWebSession | null;
+          extractedFileContext?: string;
+          extractedStyleTemplate?: DocxStyleTemplate;
           sources?: GroundingSource[];
         };
 
@@ -1077,6 +1224,35 @@ export default function UltronHomePage() {
 
         if (donePayload?.interactionId) {
           setInteractionId(donePayload.interactionId);
+        }
+        if (donePayload?.extractedStyleTemplate) {
+          latestDocStyleTemplateRef.current = donePayload.extractedStyleTemplate;
+          if (typeof window !== "undefined") {
+            try {
+              window.localStorage.setItem(
+                "ultron_latest_doc_style_v1",
+                JSON.stringify(donePayload.extractedStyleTemplate)
+              );
+            } catch {
+              // Ignore quota limit
+            }
+          }
+        }
+        if (donePayload?.extractedFileContext) {
+          latestFileContextRef.current = donePayload.extractedFileContext;
+          if (typeof window !== "undefined") {
+            try {
+              window.localStorage.setItem(
+                "ultron_latest_file_context_v1",
+                JSON.stringify({
+                  text: donePayload.extractedFileContext,
+                  savedAtMs: Date.now(),
+                })
+              );
+            } catch {
+              // Ignore quota limit
+            }
+          }
         }
 
         let savedCount = 0;
@@ -1211,6 +1387,23 @@ export default function UltronHomePage() {
         const finalHistory = [...historyWithUser, assistantMsg];
         setMessages(finalHistory);
         saveChatHistory(finalHistory);
+
+        // Background non-blocking semantic indexing for Chat RAG + newly saved memories
+        void embedChatTurnsAndSave(
+          [
+            {
+              userText: displayText,
+              assistantText: finalText,
+              createdAtIso: assistantMsg.timestamp,
+            },
+          ],
+          (cnt) => setChatRagCount(cnt)
+        );
+        if (savedCount > 0) {
+          void embedMemoriesInBackground((updatedMems) => {
+            setMemories(updatedMems);
+          });
+        }
 
         busyRef.current = false;
         chatAbortRef.current = null;
@@ -2180,13 +2373,17 @@ export default function UltronHomePage() {
         file.type ||
         (ext === "pdf"
           ? "application/pdf"
-          : ext === "docx"
-            ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            : ext === "pptx"
-              ? "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-              : ext === "csv"
-                ? "text/csv"
-                : "application/octet-stream");
+          : ext === "xlsx"
+            ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            : ext === "xls"
+              ? "application/vnd.ms-excel"
+              : ext === "docx"
+                ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                : ext === "pptx"
+                  ? "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                  : ext === "csv"
+                    ? "text/csv"
+                    : "application/octet-stream");
 
       let kind: AttachmentKind = "document";
       if (mime.startsWith("image/")) kind = "image";
@@ -2301,11 +2498,74 @@ export default function UltronHomePage() {
     void sendMessage(msg, false, attached);
   };
 
+  const handleSaveAttachmentToRagVault = async (att: ChatAttachment) => {
+    if (indexingAttId) return;
+    setIndexingAttId(att.id);
+    setStatusError(null);
+    try {
+      const resp = await fetch("/api/rag/index", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileName: att.name,
+          mimeType: att.mimeType,
+          textContent: att.textContent,
+          dataBase64: att.dataBase64,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        doc?: import("@/lib/types").RagDocument;
+        error?: string;
+      };
+      if (!resp.ok || !data.doc) {
+        throw new Error(data.error || "Could not index file into RAG Vault.");
+      }
+      const next = upsertRagDocument(data.doc);
+      setVaultDocCount(next.length);
+      setSavedVaultAttIds((prev) => Array.from(new Set([...prev, att.id])));
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : "Failed to index into RAG Vault."
+      );
+    } finally {
+      setIndexingAttId(null);
+    }
+  };
+
   const handleClearChat = () => {
     stopSpeaking();
+    // Preserve cleared chat turns inside long-term Chat RAG before clearing screen
+    const pairsToArchive: Array<{
+      userText: string;
+      assistantText: string;
+      createdAtIso?: string;
+    }> = [];
+    for (let i = 0; i < messages.length - 1; i++) {
+      if (
+        messages[i].role === "user" &&
+        messages[i + 1].role === "assistant"
+      ) {
+        pairsToArchive.push({
+          userText: messages[i].text,
+          assistantText: messages[i + 1].text,
+          createdAtIso: messages[i + 1].timestamp,
+        });
+      }
+    }
+    if (pairsToArchive.length > 0) {
+      void embedChatTurnsAndSave(pairsToArchive.slice(-20), (cnt) => {
+        setChatRagCount(cnt);
+      });
+    }
     setMessages([]);
     saveChatHistory([]);
     setInteractionId(null);
+    latestFileContextRef.current = "";
+    latestDocStyleTemplateRef.current = undefined;
+    if (typeof window !== "undefined") {
+      window.localStorage.removeItem("ultron_latest_file_context_v1");
+      window.localStorage.removeItem("ultron_latest_doc_style_v1");
+    }
   };
 
   const formatTimer = (sec: number) => {
@@ -2896,40 +3156,74 @@ export default function UltronHomePage() {
 
         {pendingAttachments.length > 0 && (
           <div className="flex flex-wrap gap-2">
-            {pendingAttachments.map((att) => (
-              <div
-                key={att.id}
-                className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-[#00e5ff]/35 bg-zinc-950/90 text-[11px] font-mono text-cyan-100 max-w-[240px]"
-              >
-                {att.previewUrl ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={att.previewUrl}
-                    alt={att.name}
-                    className="w-6 h-6 rounded object-cover shrink-0 border border-zinc-700"
-                  />
-                ) : att.kind === "video" ? (
-                  <Film className="w-3.5 h-3.5 text-pink-300 shrink-0" />
-                ) : att.kind === "image" ? (
-                  <ImageIcon className="w-3.5 h-3.5 text-[#00e5ff] shrink-0" />
-                ) : (
-                  <FileText className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                )}
-                <span className="truncate">{att.name}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setPendingAttachments((prev) =>
-                      prev.filter((x) => x.id !== att.id)
-                    )
-                  }
-                  aria-label="Remove attachment"
-                  className="text-zinc-500 hover:text-[#ff3046] cursor-pointer shrink-0"
+            {pendingAttachments.map((att) => {
+              const canIndexRag = att.kind === "document" || att.kind === "text";
+              const isSavedRag = savedVaultAttIds.includes(att.id);
+              return (
+                <div
+                  key={att.id}
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-[#00e5ff]/35 bg-zinc-950/90 text-[11px] font-mono text-cyan-100 max-w-[320px]"
                 >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))}
+                  {att.previewUrl ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={att.previewUrl}
+                      alt={att.name}
+                      className="w-6 h-6 rounded object-cover shrink-0 border border-zinc-700"
+                    />
+                  ) : att.kind === "video" ? (
+                    <Film className="w-3.5 h-3.5 text-pink-300 shrink-0" />
+                  ) : att.kind === "image" ? (
+                    <ImageIcon className="w-3.5 h-3.5 text-[#00e5ff] shrink-0" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  )}
+                  <span className="truncate">{att.name}</span>
+                  {canIndexRag && (
+                    <button
+                      type="button"
+                      disabled={isSavedRag || indexingAttId === att.id}
+                      onClick={() => void handleSaveAttachmentToRagVault(att)}
+                      title="Save document permanently to RAG Knowledge Vault for template mirroring & future chats"
+                      className={`px-1.5 py-0.5 rounded-md text-[10px] border shrink-0 cursor-pointer transition ${
+                        isSavedRag
+                          ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200"
+                          : "border-cyan-400/40 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/30"
+                      }`}
+                    >
+                      {indexingAttId === att.id
+                        ? "Indexing..."
+                        : isSavedRag
+                        ? "In Vault ✓"
+                        : "+ RAG Vault"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingAttachments((prev) =>
+                        prev.filter((x) => x.id !== att.id)
+                      )
+                    }
+                    aria-label="Remove attachment"
+                    className="text-zinc-500 hover:text-[#ff3046] cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {(vaultDocCount > 0 || chatRagCount > 0) && (
+          <div className="flex items-center justify-end">
+            <Link
+              href="/memory#rag-vault"
+              className="inline-flex items-center gap-1.5 text-[10px] font-mono text-cyan-300/80 hover:text-cyan-200 transition"
+            >
+              <Brain className="w-3 h-3" />
+              RAG Active ({vaultDocCount} docs · {chatRagCount} chats)
+            </Link>
           </div>
         )}
 
@@ -2941,7 +3235,7 @@ export default function UltronHomePage() {
             ref={fileInputRef}
             type="file"
             multiple
-            accept="image/*,video/mp4,video/webm,video/quicktime,audio/*,.pdf,.docx,.pptx,.csv,.txt,.md,.json,.html,.css,.js,.ts,.tsx,.py"
+            accept="image/*,video/mp4,video/webm,video/quicktime,audio/*,.pdf,.xlsx,.xls,.docx,.pptx,.csv,.txt,.md,.json,.html,.css,.js,.ts,.tsx,.py"
             onChange={(e) => void handleFilesSelected(e)}
             className="hidden"
           />

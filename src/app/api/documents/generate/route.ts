@@ -54,6 +54,7 @@ export async function POST(req: NextRequest) {
       subtitle: body.subtitle,
       author: body.author || "TechnoWiz / ULTRON AI",
       sections: body.sections,
+      ...(body.styleTemplate ? { styleTemplate: body.styleTemplate } : {}),
     };
 
     const { buffer, contentType, filename } = await buildDocumentBinary(spec);

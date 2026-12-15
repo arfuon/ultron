@@ -16,6 +16,7 @@ export interface MemoryItem {
   value: string;
   source: "auto" | "manual" | "meeting";
   updatedAt: string;
+  embedding?: number[];
 }
 
 export interface GroundingSource {
@@ -78,11 +79,26 @@ export interface ChatAttachment {
 
 export type DocumentFormat = "pdf" | "docx" | "pptx";
 
+export interface DocumentTableSpec {
+  headers: string[];
+  rows: string[][];
+}
+
 export interface DocumentSectionSpec {
   heading?: string;
   body?: string;
   bullets?: string[];
+  table?: DocumentTableSpec;
   callout?: string;
+}
+
+export interface DocxStyleTemplate {
+  accentHex?: string;
+  headerBgHex?: string;
+  headerTagline?: string;
+  footerText?: string;
+  fontFamily?: string;
+  hideDefaultBrandBanner?: boolean;
 }
 
 export interface DocumentDraftSpec {
@@ -92,7 +108,53 @@ export interface DocumentDraftSpec {
   subtitle?: string;
   author?: string;
   sections: DocumentSectionSpec[];
+  styleTemplate?: DocxStyleTemplate;
   downloadToken?: string;
+}
+
+export interface RagChunk {
+  id: string;
+  index: number;
+  heading?: string;
+  text: string;
+  embedding?: number[];
+}
+
+export interface RagDocument {
+  id: string;
+  title: string;
+  fileName: string;
+  mimeType: string;
+  charCount: number;
+  styleTemplate?: DocxStyleTemplate;
+  chunks: RagChunk[];
+  createdAtIso: string;
+}
+
+export interface RagSearchHit {
+  docId: string;
+  docTitle: string;
+  fileName: string;
+  heading?: string;
+  text: string;
+  score: number;
+  styleTemplate?: DocxStyleTemplate;
+}
+
+export interface ChatRagEntry {
+  id: string;
+  userText: string;
+  assistantText: string;
+  summaryText: string;
+  createdAtIso: string;
+  embedding?: number[];
+}
+
+export interface ChatRagHit {
+  id: string;
+  summaryText: string;
+  createdAtIso: string;
+  score: number;
 }
 
 export interface UiDesignSpec {

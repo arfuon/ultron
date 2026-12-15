@@ -1,16 +1,32 @@
 "use client";
 
 import React, { useState } from "react";
-import { Download, FileSpreadsheet, FileText, Loader2, Presentation } from "lucide-react";
-import { openExternalFileUrl } from "@/lib/native-bridge";
+import { CheckCircle2, Download, FileSpreadsheet, FileText, Loader2, Presentation } from "lucide-react";
+import {
+  isAndroidApkRuntime,
+  openExternalFileUrl,
+  saveNativeDocumentFile,
+} from "@/lib/native-bridge";
 import type { DocumentDraftSpec } from "@/lib/types";
 
 interface Props {
   doc: DocumentDraftSpec;
 }
 
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x4000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
 export function DocumentDownloadCard({ doc }: Props) {
   const [downloading, setDownloading] = useState(false);
+  const [savedPath, setSavedPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const formatMeta =
@@ -36,20 +52,9 @@ export function DocumentDownloadCard({ doc }: Props) {
 
   const handleDownload = async () => {
     setError(null);
+    setSavedPath(null);
     setDownloading(true);
     try {
-      // On Android APK WebView, blob downloads are often ignored by WebView;
-      // opening our signed stateless download URL triggers Chrome/System DownloadManager cleanly.
-      if (doc.downloadToken) {
-        const openedNatively = await openExternalFileUrl(
-          `/api/documents/generate?token=${encodeURIComponent(doc.downloadToken)}`
-        );
-        if (openedNatively) {
-          setDownloading(false);
-          return;
-        }
-      }
-
       const resp = await fetch("/api/documents/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -61,11 +66,47 @@ export function DocumentDownloadCard({ doc }: Props) {
         throw new Error(j.error || `Export failed (${resp.status})`);
       }
 
+      const filename = doc.filename || `ultron-document.${doc.format}`;
+      const mimeType =
+        resp.headers.get("content-type") ||
+        (doc.format === "docx"
+          ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          : doc.format === "pptx"
+            ? "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            : "application/pdf");
+
+      // On Android APK WebView, <a download href="blob:..."> is ignored by WebView.
+      // Save directly via native MediaStore.Downloads (works for any size doc) with URL fallback!
+      if (isAndroidApkRuntime()) {
+        const buf = await resp.arrayBuffer();
+        const base64Data = arrayBufferToBase64(buf);
+        const nativeSave = await saveNativeDocumentFile({
+          filename,
+          mimeType,
+          base64Data,
+        });
+        if (nativeSave?.saved) {
+          setSavedPath(nativeSave.location || `Downloads/ULTRON/${filename}`);
+          setDownloading(false);
+          return;
+        }
+        if (doc.downloadToken) {
+          const openedNatively = await openExternalFileUrl(
+            `/api/documents/generate?token=${encodeURIComponent(doc.downloadToken)}`
+          );
+          if (openedNatively) {
+            setDownloading(false);
+            return;
+          }
+        }
+        throw new Error(nativeSave?.error || "Could not save file to device Downloads.");
+      }
+
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = doc.filename || `ultron-document.${doc.format}`;
+      a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -122,6 +163,13 @@ export function DocumentDownloadCard({ doc }: Props) {
           )}
         </button>
       </div>
+
+      {savedPath && (
+        <div className="flex items-center gap-1.5 text-[11px] font-mono text-emerald-200 bg-emerald-500/10 border border-emerald-500/35 rounded-lg px-2.5 py-1.5">
+          <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+          <span className="truncate">Saved: {savedPath}</span>
+        </div>
+      )}
 
       {error && (
         <div className="text-[11px] font-mono text-red-300 bg-red-500/10 border border-red-500/30 rounded-lg px-2.5 py-1.5">

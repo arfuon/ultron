@@ -37,6 +37,14 @@ import {
   syncReminderToCloud,
 } from "@/lib/push-client";
 import {
+  clearChatRagEntries,
+  embedMemoriesInBackground,
+  loadChatRagEntries,
+  loadRagVault,
+  removeRagDocument,
+  upsertRagDocument,
+} from "@/lib/rag-store";
+import {
   cancelNativeCallAlarm,
   getUltronAlarmPlugin,
   isAndroidApkRuntime,
@@ -47,6 +55,7 @@ import type {
   MeetingSummary,
   MemoryCategory,
   MemoryItem,
+  RagDocument,
   ReminderItem,
   ReminderSettings,
 } from "@/lib/types";
@@ -88,6 +97,10 @@ export default function MemoryPage() {
   const [remTitle, setRemTitle] = useState("");
   const [remDue, setRemDue] = useState("");
   const [remLead, setRemLead] = useState(10);
+  const [ragDocs, setRagDocs] = useState<RagDocument[]>([]);
+  const [chatRagCount, setChatRagCount] = useState(0);
+  const [ragIndexing, setRagIndexing] = useState(false);
+  const [ragStatus, setRagStatus] = useState<string | null>(null);
 
   const [activeCategory, setActiveCategory] = useState<MemoryCategory | "all">(
     "all"
@@ -111,6 +124,8 @@ export default function MemoryPage() {
       setMeetings(loadMeetings());
       setReminders(loadReminders());
       setRemSettings(loadReminderSettings());
+      setRagDocs(loadRagVault());
+      setChatRagCount(loadChatRagEntries().length);
       if (typeof window !== "undefined" && "Notification" in window) {
         setNotifPerm(Notification.permission);
       }
@@ -474,6 +489,7 @@ export default function MemoryPage() {
     saveMemories(next);
     setNewKey("");
     setNewValue("");
+    void embedMemoriesInBackground((updated) => setMemories(updated));
   };
 
   const startEdit = (item: MemoryItem) => {
@@ -493,18 +509,118 @@ export default function MemoryPage() {
             key: editKey.trim(),
             value: editValue.trim(),
             updatedAt: new Date().toISOString(),
+            embedding: undefined,
           }
         : m
     );
     setMemories(next);
     saveMemories(next);
     setEditingId(null);
+    void embedMemoriesInBackground((updated) => setMemories(updated));
   };
 
   const handleDelete = (id: string) => {
     const next = memories.filter((m) => m.id !== id);
     setMemories(next);
     saveMemories(next);
+  };
+
+  const handleUploadRagDoc = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 3_500_000) {
+      setRagStatus("File must be under 3.5 MB for fast RAG indexing.");
+      return;
+    }
+    setRagIndexing(true);
+    setRagStatus(null);
+    try {
+      const ext = file.name.split(".").pop()?.toLowerCase() || "";
+      const isText = ["txt", "md", "csv", "json"].includes(ext);
+      const mime =
+        file.type ||
+        (ext === "docx"
+          ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          : ext === "xlsx"
+            ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            : ext === "pdf"
+              ? "application/pdf"
+              : ext === "pptx"
+                ? "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                : "text/plain");
+
+      let textContent: string | undefined;
+      let dataBase64: string | undefined;
+      if (isText) {
+        textContent = (await file.text()).slice(0, 24000);
+      } else {
+        dataBase64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("Could not read file"));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      const resp = await fetch("/api/rag/index", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileName: file.name,
+          mimeType: mime,
+          textContent,
+          dataBase64,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        doc?: RagDocument;
+        error?: string;
+      };
+      if (!resp.ok || !data.doc) {
+        throw new Error(data.error || "Failed to index document.");
+      }
+      const next = upsertRagDocument(data.doc);
+      setRagDocs(next);
+      setRagStatus(
+        `Indexed "${data.doc.title}" (${data.doc.chunks.length} chunks${
+          data.doc.chunks.some((c) => c.embedding?.length)
+            ? ", vector + lexical RAG"
+            : ", lexical RAG"
+        }).`
+      );
+    } catch (err) {
+      setRagStatus(err instanceof Error ? err.message : "RAG indexing failed.");
+    } finally {
+      setRagIndexing(false);
+    }
+  };
+
+  const handleDeleteRagDoc = (id: string) => {
+    setRagDocs(removeRagDocument(id));
+  };
+
+  const handleSyncMemoryVectors = async () => {
+    setRagIndexing(true);
+    setRagStatus(null);
+    try {
+      const count = await embedMemoriesInBackground((updated) =>
+        setMemories(updated)
+      );
+      setRagStatus(
+        count > 0
+          ? `Generated semantic RAG vectors for ${count} personal memories.`
+          : "All personal memories already have semantic vectors."
+      );
+    } finally {
+      setRagIndexing(false);
+    }
+  };
+
+  const handleClearChatRag = () => {
+    clearChatRagEntries();
+    setChatRagCount(0);
+    setRagStatus("Cleared archived Chat RAG exchanges.");
   };
 
   return (
@@ -524,6 +640,114 @@ export default function MemoryPage() {
           {memories.length} STORED
         </span>
       </div>
+
+      {/* RAG KNOWLEDGE VAULT SECTION */}
+      <section
+        id="rag-vault"
+        className="rounded-2xl border border-[#00e5ff]/35 bg-zinc-950/95 p-4 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-mono text-xs uppercase tracking-wider text-[#00e5ff] flex items-center gap-2">
+              <FileText className="w-4 h-4" />
+              Document RAG Knowledge Vault ({ragDocs.length})
+            </h2>
+            <p className="text-[11px] font-mono text-zinc-400 mt-0.5">
+              Upload company Word templates (.docx), Excel leads (.xlsx), PDFs, or Docs. ULTRON chunks &amp; embeds them so future chats &amp; Word exports automatically mirror your exact format and data.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#00e5ff]/45 bg-[#00e5ff]/15 hover:bg-[#00e5ff]/25 text-cyan-100 text-[11px] font-mono cursor-pointer shrink-0">
+            <Plus className="w-3.5 h-3.5" />
+            {ragIndexing ? "Indexing..." : "Upload Doc / Template"}
+            <input
+              type="file"
+              accept=".docx,.xlsx,.xls,.pdf,.pptx,.csv,.txt,.md,.json"
+              disabled={ragIndexing}
+              onChange={(e) => void handleUploadRagDoc(e)}
+              className="hidden"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800/90 bg-black/70 px-3 py-2 text-[11px] font-mono">
+          <div className="flex flex-wrap items-center gap-3 text-zinc-300">
+            <span>
+              Chat RAG:{" "}
+              <strong className="text-[#00e5ff]">{chatRagCount}</strong> archived turns
+            </span>
+            <span>·</span>
+            <span>
+              Memory Vectors:{" "}
+              <strong className="text-[#00e5ff]">
+                {memories.filter((m) => m.embedding?.length).length}/{memories.length}
+              </strong>
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={ragIndexing}
+              onClick={() => void handleSyncMemoryVectors()}
+              className="px-2.5 py-1 rounded-lg border border-[#00e5ff]/40 bg-[#00e5ff]/10 hover:bg-[#00e5ff]/20 text-cyan-200 text-[10px] cursor-pointer disabled:opacity-50"
+            >
+              Sync Vectors
+            </button>
+            {chatRagCount > 0 && (
+              <button
+                type="button"
+                onClick={handleClearChatRag}
+                className="px-2.5 py-1 rounded-lg border border-zinc-700 bg-zinc-900 hover:border-[#ff3046]/50 hover:text-red-300 text-zinc-300 text-[10px] cursor-pointer"
+              >
+                Clear Chat RAG
+              </button>
+            )}
+          </div>
+        </div>
+
+        {ragStatus && (
+          <div className="text-[11px] font-mono text-cyan-200 bg-cyan-500/10 border border-cyan-500/30 rounded-lg px-3 py-2">
+            {ragStatus}
+          </div>
+        )}
+
+        {ragDocs.length === 0 ? (
+          <div className="text-xs font-mono text-zinc-500 border border-zinc-900 rounded-xl p-3 text-center">
+            No indexed documents yet. Upload a sample Word proposal (.docx) or rate card to enable permanent RAG retrieval.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {ragDocs.map((doc) => (
+              <div
+                key={doc.id}
+                className="rounded-xl border border-zinc-800 bg-black/75 p-3 flex items-start justify-between gap-2"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="text-xs font-semibold text-zinc-100 truncate">
+                    {doc.title}
+                  </div>
+                  <div className="text-[10px] font-mono text-zinc-400 truncate">
+                    {doc.fileName} · {doc.chunks.length} chunks
+                    {doc.styleTemplate ? " · Word style saved" : ""}
+                  </div>
+                  {doc.chunks[0]?.text && (
+                    <div className="text-[11px] text-zinc-500 line-clamp-2">
+                      {doc.chunks[0].text}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDeleteRagDoc(doc.id)}
+                  aria-label="Delete indexed document"
+                  className="text-zinc-500 hover:text-[#ff3046] p-1 cursor-pointer shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* REMINDERS & PHONE ALERTS SECTION */}
       <section

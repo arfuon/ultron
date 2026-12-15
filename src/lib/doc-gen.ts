@@ -1,4 +1,18 @@
-import { AlignmentType, BorderStyle, Document, HeadingLevel, Packer, Paragraph, ShadingType, TextRun } from "docx";
+import {
+  AlignmentType,
+  BorderStyle,
+  Document,
+  HeadingLevel,
+  Packer,
+  Paragraph,
+  ShadingType,
+  Table,
+  TableCell,
+  TableRow,
+  TextRun,
+  WidthType,
+} from "docx";
+import { gunzipSync, gzipSync } from "zlib";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import PptxGenJS from "pptxgenjs";
 import { decryptJson, encryptJson } from "./crypto";
@@ -7,7 +21,8 @@ import type { DocumentDraftSpec, DocumentFormat } from "./types";
 const TOKEN_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 
 interface SignedDocToken {
-  spec: DocumentDraftSpec;
+  spec?: DocumentDraftSpec;
+  gz?: string;
   exp: number;
 }
 
@@ -29,13 +44,17 @@ export function signDocumentSpec(spec: DocumentDraftSpec): string | undefined {
       title: spec.title.slice(0, 140),
       subtitle: spec.subtitle?.slice(0, 220),
       author: spec.author?.slice(0, 80) || "TechnoWiz / ULTRON AI",
-      sections: spec.sections.slice(0, 14),
+      sections: spec.sections.slice(0, 45),
+      ...(spec.styleTemplate ? { styleTemplate: spec.styleTemplate } : {}),
     };
+    const gz = gzipSync(Buffer.from(JSON.stringify(cleanSpec), "utf8")).toString(
+      "base64url"
+    );
     const token = encryptJson<SignedDocToken>({
-      spec: cleanSpec,
+      gz,
       exp: Date.now() + TOKEN_MAX_AGE_MS,
     });
-    return token.length <= 7500 ? token : undefined;
+    return token.length <= 14000 ? token : undefined;
   } catch {
     return undefined;
   }
@@ -43,10 +62,21 @@ export function signDocumentSpec(spec: DocumentDraftSpec): string | undefined {
 
 export function verifyDocumentToken(token: string): DocumentDraftSpec | null {
   const decoded = decryptJson<SignedDocToken>(token);
-  if (!decoded?.spec || !decoded.exp || Date.now() > decoded.exp) {
+  if (!decoded || !decoded.exp || Date.now() > decoded.exp) {
     return null;
   }
-  return decoded.spec;
+  if (decoded.spec) return decoded.spec;
+  if (decoded.gz) {
+    try {
+      const jsonStr = gunzipSync(Buffer.from(decoded.gz, "base64url")).toString(
+        "utf8"
+      );
+      return JSON.parse(jsonStr) as DocumentDraftSpec;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /** Sanitize non-WinAnsi glyphs so StandardFonts.Helvetica in pdf-lib never throws */
@@ -275,6 +305,32 @@ async function buildPdfBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
       cursorY -= 4;
     }
 
+    if (sec.table?.headers?.length && Array.isArray(sec.table.rows)) {
+      const headers = sec.table.headers;
+      for (let rIdx = 0; rIdx < sec.table.rows.length; rIdx++) {
+        const row = sec.table.rows[rIdx] || [];
+        const pairs = headers
+          .map((h, ci) => `${h}: ${(row[ci] ?? "").trim()}`)
+          .filter((s) => !s.endsWith(":"));
+        if (pairs.length === 0) continue;
+        const rowBlock = pairs.join("  |  ");
+        const rLines = wrapTextLines(rowBlock, contentWidth - 16, 9.5, measureReg);
+        ensureSpace(rLines.length * 13 + 8);
+        for (const rl of rLines) {
+          page.drawText(rl, {
+            x: marginX + 8,
+            y: cursorY,
+            size: 9.5,
+            font: regular,
+            color: rgb(0.15, 0.18, 0.24),
+          });
+          cursorY -= 13;
+        }
+        cursorY -= 6;
+      }
+      cursorY -= 4;
+    }
+
     if (sec.callout) {
       const cLines = wrapTextLines(
         sec.callout,
@@ -330,24 +386,41 @@ async function buildPdfBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
 }
 
 async function buildDocxBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
-  const children: Paragraph[] = [
-    new Paragraph({
-      children: [
-        new TextRun({
-          text: "TECHNOWIZ  //  ULTRON AI DOCUMENT",
-          bold: true,
-          size: 18,
-          color: "0099BB",
-        }),
-      ],
-      spacing: { after: 120 },
-    }),
+  const st = spec.styleTemplate;
+  const accentHex = (st?.accentHex || "0099BB").replace(/^#/, "");
+  const headerBgHex = (st?.headerBgHex || "0F172A").replace(/^#/, "");
+  const fontFamily = st?.fontFamily?.trim() || undefined;
+  const topEyebrow = st?.hideDefaultBrandBanner
+    ? st.headerTagline?.trim() || ""
+    : "TECHNOWIZ  //  ULTRON AI DOCUMENT";
+  const footerLine =
+    st?.footerText?.trim() ||
+    "TechnoWiz Digital Solutions · https://technowiz.dev · https://technowiz.pythonanywhere.com";
+
+  const children: Array<Paragraph | Table> = [];
+  if (topEyebrow) {
+    children.push(
+      new Paragraph({
+        children: [
+          new TextRun({
+            text: topEyebrow,
+            bold: true,
+            size: 18,
+            color: accentHex,
+            ...(fontFamily ? { font: fontFamily } : {}),
+          }),
+        ],
+        spacing: { after: 120 },
+      })
+    );
+  }
+  children.push(
     new Paragraph({
       text: spec.title,
       heading: HeadingLevel.TITLE,
       spacing: { after: 100 },
-    }),
-  ];
+    })
+  );
 
   if (spec.subtitle) {
     children.push(
@@ -358,6 +431,7 @@ async function buildDocxBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
             italics: true,
             size: 24,
             color: "4B5563",
+            ...(fontFamily ? { font: fontFamily } : {}),
           }),
         ],
         spacing: { after: 160 },
@@ -372,11 +446,12 @@ async function buildDocxBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
           text: `Prepared by ${spec.author || "TechnoWiz / ULTRON AI"}  ·  ${new Date().toLocaleDateString("en-IN")}`,
           size: 18,
           color: "6B7280",
+          ...(fontFamily ? { font: fontFamily } : {}),
         }),
       ],
       border: {
         bottom: {
-          color: "00B4D8",
+          color: accentHex,
           space: 6,
           style: BorderStyle.SINGLE,
           size: 10,
@@ -390,7 +465,15 @@ async function buildDocxBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
     if (sec.heading) {
       children.push(
         new Paragraph({
-          text: sec.heading,
+          children: [
+            new TextRun({
+              text: sec.heading,
+              bold: true,
+              size: 26,
+              color: accentHex === "0099BB" ? "0F172A" : accentHex,
+              ...(fontFamily ? { font: fontFamily } : {}),
+            }),
+          ],
           heading: HeadingLevel.HEADING_2,
           spacing: { before: 240, after: 120 },
         })
@@ -403,7 +486,14 @@ async function buildDocxBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
         if (!clean) continue;
         children.push(
           new Paragraph({
-            children: [new TextRun({ text: clean, size: 22, color: "1F2937" })],
+            children: [
+              new TextRun({
+                text: clean,
+                size: 22,
+                color: "1F2937",
+                ...(fontFamily ? { font: fontFamily } : {}),
+              }),
+            ],
             spacing: { after: 120 },
           })
         );
@@ -414,12 +504,121 @@ async function buildDocxBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
       for (const bullet of sec.bullets) {
         children.push(
           new Paragraph({
-            text: bullet,
+            children: [
+              new TextRun({
+                text: bullet,
+                size: 21,
+                color: "1F2937",
+                ...(fontFamily ? { font: fontFamily } : {}),
+              }),
+            ],
             bullet: { level: 0 },
             spacing: { after: 80 },
           })
         );
       }
+    }
+
+    if (sec.table?.headers?.length && Array.isArray(sec.table.rows)) {
+      const colCount = Math.max(1, sec.table.headers.length);
+      const tblBorders = {
+        top: { style: BorderStyle.SINGLE, size: 4, color: "CBD5E1" },
+        bottom: { style: BorderStyle.SINGLE, size: 4, color: "CBD5E1" },
+        left: { style: BorderStyle.SINGLE, size: 4, color: "CBD5E1" },
+        right: { style: BorderStyle.SINGLE, size: 4, color: "CBD5E1" },
+        insideHorizontal: { style: BorderStyle.SINGLE, size: 4, color: "E2E8F0" },
+        insideVertical: { style: BorderStyle.SINGLE, size: 4, color: "E2E8F0" },
+      };
+
+      const colWidthsPct = sec.table.headers.map((h) => {
+        const hl = h.toLowerCase();
+        if (hl.includes("body") || hl.includes("message") || hl.includes("email body") || hl.includes("proposal")) {
+          return 44;
+        }
+        if (hl.includes("subject")) return 22;
+        if (hl.includes("mail") || hl.includes("to")) return 18;
+        return Math.max(10, Math.floor(100 / colCount));
+      });
+      const pctSum = colWidthsPct.reduce((a, b) => a + b, 0) || 100;
+
+      const headerCells = sec.table.headers.map(
+        (h, ci) =>
+          new TableCell({
+            width: {
+              size: Math.round((colWidthsPct[ci] / pctSum) * 10000),
+              type: WidthType.DXA,
+            },
+            shading: {
+              type: ShadingType.CLEAR,
+              color: "auto",
+              fill: headerBgHex,
+            },
+            margins: { top: 100, bottom: 100, left: 110, right: 110 },
+            children: [
+              new Paragraph({
+                children: [
+                  new TextRun({
+                    text: String(h || ""),
+                    bold: true,
+                    size: 19,
+                    color: "FFFFFF",
+                    ...(fontFamily ? { font: fontFamily } : {}),
+                  }),
+                ],
+              }),
+            ],
+          })
+      );
+
+      const dataRows = sec.table.rows.map((row, rIdx) => {
+        const bg = rIdx % 2 === 1 ? "F8FAFC" : "FFFFFF";
+        const rowCells = sec.table!.headers.map((_, ci) => {
+          const rawCell = String(row?.[ci] ?? "");
+          const lines = rawCell.split(/\r?\n/);
+          const cellParas = lines
+            .filter((l, idx) => l.trim().length > 0 || idx === 0)
+            .map(
+              (line) =>
+                new Paragraph({
+                  children: [
+                    new TextRun({
+                      text: line,
+                      size: 18,
+                      color: "1E293B",
+                      ...(fontFamily ? { font: fontFamily } : {}),
+                    }),
+                  ],
+                  spacing: { after: 55 },
+                })
+            );
+          return new TableCell({
+            width: {
+              size: Math.round((colWidthsPct[ci] / pctSum) * 10000),
+              type: WidthType.DXA,
+            },
+            shading: {
+              type: ShadingType.CLEAR,
+              color: "auto",
+              fill: bg,
+            },
+            margins: { top: 90, bottom: 90, left: 110, right: 110 },
+            children: cellParas.length > 0 ? cellParas : [new Paragraph("")],
+          });
+        });
+        return new TableRow({ children: rowCells });
+      });
+
+      children.push(
+        new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          borders: tblBorders,
+          rows: [
+            new TableRow({ tableHeader: true, children: headerCells }),
+            ...dataRows,
+          ],
+        })
+      );
+      children.push(new Paragraph({ text: "", spacing: { after: 140 } }));
     }
 
     if (sec.callout) {
@@ -431,6 +630,7 @@ async function buildDocxBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
               bold: true,
               size: 21,
               color: "0C4A6E",
+              ...(fontFamily ? { font: fontFamily } : {}),
             }),
           ],
           shading: {
@@ -444,24 +644,36 @@ async function buildDocxBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
     }
   }
 
-  children.push(
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      children: [
-        new TextRun({
-          text: "TechnoWiz Digital Solutions · https://technowiz.dev · https://technowiz.pythonanywhere.com",
-          size: 17,
-          color: "6B7280",
-        }),
-      ],
-      spacing: { before: 320 },
-    })
-  );
+  if (footerLine) {
+    children.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        children: [
+          new TextRun({
+            text: footerLine,
+            size: 17,
+            color: "6B7280",
+            ...(fontFamily ? { font: fontFamily } : {}),
+          }),
+        ],
+        spacing: { before: 320 },
+      })
+    );
+  }
 
   const doc = new Document({
     creator: spec.author || "ULTRON AI",
     title: spec.title,
-    sections: [{ children }],
+    sections: [
+      {
+        properties: {
+          page: {
+            margin: { top: 720, bottom: 720, left: 720, right: 720 },
+          },
+        },
+        children,
+      },
+    ],
   });
 
   return Packer.toBuffer(doc);
@@ -592,6 +804,29 @@ async function buildPptxBuffer(spec: DocumentDraftSpec): Promise<Buffer> {
         }
       );
       currentY += 2.3;
+    }
+
+    if (sec.table?.headers?.length && Array.isArray(sec.table.rows)) {
+      const tableRows = [
+        sec.table.headers.map((h) => ({
+          text: String(h || ""),
+          options: { bold: true, fill: { color: "0F172A" }, color: "FFFFFF", fontSize: 10 },
+        })),
+        ...sec.table.rows.slice(0, 8).map((r) =>
+          sec.table!.headers.map((_, ci) => ({
+            text: String(r?.[ci] ?? "").slice(0, 140),
+            options: { fill: { color: "1E293B" }, color: "E2E8F0", fontSize: 9.5 },
+          }))
+        ),
+      ];
+      slide.addTable(tableRows, {
+        x: 0.65,
+        y: Math.min(currentY, 1.5),
+        w: 8.7,
+        fontFace: "Arial",
+        border: { type: "solid", pt: 0.5, color: "334155" },
+      });
+      currentY += 2.6;
     }
 
     if (sec.callout) {

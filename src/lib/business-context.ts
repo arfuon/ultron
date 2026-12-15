@@ -48,7 +48,7 @@ export async function fetchTechnoWizContext(): Promise<{
 
   if (officialSite) {
     blocks.push(
-      `technowiz.dev (${officialSite.title}): ${officialSite.excerpt.slice(0, 450)}`
+      `technowiz.dev (${officialSite.title}): ${officialSite.excerpt.slice(0, 800)}`
     );
     sources.push({
       title: `TechnoWiz Official: ${officialSite.title}`,
@@ -63,7 +63,7 @@ export async function fetchTechnoWizContext(): Promise<{
 
   if (storeSite) {
     blocks.push(
-      `technowiz.pythonanywhere.com (${storeSite.title}): ${storeSite.excerpt.slice(0, 450)}`
+      `technowiz.pythonanywhere.com (${storeSite.title}): ${storeSite.excerpt.slice(0, 1000)}`
     );
     sources.push({
       title: `TechnoWiz Digital Store: ${storeSite.title}`,

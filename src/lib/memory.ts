@@ -332,6 +332,7 @@ export function mergeExtractedMemories(
           value: cleanValue,
           updatedAt: now,
           source,
+          embedding: undefined,
         };
         addedCount += 1;
       }

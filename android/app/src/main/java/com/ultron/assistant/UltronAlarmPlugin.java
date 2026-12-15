@@ -3,6 +3,8 @@ package com.ultron.assistant;
 import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -11,12 +13,18 @@ import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.util.Base64;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import androidx.activity.result.ActivityResult;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -434,6 +442,97 @@ public class UltronAlarmPlugin extends Plugin {
             ret.put("packageName", res.packageName);
         }
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void saveDocumentFile(PluginCall call) {
+        Context ctx = getContext();
+        String filename = call.getString("filename", "ultron-document.docx");
+        String mimeType = call.getString(
+            "mimeType",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        String base64Data = call.getString("base64Data", "");
+        JSObject ret = new JSObject();
+        if (base64Data == null || base64Data.trim().isEmpty()) {
+            ret.put("saved", false);
+            call.resolve(ret);
+            return;
+        }
+        String safeName = (filename != null && !filename.trim().isEmpty())
+            ? filename.trim().replaceAll("[^a-zA-Z0-9._-]+", "-")
+            : "ultron-document.docx";
+        try {
+            String cleanB64 = base64Data.replaceFirst("^data:[^;]+;base64,", "");
+            byte[] bytes = Base64.decode(cleanB64, Base64.DEFAULT);
+            Uri savedUri = null;
+            String location = "";
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentResolver resolver = ctx.getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                values.put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/ULTRON"
+                );
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                savedUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (savedUri != null) {
+                    try (OutputStream os = resolver.openOutputStream(savedUri)) {
+                        if (os != null) {
+                            os.write(bytes);
+                            os.flush();
+                        }
+                    }
+                    values.clear();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    resolver.update(savedUri, values, null, null);
+                    location = "Downloads/ULTRON/" + safeName;
+                }
+            } else {
+                File dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                if (dir == null) dir = ctx.getCacheDir();
+                File outFile = new File(dir, safeName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(bytes);
+                    fos.flush();
+                }
+                savedUri = Uri.fromFile(outFile);
+                location = outFile.getAbsolutePath();
+            }
+
+            if (savedUri == null) {
+                ret.put("saved", false);
+                call.resolve(ret);
+                return;
+            }
+
+            boolean openedViewer = false;
+            try {
+                Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                viewIntent.setDataAndType(savedUri, mimeType);
+                viewIntent.addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK
+                );
+                Intent chooser = Intent.createChooser(viewIntent, "Open " + safeName);
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(chooser);
+                openedViewer = true;
+            } catch (Exception ignored) {}
+
+            ret.put("saved", true);
+            ret.put("location", location);
+            ret.put("uri", savedUri.toString());
+            ret.put("openedViewer", openedViewer);
+            call.resolve(ret);
+        } catch (Exception e) {
+            ret.put("saved", false);
+            ret.put("error", e.getMessage());
+            call.resolve(ret);
+        }
     }
 
     @PluginMethod

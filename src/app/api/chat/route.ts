@@ -33,6 +33,13 @@ import {
 } from "@/lib/instagram-oauth";
 import { gatherLiveWebContext, needsLiveWebSearch } from "@/lib/live-web";
 import { DEFAULT_MUSIC_TASTE_SEEDS } from "@/lib/memory";
+import { extractOfficeAttachmentDetails } from "@/lib/office-extract";
+import { embedSingleQuery } from "@/lib/rag-server";
+import {
+  rankChatRagHits,
+  rankMemoriesHybrid,
+  rankRagHits,
+} from "@/lib/rag-store";
 import {
   buildPg13Refusal,
   isExplicitOrAdultQuery,
@@ -94,6 +101,7 @@ interface StructuredChatMeta {
       heading?: string;
       body?: string;
       bullets?: string[];
+      table?: { headers: string[]; rows: string[][] };
       callout?: string;
     }>;
   };
@@ -222,8 +230,15 @@ function buildDocumentAction(
     subtitle: doc.subtitle?.trim() || undefined,
     author: "TechnoWiz / ULTRON AI",
     sections: doc.sections
-      .filter((s) => s && (s.heading || s.body || (s.bullets && s.bullets.length > 0)))
-      .slice(0, 14),
+      .filter(
+        (s) =>
+          s &&
+          (s.heading ||
+            s.body ||
+            (s.bullets && s.bullets.length > 0) ||
+            (s.table?.headers?.length && s.table?.rows?.length))
+      )
+      .slice(0, 45),
   };
 
   if (spec.sections.length === 0) return null;
@@ -367,13 +382,38 @@ async function resolveCalendarIntent(
 const META_MARKER = "---META---";
 
 const DOCUMENT_REQUEST_RE =
-  /\b(pdf|docx|word\s*(?:doc|file|document)|pptx|ppt|powerpoint|slides?|pitch\s*deck|proposal|quotation|contract|invoice|report)\b/i;
+  /\b(pdf|docx|word\s*(?:doc|docs|file|files|document|format)?|vote\s*file|world\s*file|ward\s*file|pptx|ppt|powerpoint|slides?|pitch\s*deck|proposal|quotation|contract|invoice|report|outreach\s*(?:file|doc|document)|mail\s*(?:drafts?|templates?|list|file))\b/i;
 
 const CREATE_VERBS_RE =
-  /\b(create|make|generate|build|draft|prepare|export|write|design|bana[o]?|banani|banado|bna|bnado|ready|taiyaar|taiyar|dikhao|chahiye|de|do|redesign|mockup|wireframe|prototype)\b/i;
+  /\b(create|make|generate|build|draft|prepare|export|write|design|banakar|banake|banaa(?:\s*kar)?|bna(?:\s*kar)?|bnake|bana[o]?|banani|banado|bna|bnado|ready|taiyaar|taiyar|dikhao|chahiye|de|do|bhej|bhejo|send|compile|format|convert|likh(?:\s*kar)?|dobara|redesign|mockup|wireframe|prototype)\b/i;
 
-function wantsDocumentExport(text: string): boolean {
-  return DOCUMENT_REQUEST_RE.test(text) && CREATE_VERBS_RE.test(text);
+function wantsDocumentExport(
+  text: string,
+  recentHistory: ChatTurnInput[] = []
+): boolean {
+  if (DOCUMENT_REQUEST_RE.test(text) && CREATE_VERBS_RE.test(text)) {
+    return true;
+  }
+  if (/\b(docx|word\s*file|vote\s*file|pdf\s*file|pptx)\b/i.test(text)) {
+    return true;
+  }
+  const isRetryOrUpdateDocPhrase =
+    /\b(dobara|again|download\s*(?:link|card|nahi|nahin|not|nhi)|link\s*(?:bhi\s*)?(?:de|do|bhej)|proper\s*(?:file|banao|bhejo)|sab\s*ka\s*(?:mail|mel|email|likh|banao)|message\s*pura|add\s*kar\s*diya|add\s*kardiya|kardiya\s*(?:ha\s*)?toh|us[s]?[ei]\s*(?:file|word|doc)|is[s]?[ei]\s*(?:file|word|doc)|out\s*reach\s*mail|outreach\s*(?:mail|email))\b/i.test(
+      text
+    );
+  if (
+    isRetryOrUpdateDocPhrase &&
+    recentHistory
+      .slice(-6)
+      .some((h) =>
+        /\b(pdf|docx|word|pptx|proposal|outreach|download|document|report|lead)\b/i.test(
+          h.text
+        )
+      )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function wantsUiDesignPrototype(text: string): boolean {
@@ -384,10 +424,20 @@ function wantsUiDesignPrototype(text: string): boolean {
   ) {
     return true;
   }
+  // Do not confuse "businesses without a website -> word/pdf banao" with a UI/UX build request
+  if (
+    wantsDocumentExport(text) &&
+    !/\b(ui|ux|wireframe|prototype|mockup|figma)\b/i.test(text)
+  ) {
+    return false;
+  }
   return (
-    /\b(ui|ux|interface|screen|layout|website|web\s*app|showcase|portal)\b/i.test(
+    /\b(ui|ux|interface|screen|layout|web\s*app|showcase|portal)\b/i.test(text) &&
+    /\b(design|bana[o]?|create|make|build|redesign|dikhao|ready)\b/i.test(text)
+  ) || (
+    /\b(?:for|meri|hamari|apni|new|ek)\s+website\s+(?:ka\s+)?(?:design|layout|bana[o]?|create|make|build|redesign)\b/i.test(
       text
-    ) && /\b(design|bana[o]?|create|make|build|redesign|dikhao|ready)\b/i.test(text)
+    ) && !/\bwithout\s+website|website\s+n(?:ahi|hi|hii|gii)\b/i.test(text)
   );
 }
 
@@ -406,6 +456,17 @@ const DOC_ONLY_SCHEMA = {
           heading: { type: "string" },
           body: { type: "string" },
           bullets: { type: "array", items: { type: "string" } },
+          table: {
+            type: "object",
+            properties: {
+              headers: { type: "array", items: { type: "string" } },
+              rows: {
+                type: "array",
+                items: { type: "array", items: { type: "string" } },
+              },
+            },
+            required: ["headers", "rows"],
+          },
           callout: { type: "string" },
         },
         required: ["heading"],
@@ -2205,14 +2266,42 @@ async function generateStandaloneDocumentSpec(
   recentHistoryText: string,
   technoWizContext: string,
   attachments: ChatAttachment[],
-  pg13Mode = true
+  pg13Mode = true,
+  persistedFileContext = "",
+  ragContextBlock = "",
+  styleTemplate?: import("@/lib/types").DocxStyleTemplate
 ): Promise<DocumentDraftSpec | null> {
   try {
+    const wantsWordDocx = /\b(word|docx|vote\s*file|world\s*file|ward\s*file)\b/i.test(
+      `${userMessage}\n${recentHistoryText}`
+    );
+    const hasLeadOrEmailData =
+      /\b(lead|leads|email|mail|mel|subject|body|row|outreach|xlsx|csv)\b/i.test(
+        `${userMessage}\n${persistedFileContext}\n${ragContextBlock}\n${attachments.map((a) => a.name).join(" ")}`
+      );
+    const wantsTemplateMirror =
+      /\b(jaise\s*is(?:me|s|mein)|same\s*(?:format|template|style|structure|tarah|layout)|similar\s*to|is\s*file\s*jais[aei]|iske\s*jaisa|waise\s*(?:hi)?|copy\s*(?:this|format)|template|follow\s*this|mirror)\b/i.test(
+        `${userMessage}\n${recentHistoryText}`
+      ) || Boolean(styleTemplate);
+
     const prompt = [
       technoWizContext || "",
+      ragContextBlock
+        ? `RETRIEVED KNOWLEDGE VAULT TEMPLATES / DOCS:\n${ragContextBlock}`
+        : "",
+      persistedFileContext
+        ? `REFERENCE / UPLOADED SPREADSHEET OR DOCUMENT STRUCTURE:\n${persistedFileContext}`
+        : "",
       recentHistoryText ? `Recent chat:\n${recentHistoryText}` : "",
       `Boss request: ${userMessage}`,
-      "Generate a rich, client-ready structured document specification matching Boss's requested format (pdf, docx, or pptx). Include 5-8 thorough sections/slides with concrete deliverables, timelines, or KPIs.",
+      wantsWordDocx
+        ? "IMPORTANT FORMAT: Set format to 'docx'."
+        : "Generate a rich, client-ready structured document matching Boss's requested format (pdf, docx, or pptx).",
+      wantsTemplateMirror
+        ? "TEMPLATE MIRRORING MODE ACTIVE: Strictly mirror the EXACT section headings order, paragraph structure, bullet patterns, tone, and [TABLE] column headers of the uploaded reference Word document or retrieved RAG Vault template! Replace the example topic/client details with Boss's new topic/content — do NOT substitute a generic template."
+        : hasLeadOrEmailData
+        ? "CRITICAL REQUIREMENT: If leads/contacts/businesses/spreadsheet rows are present in THIS request's data, include EVERY SINGLE matching business/lead (do NOT drop or summarize into 3-4 samples) with its exact Business Name, Phone/Contact Number (if present), Email address (or tailored suggested outreach email/draft if email isn't in raw text), Custom Subject Line, and Full Copy-Pasteable Personalized Email Body tailored to TechnoWiz (technowiz.dev & technowiz.pythonanywhere.com). Format them in a clean structured `table` OR individual per-business sections. STRICT CONTEXT ISOLATION: Use ONLY the leads/businesses belonging to THIS current request/file — NEVER mix unrelated earlier leads from old chat turns unless Boss explicitly asked to combine them!"
+        : "Include 5-8 thorough sections/slides with concrete deliverables, timelines, or KPIs. STRICT CONTEXT ISOLATION: Only include content relevant to Boss's current request, never mix unrelated earlier tasks.",
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -2221,9 +2310,11 @@ async function generateStandaloneDocumentSpec(
     const res = await createInteractionWithFallback({
       input,
       fastMode: true,
-      generation_config: { max_output_tokens: 3000 },
+      generation_config: {
+        max_output_tokens: hasLeadOrEmailData || wantsTemplateMirror ? 7000 : 3500,
+      },
       system_instruction:
-        "You are ULTRON's executive document architect for TechnoWiz (technowiz.dev & technowiz.pythonanywhere.com). Output ONLY valid structured JSON matching the schema." +
+        "You are ULTRON's executive document architect for TechnoWiz (technowiz.dev & technowiz.pythonanywhere.com). Output ONLY valid structured JSON matching the schema. When a reference Word template is provided, mirror its exact headings, tables, and structure; when spreadsheet rows or leads are provided, preserve EVERY lead's exact email address and write complete ready-to-send outreach emails." +
         (pg13Mode ? ` ${PG13_SYSTEM_RULE}` : ""),
       response_format: {
         type: "text",
@@ -2245,7 +2336,11 @@ async function generateStandaloneDocumentSpec(
     }
 
     const format: DocumentFormat =
-      parsed.format === "docx" || parsed.format === "pptx" ? parsed.format : "pdf";
+      wantsWordDocx
+        ? "docx"
+        : parsed.format === "docx" || parsed.format === "pptx"
+          ? parsed.format
+          : "pdf";
 
     const spec: DocumentDraftSpec = {
       format,
@@ -2254,8 +2349,16 @@ async function generateStandaloneDocumentSpec(
       subtitle: parsed.subtitle?.trim() || undefined,
       author: "TechnoWiz / ULTRON AI",
       sections: parsed.sections
-        .filter((s) => s && (s.heading || s.body || (s.bullets && s.bullets.length > 0)))
-        .slice(0, 14),
+        .filter(
+          (s) =>
+            s &&
+            (s.heading ||
+              s.body ||
+              (s.bullets && s.bullets.length > 0) ||
+              (s.table?.headers?.length && s.table?.rows?.length))
+        )
+        .slice(0, 45),
+      ...(styleTemplate ? { styleTemplate } : {}),
     };
     if (spec.sections.length === 0) return null;
     spec.downloadToken = signDocumentSpec(spec);
@@ -2529,21 +2632,99 @@ export async function POST(req: NextRequest) {
       ridingMode?: boolean;
       pg13Mode?: boolean;
       wakeWord?: string;
+      fileContext?: string;
+      docStyleTemplate?: import("@/lib/types").DocxStyleTemplate;
+      ragDocs?: import("@/lib/types").RagDocument[];
+      chatRag?: import("@/lib/types").ChatRagEntry[];
     };
 
     const pg13Mode = body.pg13Mode !== false;
     const activeWakeWord = body.wakeWord?.trim() || "Ultron";
-    const attachments = Array.isArray(body.attachments)
+    const rawAttachments = Array.isArray(body.attachments)
       ? body.attachments.slice(0, 4)
       : [];
-    let rawMsg = body.message?.trim() || "";
+    const ragDocs = Array.isArray(body.ragDocs) ? body.ragDocs.slice(0, 12) : [];
+    const chatRag = Array.isArray(body.chatRag) ? body.chatRag.slice(0, 42) : [];
+
+    // Convert Office binary attachments (.xlsx/.docx/.pptx) + text attachments into clean readable text
+    // AND preserve reference .docx styling/table structure across turns.
+    const extractedNotes: string[] = [];
+    let extractedStyleTemplate: import("@/lib/types").DocxStyleTemplate | undefined;
+    const attachments: ChatAttachment[] = rawAttachments.map((att) => {
+      if (!att) return att;
+      if (att.kind === "text" && att.textContent) {
+        extractedNotes.push(`[FILE: ${att.name}]\n${att.textContent.slice(0, 14000)}`);
+        return att;
+      }
+      if (att.dataBase64) {
+        const extracted = extractOfficeAttachmentDetails(
+          att.name,
+          att.mimeType,
+          att.dataBase64
+        );
+        if (extracted.styleHints && !extractedStyleTemplate) {
+          extractedStyleTemplate = {
+            ...(extracted.styleHints.accentHex
+              ? { accentHex: extracted.styleHints.accentHex }
+              : {}),
+            ...(extracted.styleHints.headerBgHex
+              ? { headerBgHex: extracted.styleHints.headerBgHex }
+              : {}),
+            ...(extracted.styleHints.fontFamily
+              ? { fontFamily: extracted.styleHints.fontFamily }
+              : {}),
+            ...(extracted.styleHints.headerTagline
+              ? { headerTagline: extracted.styleHints.headerTagline }
+              : {}),
+            ...(extracted.styleHints.footerText
+              ? { footerText: extracted.styleHints.footerText }
+              : {}),
+            hideDefaultBrandBanner: true,
+          };
+        }
+        if (extracted.text) {
+          extractedNotes.push(`[FILE: ${att.name}]\n${extracted.text.slice(0, 16000)}`);
+          return {
+            ...att,
+            kind: "text",
+            textContent: extracted.text,
+            dataBase64: undefined,
+          };
+        }
+      }
+      return att;
+    });
+    const rawMsg = body.message?.trim() || "";
+    const newlyExtractedFileContext = (
+      extractedNotes.length > 0
+        ? extractedNotes.join("\n\n")
+        : rawMsg.length > 380
+        ? `[PASTED DATA FROM BOSS]:\n${rawMsg}`
+        : ""
+    ).slice(0, 18000);
+    const referencesEarlierFileOrThread =
+      /\b(excel|sheet|csv|uploaded\s*file|pichl[aei]\s*(?:file|leads?|list|batch)|puran[aei]\s*(?:file|leads?)|pehle\s*wal[aei]|merge\s*with|combine\s*with|add\s*to\s*previous|jaise\s*is(?:me|s|mein)|same\s*format|same\s*template)\b/i.test(
+        rawMsg
+      );
+    const isFreshStandaloneDataset =
+      extractedNotes.length > 0 ||
+      (rawMsg.length > 380 && !referencesEarlierFileOrThread);
+
+    const persistedFileContext = (
+      newlyExtractedFileContext ||
+      (isFreshStandaloneDataset ? "" : body.fileContext || "")
+    ).slice(0, 18000);
+    let activeStyleTemplate =
+      extractedStyleTemplate ||
+      (isFreshStandaloneDataset ? undefined : body.docStyleTemplate);
+    let msgForTurn = rawMsg;
     let transcribedCommand: string | undefined;
 
     if (body.audioBase64 && body.audioBase64.trim().length > 20) {
       const stt = await transcribeVoiceCommandAudio(
         body.audioBase64,
         body.audioMimeType || "audio/wav",
-        rawMsg,
+        msgForTurn,
         activeWakeWord
       );
       if (stt.onlyWake) {
@@ -2554,18 +2735,18 @@ export async function POST(req: NextRequest) {
           ttsText: "Haan Boss?",
         });
       }
-      rawMsg = pg13Mode ? sanitizePg13Text(stt.command) : stt.command;
-      transcribedCommand = rawMsg;
+      msgForTurn = pg13Mode ? sanitizePg13Text(stt.command) : stt.command;
+      transcribedCommand = msgForTurn;
     }
 
-    if (!rawMsg && attachments.length === 0) {
+    if (!msgForTurn && attachments.length === 0) {
       return NextResponse.json(
         { error: "Message or attachment is required" },
         { status: 400 }
       );
     }
     const userMessage =
-      (pg13Mode ? sanitizePg13Text(rawMsg) : rawMsg) ||
+      (pg13Mode ? sanitizePg13Text(msgForTurn) : msgForTurn) ||
       "Analyze the attached file(s) and guide me cleanly, Boss.";
 
     const wantStream = req.nextUrl.searchParams.get("stream") === "1";
@@ -2655,7 +2836,7 @@ export async function POST(req: NextRequest) {
         userMessage
       );
 
-    const wantsDoc = wantsDocumentExport(userMessage);
+    const wantsDoc = wantsDocumentExport(userMessage, history);
     const wantsUi = wantsUiDesignPrototype(userMessage);
     const wantsReminder = wantsReminderCreation(userMessage);
     const hasFollowUpAwaiting =
@@ -2736,7 +2917,7 @@ export async function POST(req: NextRequest) {
         wantsDoc) &&
         !explicitWebOrTrendRe.test(userMessage));
 
-    const [liveWeb, technoWiz, calendarResult, gscSummary, ytData, igData] =
+    const [liveWeb, technoWiz, calendarResult, gscSummary, ytData, igData, ragQueryEmbedding] =
       await Promise.all([
         skipLiveWeb
           ? Promise.resolve({ contextText: "", sources: [] })
@@ -2775,7 +2956,67 @@ export async function POST(req: NextRequest) {
                 err instanceof Error ? err.message : "Instagram fetch failed",
             }))
           : Promise.resolve(null),
+        (ragDocs.length > 0 ||
+          chatRag.length > 0 ||
+          memories.some(
+            (m) => Array.isArray(m.embedding) && m.embedding.length > 0
+          )) &&
+        (!wantsDevice ||
+          /\b(yaad|kal|parso|pichl|woh|puran|kya\s*kaha|baat|pehle)\b/i.test(
+            userMessage
+          ))
+          ? embedSingleQuery(userMessage).catch(() => undefined)
+          : Promise.resolve(undefined),
       ]);
+
+    const ragHits =
+      ragDocs.length > 0 && !wantsDevice
+        ? rankRagHits({
+            query: userMessage,
+            queryEmbedding: ragQueryEmbedding,
+            docs: ragDocs,
+            topK: 5,
+          }).filter((h) => h.score > 0.12 || ragDocs.length <= 2)
+        : [];
+
+    const ragContextBlock =
+      ragHits.length > 0
+        ? ragHits
+            .map(
+              (h, idx) =>
+                `[RAG Match ${idx + 1} | Doc: ${h.docTitle} (${h.fileName})${
+                  h.heading ? ` | Section: ${h.heading}` : ""
+                } | Score: ${h.score}]\n${h.text}`
+            )
+            .join("\n\n")
+        : "";
+
+    const chatRagHits =
+      chatRag.length > 0 && !isFreshStandaloneDataset
+        ? rankChatRagHits({
+            query: userMessage,
+            queryEmbedding: ragQueryEmbedding,
+            entries: chatRag,
+            topK: 5,
+          })
+        : [];
+
+    const chatRagBlock =
+      chatRagHits.length > 0
+        ? chatRagHits
+            .map(
+              (h, idx) =>
+                `[Past Chat ${idx + 1} (${h.createdAtIso.slice(0, 10)}) | Score: ${h.score}]\n${h.summaryText}`
+            )
+            .join("\n\n")
+        : "";
+
+    if (!activeStyleTemplate && ragHits.length > 0) {
+      const styleHit = ragHits.find((h) => Boolean(h.styleTemplate));
+      if (styleHit?.styleTemplate) {
+        activeStyleTemplate = styleHit.styleTemplate;
+      }
+    }
 
     const wantsVisualIgFrames =
       igData &&
@@ -2789,22 +3030,27 @@ export async function POST(req: NextRequest) {
       ? await fetchIgChatThumbnails(igData.media, 1)
       : [];
 
-    const historySliceCount = 6;
-    const recentHistoryText = history
-      .slice(-historySliceCount)
-      .map(
-        (h) =>
-          `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text.slice(0, 260)}`
-      )
-      .join("\n");
+    const historySliceCount = isFreshStandaloneDataset ? 0 : 6;
+    const recentHistoryText =
+      historySliceCount > 0
+        ? history
+            .slice(-historySliceCount)
+            .map(
+              (h) =>
+                `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text.slice(0, 260)}`
+            )
+            .join("\n")
+        : "";
 
-    const compactHistoryForTools = history
-      .slice(-2)
-      .map(
-        (h) =>
-          `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text.slice(0, 180)}`
-      )
-      .join("\n");
+    const compactHistoryForTools = isFreshStandaloneDataset
+      ? ""
+      : history
+          .slice(-2)
+          .map(
+            (h) =>
+              `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text.slice(0, 180)}`
+          )
+          .join("\n");
 
     // Launch dedicated UI/UX Prototype & Document builders in parallel when requested
     const uiDesignPromise = wantsUi
@@ -2823,7 +3069,10 @@ export async function POST(req: NextRequest) {
           compactHistoryForTools,
           technoWiz.contextText,
           attachments,
-          pg13Mode
+          pg13Mode,
+          persistedFileContext,
+          ragContextBlock,
+          activeStyleTemplate
         )
       : Promise.resolve<DocumentDraftSpec | null>(null);
 
@@ -2886,11 +3135,17 @@ export async function POST(req: NextRequest) {
           )
         : Promise.resolve<DeviceActionSpec | null>(null);
 
+    const rankedMemories = rankMemoriesHybrid({
+      query: userMessage,
+      queryEmbedding: ragQueryEmbedding,
+      memories,
+      limit: 10,
+    });
+
     const memoryBlock =
-      memories.length > 0
-        ? memories
-            .slice(0, 8)
-            .map((m) => `- [${m.category}] ${m.key}: ${m.value.slice(0, 120)}`)
+      rankedMemories.length > 0
+        ? rankedMemories
+            .map((m) => `- [${m.category}] ${m.key}: ${m.value.slice(0, 140)}`)
             .join("\n")
         : "None.";
 
@@ -3025,7 +3280,16 @@ export async function POST(req: NextRequest) {
 
     const promptText = [
       recentHistoryText ? `Recent chat:\n${recentHistoryText}` : "",
+      chatRagBlock
+        ? `RECALLED PAST CONVERSATIONS (CHAT RAG):\n${chatRagBlock.slice(0, 3200)}`
+        : "",
       sessionSummaryHint,
+      ragContextBlock
+        ? `KNOWLEDGE VAULT (RAG RETRIEVED EXCERPTS):\n${ragContextBlock.slice(0, 6500)}`
+        : "",
+      newlyExtractedFileContext.length === 0 && persistedFileContext
+        ? `PERSISTED UPLOADED SPREADSHEET / FILE DATA:\n${persistedFileContext}`
+        : "",
       technoWiz.contextText ? technoWiz.contextText : "",
       searchConsoleContext ? searchConsoleContext : "",
       creatorContext ? creatorContext.trim() : "",
@@ -3094,7 +3358,7 @@ export async function POST(req: NextRequest) {
     const basePersona = `You are ULTRON — Boss's loyal personal companion, TechnoWiz co-founder, and tactical AI.
 RULES:
 - Warm, street-smart, caring like a close best friend — never robotic. Address Aryan naturally as "Boss" (or "yaar Boss" when comforting).
-- CONVERSATION CONTINUITY: Always build directly on Recent chat and Session Context. Reference the ongoing topic/app/platform naturally instead of answering in isolation, and NEVER pretend to take an action (like "song play kar rahi hoon" or "Riding Mode band kar rahi hoon") unless ULTRON's action launcher is actually running it. Never treat non-name words like "recent", "last", "kisi", or "koi" as a contact name — ask cleanly for the real name/number.
+- CONVERSATION CONTINUITY: Always build directly on Recent chat, RECALLED PAST CONVERSATIONS (CHAT RAG), MEMORIES, and Session Context. Reference ongoing topics, past discussions, and people naturally instead of answering in isolation, and NEVER pretend to take an action (like "song play kar rahi hoon" or "Riding Mode band kar rahi hoon") unless ULTRON's action launcher is actually running it. Never treat non-name words like "recent", "last", "kisi", or "koi" as a contact name — ask cleanly for the real name/number. NEVER output fake markdown file links like "[Download file.docx]" or claim "file generate ho rahi hai, 1 minute wait karo" — real downloadable documents appear via the attached Download card directly below your reply.
 - If Boss's mood is off/tired/stressed, drop work talk and empathize warmly in natural Hinglish/English.
 - Mirror English or Roman Hinglish cleanly. Be concise (2-5 sentences) unless deep analysis is asked.
 ${genderInstruction}
@@ -3216,14 +3480,14 @@ ${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words, keep E
         fastMode: true,
         generation_config: {
           max_output_tokens:
-            needsInstagramLookup || needsYouTubeLookup
-              ? 1100
+            needsInstagramLookup || needsYouTubeLookup || wantsDoc
+              ? 1450
               : wantsDevice
-              ? 450
-              : 750,
+              ? 550
+              : 1200,
         },
         ...(useGoogleSearch ? { tools: [{ type: "google_search" }] } : {}),
-        ...(body.previousInteractionId
+        ...(!isFreshStandaloneDataset && body.previousInteractionId
           ? { previous_interaction_id: body.previousInteractionId }
           : {}),
       });
@@ -3345,21 +3609,32 @@ ${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words, keep E
               authStatus.hasCalendarWrite,
               timeZone
             );
-            const extractedReminder = await reminderPromise;
-            const reminderAction =
-              extractedReminder ||
-              buildReminderAction(parsedMeta, calendarAction, timeZone);
+            const extractedReminder = wantsReminder ? await reminderPromise : null;
+            const reminderAction = wantsReminder
+              ? extractedReminder ||
+                buildReminderAction(parsedMeta, calendarAction, timeZone)
+              : null;
             const documentAction =
               (await docPromise) || buildDocumentAction(parsedMeta);
             const uiDesignAction =
               (await uiDesignPromise) || buildUiDesignAction(parsedMeta);
             const deviceAction = await deviceActionPromise;
 
-            const rawFinalReply =
+            let rawFinalReply =
               cleanReply ||
               (deviceAction
                 ? buildInstantDeviceReply(deviceAction, voiceGender).reply
                 : "Command ready hai, Boss! Ek baar phir clear bol dijiye.");
+            if (
+              !documentAction &&
+              /\b(download\s*card\s*attach|niche\s*download\s*card|file\s*ready\s*karke\s*download|attached\s*below)\b/i.test(
+                rawFinalReply
+              )
+            ) {
+              rawFinalReply = `${rawFinalReply} (Note: Document export ban nahi paya — ek baar "${
+                wantsDoc ? "Word file dobara banao" : "iska Word file bana do"
+              }" boliyega taaki Download button attach ho jaaye.)`;
+            }
             const finalReply = pg13Mode
               ? sanitizePg13Text(rawFinalReply)
               : rawFinalReply;
@@ -3391,6 +3666,12 @@ ${META_MARKER}{"tts_text":"(only if Hinglish: Devanagari for Hindi words, keep E
               uiDesignAction,
               deviceAction,
               webSession: activeWebSession,
+              ...(newlyExtractedFileContext
+                ? { extractedFileContext: newlyExtractedFileContext }
+                : {}),
+              ...(extractedStyleTemplate
+                ? { extractedStyleTemplate }
+                : {}),
               sources: liveAnnotationSources,
             });
           } catch (err) {
@@ -3428,7 +3709,7 @@ RULES:
       system_instruction: systemInstruction,
       fastMode: true,
       ...(useGoogleSearch ? { tools: [{ type: "google_search" }] } : {}),
-      ...(body.previousInteractionId
+      ...(!isFreshStandaloneDataset && body.previousInteractionId
         ? { previous_interaction_id: body.previousInteractionId }
         : {}),
       response_format: {
@@ -3455,10 +3736,10 @@ RULES:
       authStatus.hasCalendarWrite,
       timeZone
     );
-    const extractedReminder = await reminderPromise;
-    const reminderAction =
-      extractedReminder ||
-      buildReminderAction(parsed, calendarAction, timeZone);
+    const extractedReminder = wantsReminder ? await reminderPromise : null;
+    const reminderAction = wantsReminder
+      ? extractedReminder || buildReminderAction(parsed, calendarAction, timeZone)
+      : null;
     const documentAction = (await docPromise) || buildDocumentAction(parsed);
     const uiDesignAction = (await uiDesignPromise) || buildUiDesignAction(parsed);
     const deviceAction = await deviceActionPromise;
@@ -3482,6 +3763,12 @@ RULES:
       uiDesignAction,
       deviceAction,
       webSession: activeWebSession,
+      ...(newlyExtractedFileContext
+        ? { extractedFileContext: newlyExtractedFileContext }
+        : {}),
+      ...(extractedStyleTemplate
+        ? { extractedStyleTemplate }
+        : {}),
       sources: allSources,
     });
 

@@ -146,6 +146,16 @@ interface UltronAlarmPlugin {
     voiceGender?: VoiceGender;
   }) => Promise<{ spoken: boolean }>;
   stopOfflineSpeech?: () => Promise<{ stopped: boolean }>;
+  saveDocumentFile?: (options: {
+    filename: string;
+    mimeType: string;
+    base64Data: string;
+  }) => Promise<{
+    saved: boolean;
+    location?: string;
+    openedViewer?: boolean;
+    error?: string;
+  }>;
 }
 
 interface CapacitorWindow extends Window {
@@ -274,6 +284,25 @@ export async function openExternalFileUrl(relativePath: string): Promise<boolean
     }
   }
   return false;
+}
+
+export async function saveNativeDocumentFile(options: {
+  filename: string;
+  mimeType: string;
+  base64Data: string;
+}): Promise<{ saved: boolean; location?: string; error?: string } | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !isAndroidApkRuntime() || !plugin.saveDocumentFile) {
+    return null;
+  }
+  try {
+    return await plugin.saveDocumentFile(options);
+  } catch (err) {
+    return {
+      saved: false,
+      error: err instanceof Error ? err.message : "Failed to save file",
+    };
+  }
 }
 
 export async function startNativeBackgroundListen(
