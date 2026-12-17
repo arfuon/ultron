@@ -229,8 +229,14 @@ export default function UltronHomePage() {
   const latestFileContextRef = useRef<string>("");
   const latestDocStyleTemplateRef = useRef<DocxStyleTemplate | undefined>(undefined);
   const sendMessageRef = useRef<
-    (text: string, fromVoice?: boolean) => Promise<void>
+    (
+      text: string,
+      fromVoice?: boolean,
+      attachmentsOverride?: ChatAttachment[],
+      audioOverride?: { audioBase64: string; audioMimeType: string }
+    ) => Promise<void>
   >(async () => {});
+  const audioFallbackStopRef = useRef<(() => void) | null>(null);
   const startActiveMicRef = useRef<
     (onFinalCaptured?: (text: string) => void, isFollowUp?: boolean) => void
   >(() => {});
@@ -785,16 +791,20 @@ export default function UltronHomePage() {
     async (
       rawText: string,
       fromVoice = false,
-      attachmentsOverride?: ChatAttachment[]
+      attachmentsOverride?: ChatAttachment[],
+      audioOverride?: { audioBase64: string; audioMimeType: string }
     ) => {
       const clean = rawText.trim();
       const attachmentsToSend = attachmentsOverride ?? pendingAttachments;
-      if ((!clean && attachmentsToSend.length === 0) || busyRef.current) return;
+      const hasVoiceAudio = Boolean(audioOverride?.audioBase64);
+      if ((!clean && !hasVoiceAudio && attachmentsToSend.length === 0) || busyRef.current) return;
 
       const safeClean = pg13EnabledRef.current ? sanitizePg13Text(clean) : clean;
       const displayText =
         safeClean ||
-        `[Attached ${attachmentsToSend.length} file${attachmentsToSend.length > 1 ? "s" : ""}]`;
+        (hasVoiceAudio
+          ? "Voice command..."
+          : `[Attached ${attachmentsToSend.length} file${attachmentsToSend.length > 1 ? "s" : ""}]`);
 
       // Intercept replies when waiting on Dual-SIM or Dual-App selection
       const activeChoice = pendingNativeChoiceRef.current;
@@ -1168,6 +1178,13 @@ export default function UltronHomePage() {
           signal: chatController.signal,
           body: JSON.stringify({
             message: clean,
+            ...(audioOverride?.audioBase64
+              ? {
+                  audioBase64: audioOverride.audioBase64,
+                  audioMimeType: audioOverride.audioMimeType,
+                  wakeWord: wakeWordRef.current,
+                }
+              : {}),
             attachments: attachmentsToSend.map(
               ({ id, name, mimeType, sizeBytes, kind, dataBase64, textContent }) => ({
                 id,
@@ -1223,6 +1240,8 @@ export default function UltronHomePage() {
           reply?: string;
           ttsText?: string;
           interactionId?: string;
+          transcript?: string;
+          onlyWake?: boolean;
           extractedMemories?: Array<{
             category: MemoryCategory;
             key: string;
@@ -1289,6 +1308,16 @@ export default function UltronHomePage() {
 
         if (donePayload?.interactionId) {
           setInteractionId(donePayload.interactionId);
+        }
+        if (donePayload?.transcript && hasVoiceAudio) {
+          const cleanTr = donePayload.transcript.trim();
+          if (cleanTr) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === userMsg.id ? { ...m, text: cleanTr } : m
+              )
+            );
+          }
         }
         if (donePayload?.extractedStyleTemplate) {
           latestDocStyleTemplateRef.current = donePayload.extractedStyleTemplate;
@@ -1573,15 +1602,169 @@ export default function UltronHomePage() {
     sendMessageRef.current = sendMessage;
   }, [sendMessage]);
 
+  const startMediaRecorderVoiceCapture = useCallback(
+    async (onFinalCaptured?: (text: string) => void) => {
+      if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+        setStatusError("Browser mein microphone capture available nahi hai.");
+        if (!busyRef.current) {
+          setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+        }
+        return;
+      }
+
+      if (audioFallbackStopRef.current) {
+        audioFallbackStopRef.current();
+        return;
+      }
+
+      let stream: MediaStream | null = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch {
+        setStatusError("Microphone permission allow karein, Boss.");
+        if (!busyRef.current) {
+          setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+        }
+        return;
+      }
+
+      const chunks: BlobPart[] = [];
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : "";
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      let stopped = false;
+      let maxTimer: ReturnType<typeof setTimeout> | null = null;
+      let vadInterval: ReturnType<typeof setInterval> | null = null;
+      let audioCtx: AudioContext | null = null;
+      const startedAt = Date.now();
+      let spokeOnce = false;
+      let quietMs = 0;
+
+      const finishCapture = () => {
+        if (stopped) return;
+        stopped = true;
+        audioFallbackStopRef.current = null;
+        if (maxTimer) clearTimeout(maxTimer);
+        if (vadInterval) clearInterval(vadInterval);
+        try {
+          if (recorder.state !== "inactive") recorder.stop();
+        } catch {
+          // Ignore
+        }
+        if (audioCtx) {
+          void audioCtx.close().catch(() => {});
+          audioCtx = null;
+        }
+      };
+
+      audioFallbackStopRef.current = finishCapture;
+      setCoreState("listening");
+      setLiveTranscript("Listening (HD Audio)... Boliye Boss (tap Mic to send)");
+
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext })
+            .webkitAudioContext;
+        if (AudioCtx) {
+          audioCtx = new AudioCtx();
+          const src = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 1024;
+          src.connect(analyser);
+          const data = new Uint8Array(analyser.fftSize);
+          vadInterval = setInterval(() => {
+            analyser.getByteTimeDomainData(data);
+            let sum = 0;
+            for (let i = 0; i < data.length; i++) {
+              const v = (data[i] - 128) / 128;
+              sum += v * v;
+            }
+            const rms = Math.sqrt(sum / data.length);
+            if (rms > 0.032) {
+              spokeOnce = true;
+              quietMs = 0;
+            } else if (spokeOnce && Date.now() - startedAt > 900) {
+              quietMs += 120;
+              if (quietMs >= 780) {
+                finishCapture();
+              }
+            }
+          }, 120);
+        }
+      } catch {
+        // Fallback relies on manual stop or 7s timeout
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        stream?.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunks, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        if (blob.size < 800) {
+          setLiveTranscript("");
+          if (!busyRef.current) {
+            setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
+          }
+          return;
+        }
+        playHudChime("send");
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = String(reader.result || "");
+          const b64 = dataUrl.replace(/^data:[^;]+;base64,/, "");
+          if (!b64) return;
+          if (onFinalCaptured) {
+            void (async () => {
+              const res = await fetch("/api/chat", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  audioBase64: b64,
+                  audioMimeType: blob.type || "audio/webm",
+                  wakeProbe: true,
+                }),
+              }).catch(() => null);
+              const json = (await res?.json().catch(() => null)) as {
+                command?: string;
+              } | null;
+              if (json?.command) onFinalCaptured(json.command);
+            })();
+            return;
+          }
+          void sendMessageRef.current("", true, undefined, {
+            audioBase64: b64,
+            audioMimeType: blob.type || "audio/webm",
+          });
+        };
+        reader.readAsDataURL(blob);
+      };
+
+      recorder.start(250);
+      maxTimer = setTimeout(finishCapture, 7500);
+    },
+    []
+  );
+
   const startActiveMic = useCallback(
     (onFinalCaptured?: (text: string) => void, isFollowUp = false) => {
+      if (audioFallbackStopRef.current) {
+        audioFallbackStopRef.current();
+        return;
+      }
       const Ctor = getSpeechRecognitionCtor();
       if (!Ctor) {
-        if (!isFollowUp) {
-          setStatusError(
-            "Web Speech API is not supported in this browser. Use Chrome/Edge/Android or type below."
-          );
-        }
+        void startMediaRecorderVoiceCapture(onFinalCaptured);
         return;
       }
 
@@ -1609,9 +1792,11 @@ export default function UltronHomePage() {
       rec.lang = speechLang;
       rec.maxAlternatives = 1;
 
+      const recStartedAt = Date.now();
       let latestText = "";
       let handled = false;
       let usedBoost = false;
+      let switchingToAudioFallback = false;
       let silenceTimer: ReturnType<typeof setTimeout> | null = null;
       let maxTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1700,11 +1885,28 @@ export default function UltronHomePage() {
           markMicBoostUnsupported();
         }
         if (
+          !latestText &&
+          (ev.error === "network" || ev.error === "service-not-allowed")
+        ) {
+          switchingToAudioFallback = true;
+          activeRecRef.current = null;
+          setStatusError(null);
+          void startMediaRecorderVoiceCapture(onFinalCaptured);
+          return;
+        }
+        if (
           ev.error === "no-speech" &&
           !latestText &&
           !onFinalCaptured &&
           !isFollowUp
         ) {
+          if (Date.now() - recStartedAt < 1400) {
+            switchingToAudioFallback = true;
+            activeRecRef.current = null;
+            setStatusError(null);
+            void startMediaRecorderVoiceCapture(onFinalCaptured);
+            return;
+          }
           setStatusError(
             mobile
               ? "Speech detect nahi hui — Chrome & Google app me Microphone permission allow check karein."
@@ -1714,7 +1916,7 @@ export default function UltronHomePage() {
           setStatusError(`Mic error: ${ev.error}`);
         }
         activeRecRef.current = null;
-        if (!busyRef.current) {
+        if (!busyRef.current && !switchingToAudioFallback) {
           setLiveTranscript("");
           setCoreState(wakeActiveRef.current ? "wake_listening" : "idle");
           resumeBgIfStuck();
@@ -1725,6 +1927,7 @@ export default function UltronHomePage() {
         clearMicTimers();
         releaseBoost();
         activeRecRef.current = null;
+        if (switchingToAudioFallback) return;
         if (!handled && latestText) {
           handled = true;
           playHudChime("send");
@@ -1785,7 +1988,7 @@ export default function UltronHomePage() {
       };
       void launchMicAfterPause();
     },
-    [androidRuntime, coreState, speechLang, stopWakeListener]
+    [androidRuntime, coreState, speechLang, startMediaRecorderVoiceCapture, stopWakeListener]
   );
 
   useEffect(() => {

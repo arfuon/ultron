@@ -1138,7 +1138,7 @@ namespace UltronPcAgent
                 int voiceStreak = 0;
                 int silenceChunks = 0;
                 int activeChunks = 0;
-                double noiseFloor = 180.0;
+                double noiseFloor = 35.0;
 
                 while (_waveLoopRunning)
                 {
@@ -1170,11 +1170,11 @@ namespace UltronPcAgent
                             double rms = ComputePcm16Rms(copy, copy.Length);
                             if (!inSpeech)
                             {
-                                noiseFloor = Math.Max(95.0, Math.Min(1300.0, noiseFloor * 0.92 + Math.Min(rms, noiseFloor * 2.4) * 0.08));
+                                noiseFloor = Math.Max(22.0, Math.Min(900.0, noiseFloor * 0.90 + Math.Min(rms, noiseFloor * 2.5) * 0.10));
                             }
 
-                            double baseThresh = Math.Max(260.0, noiseFloor * 2.1);
-                            double thresh = _isSpeaking ? Math.Max(1400.0, noiseFloor * 4.8) : baseThresh;
+                            double baseThresh = Math.Max(78.0, noiseFloor * 2.25);
+                            double thresh = _isSpeaking ? Math.Max(950.0, noiseFloor * 4.5) : baseThresh;
 
                             if (!inSpeech)
                             {
@@ -2769,6 +2769,14 @@ namespace UltronPcAgent
         [STAThread]
         private static void Main(string[] args)
         {
+            // Critical for .NET 4.x WinExe HTTPS requests to Vercel (TLS 1.2)
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | SecurityProtocolType.Tls;
+                ServicePointManager.DefaultConnectionLimit = 12;
+            }
+            catch { }
+
             bool startHiddenTray = false;
             for (int i = 0; i < args.Length; i++)
             {
@@ -3016,10 +3024,12 @@ namespace UltronPcAgent
                 string chrome64 = @"C:\Program Files\Google\Chrome\Application\chrome.exe";
                 string chrome86 = @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe";
 
-                string browser = File.Exists(edge86) ? edge86 : File.Exists(edge64) ? edge64 : File.Exists(chrome64) ? chrome64 : File.Exists(chrome86) ? chrome86 : null;
+                // Prefer Chrome first so native Web Speech Recognition works reliably alongside Meeting Mode
+                string browser = File.Exists(chrome64) ? chrome64 : File.Exists(chrome86) ? chrome86 : File.Exists(edge86) ? edge86 : File.Exists(edge64) ? edge64 : null;
                 if (browser != null)
                 {
-                    string userData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ULTRON Desktop", "WebProfile");
+                    bool isChrome = browser.IndexOf("chrome", StringComparison.OrdinalIgnoreCase) >= 0;
+                    string userData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ULTRON Desktop", isChrome ? "ChromeAppProfile" : "WebProfile");
                     Directory.CreateDirectory(userData);
                     string args = string.Format("--app=\"{0}\" --user-data-dir=\"{1}\" --window-size={2},{3} --window-position={4},{5}",
                         url, userData, winW, winH, posX, posY);
