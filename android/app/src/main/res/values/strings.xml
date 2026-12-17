@@ -6,4 +6,5 @@
     <string name="custom_url_scheme">com.ultron.assistant</string>
     <string name="shortcut_ask_ultron_short">Ask ULTRON</string>
     <string name="shortcut_ask_ultron_long">Ask ULTRON (Voice)</string>
+    <string name="ultron_accessibility_description">Lets ULTRON tap, scroll, type, navigate (Back/Home/Recents), lock screen, take screenshots, and read on-screen text by your voice command.</string>
 </resources>

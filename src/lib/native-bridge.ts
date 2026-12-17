@@ -1,10 +1,13 @@
 "use client";
 
 import type {
+  AndroidScreenSnapshot,
   DeviceActionSpec,
   NativeAppOption,
   NativeContactOption,
   NativeSimOption,
+  PcControlSpec,
+  PcScreenSnapshot,
   PendingNativeChoice,
   ReminderItem,
   VoiceGender,
@@ -16,6 +19,7 @@ export interface NativePermissionStatus {
   microphone: boolean;
   fullScreenIntent: boolean;
   overlay?: boolean;
+  accessibility?: boolean;
   ridingReady?: boolean;
 }
 
@@ -125,6 +129,21 @@ interface UltronAlarmPlugin {
   consumePendingLaunchAction(): Promise<{ action?: string | null }>;
   consumePendingBgHistory?: () => Promise<{ historyJson?: string | null }>;
   openOverlaySettings?: () => Promise<NativePermissionStatus>;
+  openAccessibilitySettings?: () => Promise<NativePermissionStatus>;
+  captureAndroidScreen?: (options?: {
+    includeImage?: boolean;
+  }) => Promise<
+    Partial<AndroidScreenSnapshot> & {
+      available?: boolean;
+    }
+  >;
+  executeAndroidAction?: (options: {
+    actionJson: string;
+  }) => Promise<{
+    executed?: boolean;
+    needsAccessibilityPermission?: boolean;
+    message?: string;
+  }>;
   setRidingMode?: (options: {
     enabled: boolean;
     voiceGender?: VoiceGender;
@@ -697,6 +716,243 @@ export function resolveDeviceActionUrl(action: DeviceActionSpec): string {
   )}`;
 }
 
+export interface PcControlStatus {
+  available: boolean;
+  mode: "local_server" | "local_agent" | "unavailable";
+  hostname?: string;
+  capabilities?: string[];
+}
+
+const PC_DESKTOP_ONLY_APPS = new Set([
+  "vscode",
+  "vs code",
+  "visual studio code",
+  "code",
+  "cursor",
+  "notepad",
+  "calculator",
+  "calc",
+  "paint",
+  "mspaint",
+  "cmd",
+  "command prompt",
+  "powershell",
+  "terminal",
+  "windows terminal",
+  "explorer",
+  "file explorer",
+  "my computer",
+  "this pc",
+  "computer",
+  "recycle bin",
+  "trash",
+  "task manager",
+  "taskmgr",
+  "device manager",
+  "settings",
+  "bluetooth settings",
+  "wifi settings",
+  "network settings",
+  "display settings",
+  "sound settings",
+  "control panel",
+  "camera",
+  "snipping",
+  "snipping tool",
+  "word",
+  "ms word",
+  "excel",
+  "ms excel",
+  "powerpoint",
+  "ms powerpoint",
+  "outlook",
+  "vlc",
+  "obs",
+  "obs studio",
+]);
+
+export async function checkPcControlStatus(): Promise<PcControlStatus> {
+  if (typeof window === "undefined" || isAndroidApkRuntime()) {
+    return { available: false, mode: "unavailable" };
+  }
+
+  // Prefer native ULTRON-Desktop.exe (Port 4789) for Screen Vision, Mouse/UIAutomation, and HUD Overlay
+  try {
+    const agentResp = await fetch("http://127.0.0.1:4789/status", {
+      signal: AbortSignal.timeout(700),
+    });
+    if (agentResp.ok) {
+      const data = (await agentResp.json()) as {
+        available?: boolean;
+        hostname?: string;
+        capabilities?: string[];
+      };
+      if (data.available) {
+        return {
+          available: true,
+          mode: "local_agent",
+          hostname: data.hostname,
+          capabilities: Array.isArray(data.capabilities)
+            ? data.capabilities
+            : ["vision", "mouse", "ui_automation", "hud_overlay"],
+        };
+      }
+    }
+  } catch {
+    // Fall back to local Next.js server PC endpoint below
+  }
+
+  try {
+    const resp = await fetch("/api/pc-control", {
+      signal: AbortSignal.timeout(1000),
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as {
+        available?: boolean;
+        hostname?: string;
+      };
+      if (data.available) {
+        return {
+          available: true,
+          mode: "local_server",
+          hostname: data.hostname,
+          capabilities: ["basic"],
+        };
+      }
+    }
+  } catch {
+    // Desktop agent not running
+  }
+
+  return { available: false, mode: "unavailable" };
+}
+
+export async function capturePcScreenSnapshot(): Promise<PcScreenSnapshot | null> {
+  if (typeof window === "undefined" || isAndroidApkRuntime()) return null;
+  try {
+    const resp = await fetch("http://127.0.0.1:4789/screen", {
+      signal: AbortSignal.timeout(2800),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as PcScreenSnapshot & { ok?: boolean };
+    if (!data?.imageBase64) return null;
+    return {
+      imageBase64: data.imageBase64,
+      width: data.width || 1920,
+      height: data.height || 1080,
+      cursorX: data.cursorX || 0,
+      cursorY: data.cursorY || 0,
+      activeWindow: data.activeWindow || "",
+      uiElements: Array.isArray(data.uiElements) ? data.uiElements : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function abortPcDesktopSequence(): Promise<void> {
+  if (typeof window === "undefined" || isAndroidApkRuntime()) return;
+  try {
+    await fetch("http://127.0.0.1:4789/abort", {
+      method: "POST",
+      signal: AbortSignal.timeout(800),
+    });
+  } catch {
+    // Ignore abort error
+  }
+}
+
+export async function executePcDesktopAction(spec: PcControlSpec): Promise<{
+  ok: boolean;
+  message: string;
+  needsLocalAgent?: boolean;
+  data?: Record<string, unknown>;
+}> {
+  const status = await checkPcControlStatus();
+  if (!status.available) {
+    return {
+      ok: false,
+      needsLocalAgent: true,
+      message:
+        "ULTRON Desktop software connect nahi hai — upar 'PC APP: GET .EXE' se ULTRON-Desktop.exe download karke double-click karein, Boss!",
+    };
+  }
+
+  const endpoint =
+    status.mode === "local_agent"
+      ? "http://127.0.0.1:4789/execute"
+      : "/api/pc-control";
+
+  try {
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(spec),
+      signal: AbortSignal.timeout(14000),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      needsLocalAgent?: boolean;
+      data?: Record<string, unknown>;
+    };
+    return {
+      ok: Boolean(data.ok),
+      message: data.message || (resp.ok ? "Done, Boss!" : "PC command failed."),
+      needsLocalAgent: data.needsLocalAgent,
+      data: data.data,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message:
+        err instanceof Error ? err.message : "PC control connection failed.",
+    };
+  }
+}
+
+export async function getNativePermissionStatus(): Promise<NativePermissionStatus | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin || !isAndroidApkRuntime()) return null;
+  try {
+    return await plugin.checkPermissions();
+  } catch {
+    return null;
+  }
+}
+
+export async function openAndroidAccessibilitySettings(): Promise<NativePermissionStatus | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin?.openAccessibilitySettings || !isAndroidApkRuntime()) return null;
+  try {
+    return await plugin.openAccessibilitySettings();
+  } catch {
+    return null;
+  }
+}
+
+export async function captureAndroidScreenSnapshot(
+  includeImage = false
+): Promise<AndroidScreenSnapshot | null> {
+  const plugin = getUltronAlarmPlugin();
+  if (!plugin?.captureAndroidScreen || !isAndroidApkRuntime()) return null;
+  try {
+    const res = await plugin.captureAndroidScreen({ includeImage });
+    if (!res?.available) return null;
+    return {
+      width: res.width || 1080,
+      height: res.height || 2400,
+      activeApp: res.activeApp || "",
+      screenText: res.screenText || "",
+      uiElements: Array.isArray(res.uiElements) ? res.uiElements : [],
+      ...(res.imageBase64 ? { imageBase64: res.imageBase64 } : {}),
+      accessibilityEnabled: Boolean(res.accessibilityEnabled),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function executeDeviceAction(
   action: DeviceActionSpec
 ): Promise<{
@@ -707,12 +963,28 @@ export async function executeDeviceAction(
   notFound?: boolean;
   needPermission?: boolean;
   pendingChoice?: PendingNativeChoice;
+  pcMessage?: string;
+  needsPcAgent?: boolean;
 }> {
   const resolvedUrl = resolveDeviceActionUrl(action);
   const plugin = getUltronAlarmPlugin();
 
   if (plugin && isAndroidApkRuntime()) {
     try {
+      if (action.actionType === "android_control") {
+        if (plugin.executeAndroidAction) {
+          const res = await plugin.executeAndroidAction({
+            actionJson: JSON.stringify(action),
+          });
+          return {
+            executed: Boolean(res?.executed),
+            resolvedUrl,
+            needPermission: Boolean(res?.needsAccessibilityPermission),
+            pcMessage: res?.message,
+          };
+        }
+        return { executed: false, resolvedUrl };
+      }
       if (action.actionType === "riding_mode") {
         const enable = action.ridingModeAction !== "deactivate";
         if (plugin.setRidingMode) {
@@ -874,6 +1146,43 @@ export async function executeDeviceAction(
     }
   }
 
+  if (action.actionType === "pc_control" && (action.pcSteps?.length || action.pcControl)) {
+    if (isAndroidApkRuntime()) {
+      return {
+        executed: false,
+        resolvedUrl,
+        pcMessage:
+          "Yeh PC Desktop command hai Boss — isse Windows PC par ULTRON Desktop software mein chalayein!",
+      };
+    }
+    const steps = action.pcSteps?.length
+      ? action.pcSteps
+      : action.pcControl
+      ? [action.pcControl]
+      : [];
+    let lastMsg = "Done, Boss!";
+    let allOk = true;
+    let needsAgent = false;
+    for (let i = 0; i < steps.length; i++) {
+      const res = await executePcDesktopAction(steps[i]);
+      lastMsg = res.message;
+      if (!res.ok) {
+        allOk = false;
+        needsAgent = Boolean(res.needsLocalAgent);
+        break;
+      }
+      if (i + 1 < steps.length) {
+        await new Promise((r) => setTimeout(r, 180));
+      }
+    }
+    return {
+      executed: allOk,
+      resolvedUrl,
+      pcMessage: lastMsg,
+      needsPcAgent: needsAgent,
+    };
+  }
+
   if (action.actionType === "call_contact") {
     const rawNum = (action.contactQuery || action.query || "").replace(/[^0-9+]/g, "");
     if (/^\+?[0-9]{7,15}$/.test(rawNum) && typeof window !== "undefined") {
@@ -883,8 +1192,68 @@ export async function executeDeviceAction(
     return { executed: false, resolvedUrl };
   }
 
-  if (action.actionType === "media_control" || action.actionType === "riding_mode") {
-    return { executed: action.actionType === "riding_mode", resolvedUrl };
+  if (action.actionType === "media_control") {
+    if (!isAndroidApkRuntime() && action.mediaCommand) {
+      const mediaKind =
+        action.mediaCommand === "next"
+          ? "next"
+          : action.mediaCommand === "previous"
+          ? "prev"
+          : "play_pause";
+      const pcRes = await executePcDesktopAction({
+        kind: "media",
+        value: mediaKind,
+      });
+      if (pcRes.ok || pcRes.needsLocalAgent) {
+        return {
+          executed: pcRes.ok,
+          resolvedUrl,
+          pcMessage: pcRes.message,
+          needsPcAgent: pcRes.needsLocalAgent,
+        };
+      }
+    }
+    return { executed: false, resolvedUrl };
+  }
+
+  if (action.actionType === "riding_mode") {
+    return { executed: true, resolvedUrl };
+  }
+
+  if (!isAndroidApkRuntime() && action.actionType === "open_app") {
+    const appLower = (action.appHint || action.targetName || "").toLowerCase().trim();
+    const isDesktopOnly = PC_DESKTOP_ONLY_APPS.has(appLower);
+    const isDesktopCapable =
+      isDesktopOnly ||
+      appLower === "whatsapp" ||
+      appLower === "spotify" ||
+      appLower === "discord" ||
+      appLower === "telegram";
+    if (isDesktopCapable) {
+      const pcStatus = await checkPcControlStatus();
+      if (pcStatus.available) {
+        const pcRes = await executePcDesktopAction({
+          kind: "open_app",
+          target: action.appHint || action.targetName,
+        });
+        if (pcRes.ok || isDesktopOnly) {
+          return {
+            executed: pcRes.ok,
+            resolvedUrl,
+            pcMessage: pcRes.message,
+            needsPcAgent: pcRes.needsLocalAgent,
+          };
+        }
+      } else if (isDesktopOnly) {
+        return {
+          executed: false,
+          resolvedUrl,
+          needsPcAgent: true,
+          pcMessage:
+            `"${action.targetName}" open karne ke liye ULTRON-Desktop.exe software chalayein, Boss!`,
+        };
+      }
+    }
   }
 
   if (typeof window !== "undefined") {

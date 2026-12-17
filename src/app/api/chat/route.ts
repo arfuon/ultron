@@ -55,6 +55,8 @@ import {
 } from "@/lib/pg13";
 import type {
   ActiveWebSession,
+  AndroidControlSpec,
+  AndroidScreenSnapshot,
   CalendarDraft,
   ChatAttachment,
   DeviceActionSpec,
@@ -67,6 +69,8 @@ import type {
   MemoryItem,
   MusicTasteMutation,
   MusicTasteSeed,
+  PcControlSpec,
+  PcScreenSnapshot,
   ReminderItem,
   UiDesignSpec,
   VoiceGender,
@@ -719,7 +723,7 @@ function wantsDeviceAction(
       lower
     );
   const hasAppOrSiteWord =
-    /\b(website|web\s*site|site|web\s*page|url|link|app|youtube|youutbe|youtbe|utube|yt|yt\s*music|youtube\s*music|revanced|re\s*vanced|rvx|spotify|spotfy|instagram|insta|whatsapp|what'?s\s*app|chrome|brave|gmail|maps|google\s*maps|google|github|linkedin|twitter|netflix|hotstar|jiohotstar|flipkart|amazon|telegram|gpay|google\s*pay|phonepe|paytm|jiosaavn|saavn|wynk|gaana|vlc|mx\s*player|discord|reddit|chatgpt|camera|settings|technowiz)\b/i.test(
+    /\b(website|web\s*site|site|web\s*page|url|link|app|youtube|youutbe|youtbe|utube|yt|yt\s*music|youtube\s*music|revanced|re\s*vanced|rvx|spotify|spotfy|instagram|insta|whatsapp|what'?s\s*app|chrome|brave|edge|firefox|vscode|vs\s*code|cursor|antigravity|notepad|calculator|calc|paint|mspaint|cmd|terminal|powershell|explorer|file\s*explorer|my\s*computer|this\s*pc|recycle\s*bin|control\s*panel|device\s*manager|task\s*manager|bluetooth|wifi|display|sound|word|excel|powerpoint|outlook|obs|snipping\s*tool|gmail|maps|google\s*maps|google|github|linkedin|twitter|netflix|hotstar|jiohotstar|flipkart|amazon|telegram|gpay|google\s*pay|phonepe|paytm|jiosaavn|saavn|wynk|gaana|vlc|mx\s*player|discord|reddit|chatgpt|camera|settings|technowiz)\b/i.test(
       lower
     );
   const isCustomAppOpen =
@@ -747,8 +751,806 @@ function wantsDeviceAction(
     Boolean(getMediaTransportCommand(text)) ||
     Boolean(parseRidingModeIntent(text)) ||
     Boolean(parseCallContactIntent(text)) ||
+    Boolean(parseAndroidControlIntent(text)) ||
+    Boolean(parsePcControlIntent(text)) ||
     wantsMusicPreferenceCommand(text)
   );
+}
+
+function parseAndroidControlIntent(
+  text: string,
+  voiceGender: VoiceGender = "female"
+): {
+  spec: AndroidControlSpec;
+  targetName: string;
+  reply: string;
+  ttsText: string;
+  silent: boolean;
+} | null {
+  const clean = text.trim();
+  const lower = clean.toLowerCase();
+  const verbKar = voiceGender === "female" ? "kar rahi hoon" : "kar raha hoon";
+
+  // 1. Flashlight / Torch
+  if (/\b(flashlight|torch|flash\s*light)\b/i.test(lower)) {
+    const turnOff = /\b(off|band|close|stop|disable)\b/i.test(lower);
+    return {
+      spec: { kind: "flashlight", value: turnOff ? "off" : "on" },
+      targetName: turnOff ? "Flashlight OFF" : "Flashlight ON",
+      reply: turnOff ? "Flashlight OFF." : "Flashlight ON.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 2. Navigation (Back, Home, Recents, Notifications, Quick Settings)
+  if (/^(?:go\s+back|back\s*(?:jao|karo|kro|button)?|peeche\s*jao|piche\s*jao|wapas\s*jao)$/i.test(lower)) {
+    return {
+      spec: { kind: "back" },
+      targetName: "Back",
+      reply: "Back.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (/^(?:go\s+(?:to\s+)?home|home\s*(?:screen|jao|par\s*jao|pe\s*jao)?|desktop\s*pe\s*jao)$/i.test(lower)) {
+    return {
+      spec: { kind: "home" },
+      targetName: "Home Screen",
+      reply: "Home screen.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (/\b(recent\s*apps?|recents|app\s*switcher)\b/i.test(lower)) {
+    return {
+      spec: { kind: "recents" },
+      targetName: "Recent Apps",
+      reply: "Recent apps.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (/\b(notification\s*(?:panel|drawer|shade|kholo?)|notifications?\s*(?:kholo?|dikhao|pull\s*down))\b/i.test(lower)) {
+    return {
+      spec: { kind: "notifications" },
+      targetName: "Notifications",
+      reply: "Notifications panel.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (/\b(quick\s*settings|control\s*center)\b/i.test(lower)) {
+    return {
+      spec: { kind: "quick_settings" },
+      targetName: "Quick Settings",
+      reply: "Quick settings.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 3. Scroll / Swipe on phone
+  const scrollMatch = lower.match(
+    /\b(?:scroll|swipe)\s*(up|down|left|right|upar|oopar|neeche|niche|baay|daay|next\s*reel)\b|\b(neeche|niche|upar|oopar)\s*scroll\b/i
+  );
+  if (scrollMatch) {
+    const rawDir = (scrollMatch[1] || scrollMatch[2] || "down").toLowerCase();
+    const dir: "up" | "down" | "left" | "right" = rawDir.includes("up") || rawDir.includes("oop")
+      ? "up"
+      : rawDir.includes("left") || rawDir.includes("baay")
+      ? "left"
+      : rawDir.includes("right") || rawDir.includes("daay")
+      ? "right"
+      : "down";
+    return {
+      spec: { kind: "scroll", direction: dir },
+      targetName: `Scroll ${dir}`,
+      reply: `Scrolled ${dir}.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 4. Ringer / Silent / Vibrate / DND
+  if (/\b(do\s*not\s*disturb|\bdnd\b)\b/i.test(lower)) {
+    const turnOff = /\b(off|band|disable|hat[ae]o)\b/i.test(lower);
+    return {
+      spec: { kind: "dnd", value: turnOff ? "dnd_off" : "dnd_on" },
+      targetName: turnOff ? "DND OFF" : "DND ON",
+      reply: turnOff ? "Do Not Disturb OFF." : "Do Not Disturb ON.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (/\b(phone|mobile|ringer)\s*(?:ko\s*)?(silent|vibrate|ring|normal)\b|\b(silent|vibrate)\s*mode\b/i.test(lower)) {
+    const mode = lower.includes("vibrate")
+      ? "vibrate"
+      : lower.includes("ring") || lower.includes("normal")
+      ? "normal"
+      : "silent";
+    return {
+      spec: { kind: "ringer", value: mode },
+      targetName: `Phone ${mode}`,
+      reply: `Phone ${mode} mode par set ${verbKar}, Boss.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 5. System Panels (Wi-Fi / Internet / Bluetooth / Accessibility)
+  if (/\b(accessibility\s*settings?|screen\s*control\s*settings?)\b/i.test(lower)) {
+    return {
+      spec: { kind: "accessibility_settings" },
+      targetName: "Accessibility Settings",
+      reply: "Accessibility settings open.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (/\b(wifi|wi-fi|internet\s*panel|mobile\s*data)\s*(?:panel|settings?|kholo?|open|on|off|toggle)?\b/i.test(lower) && !/\bsearch\b/i.test(lower)) {
+    return {
+      spec: { kind: "wifi_panel" },
+      targetName: "Wi-Fi / Internet Panel",
+      reply: "Internet panel opened.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (/\b(bluetooth)\s*(?:settings?|kholo?|open|on|off)\b/i.test(lower)) {
+    return {
+      spec: { kind: "bluetooth" },
+      targetName: "Bluetooth Settings",
+      reply: "Bluetooth settings opened.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  return null;
+}
+
+function parsePcControlIntent(
+  text: string,
+  voiceGender: VoiceGender = "female"
+): {
+  spec: PcControlSpec;
+  targetName: string;
+  reply: string;
+  ttsText: string;
+  silent: boolean;
+} | null {
+  const clean = text.trim();
+  const lower = clean.toLowerCase();
+  const verbRaha = voiceGender === "female" ? "kar rahi hoon" : "kar raha hoon";
+
+  // 0. Direct Windows System Utilities, Folders-as-Apps, & Desktop Apps (never send to Google Search)
+  if (
+    /\b(open|kholo?|khol\s*do|launch|start|dikhao)\b/i.test(lower) &&
+    !/\b(website|site|search|google|youtube|tab|link)\b/i.test(lower)
+  ) {
+    const sysTargets: Array<[RegExp, string]> = [
+      [/\b(this\s*pc|my\s*computer|pc\s*explorer|computer\s*kholo?)\b/i, "this pc"],
+      [/\b(recycle\s*bin|trash)\b/i, "recycle bin"],
+      [/\b(control\s*panel)\b/i, "control panel"],
+      [/\b(device\s*manager)\b/i, "device manager"],
+      [/\b(task\s*manager|taskmgr)\b/i, "task manager"],
+      [/\b(file\s*explorer|explorer)\b/i, "file explorer"],
+      [/\b(bluetooth\s*settings?)\b/i, "bluetooth settings"],
+      [/\b(wifi\s*settings?|network\s*settings?)\b/i, "wifi settings"],
+      [/\b(display\s*settings?)\b/i, "display settings"],
+      [/\b(sound\s*settings?|audio\s*settings?)\b/i, "sound settings"],
+      [/\b(windows\s*settings?|pc\s*settings?|settings?)\b/i, "settings"],
+      [/\b(vs\s*code|vscode|visual\s*studio\s*code)\b/i, "vscode"],
+      [/\b(cursor)\b/i, "cursor"],
+      [/\b(notepad)\b/i, "notepad"],
+      [/\b(calculator|calc)\b/i, "calculator"],
+      [/\b(paint|mspaint)\b/i, "paint"],
+      [/\b(command\s*prompt|cmd)\b/i, "cmd"],
+      [/\b(windows\s*terminal|terminal)\b/i, "terminal"],
+      [/\b(powershell)\b/i, "powershell"],
+      [/\b(snipping\s*tool|snip)\b/i, "snipping tool"],
+      [/\b(ms\s*word|microsoft\s*word|\bword\b)\b/i, "word"],
+      [/\b(ms\s*excel|microsoft\s*excel|\bexcel\b)\b/i, "excel"],
+      [/\b(powerpoint|power\s*point)\b/i, "powerpoint"],
+      [/\b(outlook)\b/i, "outlook"],
+      [/\b(vlc)\b/i, "vlc"],
+      [/\b(obs\s*studio|obs)\b/i, "obs"],
+    ];
+    for (const [re, targetApp] of sysTargets) {
+      if (re.test(lower)) {
+        return {
+          spec: { kind: "open_app", target: targetApp },
+          targetName: targetApp,
+          reply: `${targetApp} open.`,
+          ttsText: "",
+          silent: true,
+        };
+      }
+    }
+  }
+
+  // 1. Screenshot
+  if (/\b(screenshot|screen\s*shot|screen\s*capture|print\s*screen)\b/i.test(lower)) {
+    return {
+      spec: { kind: "screenshot" },
+      targetName: "PC Screenshot",
+      reply: `PC screenshot captured.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 2. Lock PC / Sleep PC
+  if (
+    /\b(lock\s*(?:pc|laptop|screen|computer|system|windows)|(?:pc|laptop|screen|computer|system)\s*lock\s*(?:karo|kardo|krdo|kar\s*do)?)\b/i.test(
+      lower
+    )
+  ) {
+    return {
+      spec: { kind: "lock" },
+      targetName: "Lock PC",
+      reply: `PC screen locked.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (
+    /\b(sleep\s*(?:pc|laptop|computer|mode)|(?:pc|laptop|computer)\s*(?:ko\s*)?sleep\s*(?:karo|kardo|krdo|kar\s*do|pe\s*daalo|mein\s*daalo)?)\b/i.test(
+      lower
+    )
+  ) {
+    return {
+      spec: { kind: "sleep" },
+      targetName: "Sleep PC",
+      reply: `PC sleep mode activated.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 3. System stats (CPU / RAM / Battery / PC health)
+  if (
+    /\b(cpu|ram|memory\s*usage|battery|(?:pc|laptop|system)\s*(?:stats|status|health|performance|usage|info))\b/i.test(
+      lower
+    ) &&
+    !/\b(price|buy|laptop\s+under|compare|review)\b/i.test(lower)
+  ) {
+    return {
+      spec: { kind: "system_stats" },
+      targetName: "PC System Stats",
+      reply: `PC ka live CPU, RAM aur battery check ${verbRaha}, Boss!`,
+      ttsText: "PC status check कर रही हूँ Boss!",
+      silent: false,
+    };
+  }
+
+  // 4. List open running windows
+  if (
+    /\b(kya\s*kya\s*khula|kaun\s*se?\s*apps?\s*(?:khule|open)|running\s*(?:apps|windows)|open\s*windows|list\s*windows)\b/i.test(
+      lower
+    )
+  ) {
+    return {
+      spec: { kind: "list_windows" },
+      targetName: "Running PC Windows",
+      reply: `PC par open apps check ${verbRaha}, Boss!`,
+      ttsText: "PC पर कौनसे apps खुले हैं check कर रही हूँ Boss!",
+      silent: false,
+    };
+  }
+
+  // 5. Volume controls
+  if (/\b(unmute|mute\s*hatao|awaaz\s*chalu|sound\s*on|volume\s*on)\b/i.test(lower)) {
+    return {
+      spec: { kind: "volume", value: "unmute" },
+      targetName: "Unmute PC Audio",
+      reply: `PC audio unmuted.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (/\b(mute(?:\s*karo|\s*kardo|\s*krdo)?|awaaz\s*band|sound\s*band|silent\s*karo)\b/i.test(lower)) {
+    return {
+      spec: { kind: "volume", value: "mute" },
+      targetName: "Mute PC Audio",
+      reply: `PC audio mute toggled.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+  const volNumMatch = lower.match(
+    /\b(?:volume|awaaz|sound|vol)\s*(?:ko\s*)?(?:set\s*)?(?:to|par|pe)?\s*(\d{1,3})\s*%?/i
+  );
+  if (volNumMatch?.[1]) {
+    const pct = Math.max(0, Math.min(100, Number(volNumMatch[1])));
+    return {
+      spec: { kind: "volume", value: "set", numericValue: pct },
+      targetName: `Volume ${pct}%`,
+      reply: `PC volume set to ${pct}%.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (
+    /\b(volume|awaaz|sound|vol)\b/i.test(lower) &&
+    /\b(up|badha(?:o|do)?|zyada|high|full|tez|increase|down|kam|ghata(?:o|do)?|low|slow|decrease)\b/i.test(
+      lower
+    )
+  ) {
+    const isDown = /\b(down|kam|ghata(?:o|do)?|low|slow|decrease)\b/i.test(lower);
+    return {
+      spec: { kind: "volume", value: isDown ? "down" : "up" },
+      targetName: isDown ? "Volume Down" : "Volume Up",
+      reply: `PC volume ${isDown ? "lowered" : "raised"}.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 6. Brightness controls
+  if (/\bbrightness\b/i.test(lower)) {
+    const brMatch = lower.match(/(\d{1,3})\s*%?/);
+    if (brMatch?.[1] && /\b(set|karo|kardo|krdo|par|pe|to)\b/i.test(lower)) {
+      const pct = Math.max(5, Math.min(100, Number(brMatch[1])));
+      return {
+        spec: { kind: "brightness", value: "set", numericValue: pct },
+        targetName: `Brightness ${pct}%`,
+        reply: `Brightness set to ${pct}%.`,
+        ttsText: "",
+        silent: true,
+      };
+    }
+    const isDown = /\b(down|kam|ghata(?:o|do)?|low|dim|decrease)\b/i.test(lower);
+    return {
+      spec: { kind: "brightness", value: isDown ? "down" : "up" },
+      targetName: isDown ? "Brightness Down" : "Brightness Up",
+      reply: `Brightness ${isDown ? "lowered" : "raised"}.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 7. Close desktop app cleanly
+  const closeAppPre = lower.match(
+    /\b(?:close|band\s*karo?|band\s*krdo|quit|exit|kill)\s+(chrome|google\s*chrome|edge|brave|firefox|vscode|vs\s*code|code|cursor|notepad|calculator|calc|word|excel|powerpoint|spotify|whatsapp|vlc|discord|telegram|obs)\b/i
+  );
+  const closeAppPost = lower.match(
+    /\b(chrome|google\s*chrome|edge|brave|firefox|vscode|vs\s*code|code|cursor|notepad|calculator|calc|word|excel|powerpoint|spotify|whatsapp|vlc|discord|telegram|obs)\s+(?:ko\s*)?(?:close|band\s*karo?|band\s*krdo|quit|exit)\b/i
+  );
+  const closeTarget = closeAppPre?.[1] || closeAppPost?.[1];
+  if (closeTarget) {
+    return {
+      spec: { kind: "close_app", target: closeTarget },
+      targetName: `Close ${closeTarget}`,
+      reply: `Closed ${closeTarget}.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 8. Open local Windows folders / drives
+  const folderMatch = lower.match(
+    /\b(downloads?|documents?|desktop\s*folder|pictures?|screenshots?\s*folder|music\s*folder|videos?\s*folder|c\s*drive|d\s*drive|e\s*drive)\b/i
+  );
+  if (
+    folderMatch?.[1] &&
+    /\b(open|kholo?|khol\s*do|dikhao)\b/i.test(lower)
+  ) {
+    const folderRaw = folderMatch[1]
+      .replace(/\s*folder\b/i, "")
+      .replace(/\s*drive\b/i, ":")
+      .trim();
+    return {
+      spec: { kind: "open_folder", target: folderRaw },
+      targetName: `Folder: ${folderRaw}`,
+      reply: `${folderRaw} folder opened.`,
+      ttsText: "",
+      silent: true,
+    };
+  }
+
+  // 9. Window & shortcut operations
+  const winRules: Array<[RegExp, string, string]> = [
+    [/\b(minimize\s*all|show\s*desktop|sab\s*minimize|desktop\s*dikhao)\b/i, "minimize_all", "Desktop shown"],
+    [/\b(switch\s*window|alt\s*tab|window\s*switch|dusri\s*window|next\s*window)\b/i, "switch", "Switched window"],
+    [/\b(close\s*tab|tab\s*band)\b/i, "close_tab", "Closed tab"],
+    [/\b(new\s*tab|naya\s*tab)\b/i, "new_tab", "Opened new tab"],
+    [/\b(close\s*window|window\s*band|alt\s*f4)\b/i, "close", "Closed window"],
+    [/\b(maximize\s*window|window\s*bada\s*karo|maximize)\b/i, "maximize", "Window maximized"],
+    [/\b(minimize\s*window|window\s*chhota\s*karo)\b/i, "minimize_win", "Window minimized"],
+    [/\b(snap\s*left|window\s*left|left\s*side\s*karo)\b/i, "snap_left", "Snapped left"],
+    [/\b(snap\s*right|window\s*right|right\s*side\s*karo)\b/i, "snap_right", "Snapped right"],
+    [/\b(scroll\s*down|niche\s*scroll)\b/i, "scroll_down", "Scrolled down"],
+    [/\b(scroll\s*up|upar\s*scroll)\b/i, "scroll_up", "Scrolled up"],
+    [/\b(ctrl\s*c|pc\s*(?:pe|par)\s*copy)\b/i, "copy", "Copied"],
+    [/\b(ctrl\s*v|pc\s*(?:pe|par)\s*paste)\b/i, "paste", "Pasted"],
+    [/\b(ctrl\s*z|pc\s*(?:pe|par)\s*undo)\b/i, "undo", "Undid action"],
+  ];
+  for (const [re, op, desc] of winRules) {
+    if (re.test(lower)) {
+      return {
+        spec: { kind: "window", value: op },
+        targetName: `Window: ${op}`,
+        reply: `${desc}.`,
+        ttsText: "",
+        silent: true,
+      };
+    }
+  }
+
+  // 10. Dictate / type text into active PC window
+  if (
+    /\b(type\s*(?:karo|kardo|krdo)|pc\s*(?:par|pe|mein)\s*likh(?:o|do)|notepad\s*(?:mein|me)\s*likh(?:o|do))\b/i.test(
+      lower
+    ) &&
+    !wantsDocumentExport(clean)
+  ) {
+    const typeAfter = clean.match(
+      /(?:type\s*(?:karo|kardo|krdo)?|(?:pc|notepad)\s*(?:par|pe|mein|me)?\s*likh(?:o|do)?)\s*[:\-]?\s+(.+)$/i
+    )?.[1];
+    const typeBefore = clean.match(
+      /^(.+?)\s+(?:type\s*(?:karo|kardo|krdo)|likh\s*do)$/i
+    )?.[1];
+    const content = (typeAfter || typeBefore || "").trim();
+    if (content.length >= 2) {
+      return {
+        spec: { kind: "type_text", value: content },
+        targetName: "Type on PC",
+        reply: `Typed "${content.slice(0, 50)}".`,
+        ttsText: "",
+        silent: true,
+      };
+    }
+  }
+
+  // 11. Find / open local file on Desktop/Documents/Downloads
+  if (
+    /\b(pc|laptop|computer|desktop|downloads?|documents?)\b/i.test(lower) &&
+    /\b(file|folder)\b/i.test(lower) &&
+    /\b(find|dhundh(?:o)?|khoj(?:o)?|search|nikal(?:o)?)\b/i.test(lower)
+  ) {
+    const q = clean
+      .replace(
+        /\b(pc|laptop|computer|desktop|downloads?|documents?|par|pe|mein|me|on|in|se|file|folder|find|dhundho|dhundh|khojo|khoj|search|nikalo|nikal|open|kholo|karo|kardo|krdo|boss|ultron|please)\b/gi,
+        " "
+      )
+      .replace(/\s+/g, " ")
+      .trim();
+    if (q.length >= 2) {
+      return {
+        spec: {
+          kind: "find_file",
+          target: q,
+          value: /\b(open|kholo?)\b/i.test(lower) ? "open" : "find",
+        },
+        targetName: `Find File: ${q}`,
+        reply: `PC par "${q}" file dhundh ${voiceGender === "female" ? "rahi hoon" : "raha hoon"}, Boss!`,
+        ttsText: `PC पर ${q} file ढूँढ रही हूँ Boss!`,
+        silent: false,
+      };
+    }
+  }
+
+  return null;
+}
+
+function wantsScreenAction(text: string): boolean {
+  const lower = text.toLowerCase();
+  return /\b(click|dabao|daba|tap|press\s*(?:button|enter|tab|esc|escape)|highlight|dikhao\s*kahan|kahan\s*click|fill\s*(?:kar|kardo|karo|form)|move\s*(?:mouse|cursor)|drag|focus\s*window|search\s*bar|submit\s*(?:karo|kardo|button)|hotkey)\b/i.test(
+    lower
+  );
+}
+
+const PC_VISION_PLAN_SCHEMA = {
+  type: "object",
+  properties: {
+    reply: { type: "string" },
+    tts_text: { type: "string" },
+    steps: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          kind: {
+            type: "string",
+            enum: [
+              "mouse_click",
+              "mouse_move",
+              "mouse_drag",
+              "highlight_box",
+              "type_text",
+              "hotkey",
+              "ui_click",
+              "focus_window",
+            ],
+          },
+          target: { type: "string" },
+          value: { type: "string" },
+          x: { type: "number" },
+          y: { type: "number" },
+          x2: { type: "number" },
+          y2: { type: "number" },
+          width: { type: "number" },
+          height: { type: "number" },
+          button: { type: "string", enum: ["left", "right", "double"] },
+          label: { type: "string" },
+          keys: { type: "string" },
+        },
+        required: ["kind"],
+      },
+    },
+  },
+  required: ["reply", "steps"],
+};
+
+async function generateAndroidScreenSteps(
+  userMessage: string,
+  androidScreen: AndroidScreenSnapshot,
+  voiceGender: VoiceGender
+): Promise<{ reply: string; steps: AndroidControlSpec[] } | null> {
+  try {
+    const uiHint = (androidScreen.uiElements || [])
+      .slice(0, 30)
+      .map(
+        (el) =>
+          `- [${el.role}] "${el.name}" @ (${el.x},${el.y}) [${el.w}x${el.h}]`
+      )
+      .join("\n");
+
+    const prompt = `Boss wants to control their live Android phone screen (${androidScreen.width}x${androidScreen.height}, active app: "${androidScreen.activeApp || "unknown"}").
+On-screen UI elements:
+${uiHint || "None detected."}
+Visible screen text:
+${(androidScreen.screenText || "").slice(0, 1200)}
+
+User command: "${userMessage}"
+
+Plan minimal exact Android steps (1 to 4 steps max). Rules:
+- Prefer tap_text with the exact UI element text/label when visible, or tap_xy at the element's center (x, y) in ${androidScreen.width}x${androidScreen.height} coordinates.
+- Use scroll (direction: "up"|"down"|"left"|"right"), back, home, recents, notifications, quick_settings, screenshot, lock, type_text (value="text"), flashlight, volume, ringer, dnd, brightness.
+- If the user is ONLY asking what is on the phone screen (e.g. "kya likha hai", "screen padho", "batao"), return steps=[] so conversational reply answers cleanly!
+- Keep reply ultra brief (${voiceGender === "female" ? "feminine Hinglish" : "masculine Hinglish"}).`;
+
+    const parts: UltronContentPart[] = [{ type: "text", text: prompt }];
+    if (androidScreen.imageBase64) {
+      parts.push({
+        type: "image",
+        data: androidScreen.imageBase64.replace(/^data:[^;]+;base64,/, ""),
+        mime_type: "image/jpeg",
+      });
+    }
+
+    const res = await createInteractionWithFallback({
+      input: parts,
+      fastMode: true,
+      generation_config: {
+        thinking_level: "minimal",
+        max_output_tokens: 240,
+      },
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            reply: { type: "string" },
+            steps: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  kind: {
+                    type: "string",
+                    enum: [
+                      "back",
+                      "home",
+                      "recents",
+                      "notifications",
+                      "quick_settings",
+                      "lock",
+                      "screenshot",
+                      "scroll",
+                      "swipe",
+                      "tap_text",
+                      "tap_xy",
+                      "type_text",
+                      "flashlight",
+                      "volume",
+                      "ringer",
+                      "dnd",
+                      "brightness",
+                      "wifi_panel",
+                      "bluetooth",
+                    ],
+                  },
+                  target: { type: "string" },
+                  value: { type: "string" },
+                  direction: { type: "string" },
+                  numericValue: { type: "number" },
+                  x: { type: "number" },
+                  y: { type: "number" },
+                },
+                required: ["kind"],
+              },
+            },
+          },
+          required: ["reply", "steps"],
+        },
+      },
+    });
+
+    const parsed = safeParseJsonFromText<{
+      reply?: string;
+      steps?: AndroidControlSpec[];
+    }>(res.output_text);
+
+    if (!parsed?.steps || parsed.steps.length === 0) return null;
+    return {
+      reply: parsed.reply?.trim() || "Phone screen action done, Boss!",
+      steps: parsed.steps.slice(0, 5),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function mapPcIntentToAndroidIfPhone(
+  pcIntent: ReturnType<typeof parsePcControlIntent>
+): {
+  spec: AndroidControlSpec;
+  targetName: string;
+  reply: string;
+  ttsText: string;
+  silent: boolean;
+} | null {
+  if (!pcIntent) return null;
+  const k = pcIntent.spec.kind;
+  if (k === "screenshot") {
+    return {
+      spec: { kind: "screenshot" },
+      targetName: "Phone Screenshot",
+      reply: "Phone screenshot captured.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (k === "lock") {
+    return {
+      spec: { kind: "lock" },
+      targetName: "Lock Phone Screen",
+      reply: "Screen locked.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (k === "volume") {
+    return {
+      spec: {
+        kind: "volume",
+        value: pcIntent.spec.value,
+        numericValue: pcIntent.spec.numericValue,
+      },
+      targetName: pcIntent.targetName,
+      reply: pcIntent.reply,
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (k === "brightness") {
+    return {
+      spec: {
+        kind: "brightness",
+        value: pcIntent.spec.value,
+        numericValue: pcIntent.spec.numericValue,
+      },
+      targetName: pcIntent.targetName,
+      reply: pcIntent.reply,
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (k === "type_text") {
+    return {
+      spec: { kind: "type_text", value: pcIntent.spec.value },
+      targetName: "Type Text",
+      reply: "Text typed.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (k === "ui_click") {
+    return {
+      spec: { kind: "tap_text", target: pcIntent.spec.target },
+      targetName: pcIntent.targetName,
+      reply: "Tapped.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (k === "window" && (pcIntent.spec.value === "scroll_up" || pcIntent.spec.value === "scroll_down")) {
+    return {
+      spec: {
+        kind: "scroll",
+        direction: pcIntent.spec.value === "scroll_up" ? "up" : "down",
+      },
+      targetName: pcIntent.targetName,
+      reply: pcIntent.reply,
+      ttsText: "",
+      silent: true,
+    };
+  }
+  if (k === "window" && pcIntent.spec.value === "minimize_all") {
+    return {
+      spec: { kind: "home" },
+      targetName: "Home Screen",
+      reply: "Home screen.",
+      ttsText: "",
+      silent: true,
+    };
+  }
+  return null;
+}
+
+async function generatePcVisionSteps(
+  userMessage: string,
+  pcScreen: PcScreenSnapshot,
+  voiceGender: VoiceGender
+): Promise<{ reply: string; ttsText?: string; steps: PcControlSpec[] } | null> {
+  try {
+    const uiHint = (pcScreen.uiElements || [])
+      .slice(0, 35)
+      .map(
+        (el) =>
+          `- [${el.role}] "${el.name}" center=(${el.x},${el.y}) size=${el.w}x${el.h}`
+      )
+      .join("\n");
+
+    const prompt = `Boss wants to act on their live Windows desktop screen (${pcScreen.width}x${pcScreen.height}, active window: "${pcScreen.activeWindow || "Desktop"}", cursor at (${pcScreen.cursorX},${pcScreen.cursorY})).
+Request: "${userMessage}"
+
+UI Automation interactive elements on foreground window (physical screen coordinates):
+${uiHint || "None detected — estimate coordinates visually on the ${pcScreen.width}x${pcScreen.height} screen."}
+
+Rules:
+- Use exact (x, y) in physical ${pcScreen.width}x${pcScreen.height} screen coordinates. Prefer matching UI Automation element coordinates when present.
+- If Boss says "highlight" / "dikhao kahan" / "where is", use "highlight_box" with x, y (top-left), width, height, and short label (DO NOT click).
+- For clicking an input and typing, chain: mouse_click -> type_text -> hotkey("enter").
+- Keep reply warm & concise in Hinglish (${voiceGender === "female" ? "feminine verbs: kar rahi hoon" : "masculine verbs: kar raha hoon"}).`;
+
+    const res = await createInteractionWithFallback({
+      input: [
+        { type: "text", text: prompt },
+        {
+          type: "image",
+          data: pcScreen.imageBase64.replace(/^data:[^;]+;base64,/, ""),
+          mime_type: "image/jpeg",
+        },
+      ],
+      fastMode: true,
+      generation_config: { thinking_level: "low", max_output_tokens: 450 },
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: PC_VISION_PLAN_SCHEMA,
+      },
+    });
+
+    const parsed = safeParseJsonFromText<{
+      reply?: string;
+      tts_text?: string;
+      steps?: PcControlSpec[];
+    }>(res.output_text);
+
+    if (!parsed?.steps || parsed.steps.length === 0) return null;
+    return {
+      reply: parsed.reply?.trim() || "Screen action execute kar rahi hoon, Boss!",
+      ttsText: parsed.tts_text?.trim(),
+      steps: parsed.steps.slice(0, 6),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function parseRidingModeIntent(text: string): "activate" | "deactivate" | null {
@@ -2056,6 +2858,9 @@ async function resolveInteractiveWebCommand(params: {
   needsCalendarLookup: boolean;
   ridingMode?: boolean;
   pg13Mode?: boolean;
+  pcScreen?: PcScreenSnapshot | null;
+  androidScreen?: AndroidScreenSnapshot | null;
+  clientPlatform?: "android" | "desktop" | "web";
   deviceActionPromise: Promise<DeviceActionSpec | null>;
 }): Promise<InteractiveWebResolution | null> {
   const {
@@ -2074,6 +2879,9 @@ async function resolveInteractiveWebCommand(params: {
     needsCalendarLookup,
     ridingMode = false,
     pg13Mode = true,
+    pcScreen = null,
+    androidScreen = null,
+    clientPlatform = "web",
     deviceActionPromise,
   } = params;
 
@@ -2110,6 +2918,101 @@ async function resolveInteractiveWebCommand(params: {
       deviceAction: null,
       nextWebSession: null,
     };
+  }
+
+  const isAndroidClient = clientPlatform === "android" || Boolean(androidScreen);
+
+  const androidIntent = parseAndroidControlIntent(userMessage, voiceGender);
+  if (androidIntent) {
+    return {
+      handled: true,
+      reply: androidIntent.reply,
+      ttsText: androidIntent.ttsText,
+      deviceAction: {
+        actionType: "android_control",
+        targetName: androidIntent.targetName,
+        androidControl: androidIntent.spec,
+        silentExecution: androidIntent.silent,
+      },
+      nextWebSession: activeSession,
+    };
+  }
+
+  const pcIntent = parsePcControlIntent(userMessage, voiceGender);
+  if (pcIntent) {
+    if (isAndroidClient) {
+      const mappedAndroid = mapPcIntentToAndroidIfPhone(pcIntent);
+      if (mappedAndroid) {
+        return {
+          handled: true,
+          reply: mappedAndroid.reply,
+          ttsText: mappedAndroid.ttsText,
+          deviceAction: {
+            actionType: "android_control",
+            targetName: mappedAndroid.targetName,
+            androidControl: mappedAndroid.spec,
+            silentExecution: mappedAndroid.silent,
+          },
+          nextWebSession: activeSession,
+        };
+      }
+    }
+    return {
+      handled: true,
+      reply: pcIntent.reply,
+      ttsText: pcIntent.ttsText,
+      deviceAction: {
+        actionType: "pc_control",
+        targetName: pcIntent.targetName,
+        pcControl: pcIntent.spec,
+        silentExecution: pcIntent.silent,
+      },
+      nextWebSession: activeSession,
+    };
+  }
+
+  if (androidScreen && wantsScreenAction(userMessage)) {
+    const androidPlan = await generateAndroidScreenSteps(
+      userMessage,
+      androidScreen,
+      voiceGender
+    );
+    if (androidPlan && androidPlan.steps.length > 0) {
+      return {
+        handled: true,
+        reply: androidPlan.reply,
+        ttsText: "",
+        deviceAction: {
+          actionType: "android_control",
+          targetName: "Phone Screen Control",
+          androidSteps: androidPlan.steps,
+          silentExecution: true,
+        },
+        nextWebSession: activeSession,
+      };
+    }
+  }
+
+  if (pcScreen?.imageBase64 && wantsScreenAction(userMessage)) {
+    const visionPlan = await generatePcVisionSteps(
+      userMessage,
+      pcScreen,
+      voiceGender
+    );
+    if (visionPlan && visionPlan.steps.length > 0) {
+      return {
+        handled: true,
+        reply: visionPlan.reply,
+        ttsText: "",
+        deviceAction: {
+          actionType: "pc_control",
+          targetName: "Screen Vision Control",
+          pcSteps: visionPlan.steps,
+          silentExecution: true,
+        },
+        nextWebSession: activeSession,
+      };
+    }
   }
 
   const ridingCmd = parseRidingModeIntent(userMessage);
@@ -2469,11 +3372,19 @@ async function resolveInteractiveWebCommand(params: {
     };
   }
 
+  if (
+    action.actionType === "open_app" ||
+    action.actionType === "open_url" ||
+    action.actionType === "media_control"
+  ) {
+    action.silentExecution = true;
+  }
+
   const instant = buildInstantDeviceReply(action, voiceGender);
   return {
     handled: true,
     reply: instant.reply,
-    ttsText: instant.ttsText,
+    ttsText: action.silentExecution ? "" : instant.ttsText,
     deviceAction: action,
     nextWebSession: {
       site: siteKey,
@@ -2776,28 +3687,39 @@ async function transcribeVoiceCommandAudio(
   audioBase64: string,
   mimeType = "audio/wav",
   fallbackHint = "",
-  wakeWord = "Ultron"
-): Promise<{ onlyWake: boolean; command: string }> {
+  wakeWord = "Ultron",
+  requireExplicitWake = false
+): Promise<{ heardWake: boolean; onlyWake: boolean; command: string }> {
   const cleanB64 = audioBase64.replace(/^data:[^;]+;base64,/, "").trim();
   if (!cleanB64) {
     const cleanHint = fallbackHint.trim();
-    return { onlyWake: !cleanHint, command: cleanHint };
+    return {
+      heardWake: !requireExplicitWake,
+      onlyWake: !cleanHint,
+      command: cleanHint,
+    };
   }
   const safeWake = wakeWord.trim() || "Ultron";
 
   try {
+    const instruction = requireExplicitWake
+      ? `Listen carefully to this short Indian English / Hinglish / Hindi microphone audio. Decide if the speaker addressed assistant "${safeWake}" (variations: "Hey ${safeWake}", "${safeWake}", "Ok ${safeWake}", "Suno ${safeWake}", "Hello ${safeWake}", "Altron"). ` +
+        `If "${safeWake}" was NOT spoken clearly, set heard_wake=false, is_wake_only=false, command="". ` +
+        `If addressed to "${safeWake}" with nothing else (or filler like haan/hello), set heard_wake=true, is_wake_only=true, command="". ` +
+        `If addressed to "${safeWake}" followed by a command/question, set heard_wake=true, is_wake_only=false, and write the stripped command in clean natural Roman Hinglish/English.`
+      : `Listen carefully to this short Indian English / Hinglish / Hindi voice audio directed to AI assistant ${safeWake}. ` +
+        "Transcribe what the user actually said cleanly in natural Roman Hinglish/English (transliterate Hindi words to natural Roman Hinglish, keep song/app/person names accurate). " +
+        `Strip any leading wake phrase like 'Hey ${safeWake}', '${safeWake}', 'Ok ${safeWake}', 'Suno ${safeWake}'. ` +
+        `If the user ONLY spoke the wake word ('${safeWake}' / 'Hey ${safeWake}') or silence/noise with no follow-up command, set is_wake_only=true and command=''.` +
+        (fallbackHint.trim()
+          ? ` Rough local phonetic hint (may contain errors): "${fallbackHint.trim()}".`
+          : "");
+
     const result = await createInteractionWithFallback({
       input: [
         {
           type: "text",
-          text:
-            `Listen carefully to this short Indian English / Hinglish / Hindi voice audio directed to AI assistant ${safeWake}. ` +
-            "Transcribe what the user actually said cleanly in natural Roman Hinglish/English (transliterate Hindi words to natural Roman Hinglish, keep song/app/person names accurate). " +
-            `Strip any leading wake phrase like 'Hey ${safeWake}', '${safeWake}', 'Ok ${safeWake}', 'Suno ${safeWake}'. ` +
-            `If the user ONLY spoke the wake word ('${safeWake}' / 'Hey ${safeWake}') or silence/noise with no follow-up command, set is_wake_only=true and command=''.` +
-            (fallbackHint.trim()
-              ? ` Rough local phonetic hint (may contain errors): "${fallbackHint.trim()}".`
-              : ""),
+          text: instruction,
         },
         {
           type: "audio",
@@ -2816,28 +3738,38 @@ async function transcribeVoiceCommandAudio(
         schema: {
           type: "object",
           properties: {
+            heard_wake: { type: "boolean" },
             is_wake_only: { type: "boolean" },
             command: { type: "string" },
           },
-          required: ["is_wake_only", "command"],
+          required: ["heard_wake", "is_wake_only", "command"],
         },
       },
     });
 
     const parsed = safeParseJsonFromText<{
+      heard_wake?: boolean;
       is_wake_only?: boolean;
       command?: string;
     }>(result.output_text);
 
     const cmd = (parsed?.command || "").trim();
+    const heardWake = requireExplicitWake ? Boolean(parsed?.heard_wake) : true;
+    if (requireExplicitWake && !heardWake) {
+      return { heardWake: false, onlyWake: false, command: "" };
+    }
     const wakeOnly = Boolean(parsed?.is_wake_only) || !cmd;
     if (wakeOnly) {
-      return { onlyWake: true, command: "" };
+      return { heardWake: true, onlyWake: true, command: "" };
     }
-    return { onlyWake: false, command: cmd };
+    return { heardWake: true, onlyWake: false, command: cmd };
   } catch {
     const cleanHint = fallbackHint.trim();
-    return { onlyWake: !cleanHint, command: cleanHint };
+    return {
+      heardWake: !requireExplicitWake,
+      onlyWake: !cleanHint,
+      command: cleanHint,
+    };
   }
 }
 
@@ -2847,6 +3779,7 @@ export async function POST(req: NextRequest) {
       message?: string;
       audioBase64?: string;
       audioMimeType?: string;
+      wakeProbe?: boolean;
       history?: ChatTurnInput[];
       memories?: MemoryItem[];
       attachments?: ChatAttachment[];
@@ -2863,10 +3796,45 @@ export async function POST(req: NextRequest) {
       docStyleTemplate?: import("@/lib/types").DocxStyleTemplate;
       ragDocs?: import("@/lib/types").RagDocument[];
       chatRag?: import("@/lib/types").ChatRagEntry[];
+      pcScreen?: PcScreenSnapshot | null;
+      androidScreen?: AndroidScreenSnapshot | null;
+      clientPlatform?: "android" | "desktop" | "web";
     };
 
     const pg13Mode = body.pg13Mode !== false;
     const activeWakeWord = body.wakeWord?.trim() || "Ultron";
+    const clientPlatform =
+      body.clientPlatform === "android" || body.androidScreen
+        ? "android"
+        : body.clientPlatform === "desktop" || body.pcScreen
+        ? "desktop"
+        : "web";
+
+    if (body.wakeProbe && body.audioBase64 && body.audioBase64.trim().length > 20) {
+      const probe = await transcribeVoiceCommandAudio(
+        body.audioBase64,
+        body.audioMimeType || "audio/wav",
+        "",
+        activeWakeWord,
+        true
+      );
+      return NextResponse.json({
+        wakeProbeHandled: true,
+        heardWake: probe.heardWake,
+        onlyWake: probe.onlyWake,
+        command: pg13Mode ? sanitizePg13Text(probe.command) : probe.command,
+      });
+    }
+
+    const pcScreen =
+      body.pcScreen && body.pcScreen.imageBase64 ? body.pcScreen : null;
+    const androidScreen =
+      body.androidScreen &&
+      (body.androidScreen.screenText ||
+        body.androidScreen.imageBase64 ||
+        body.androidScreen.uiElements?.length)
+        ? body.androidScreen
+        : null;
     const rawAttachments = Array.isArray(body.attachments)
       ? body.attachments.slice(0, 4)
       : [];
@@ -3074,6 +4042,8 @@ export async function POST(req: NextRequest) {
       !wantsUi &&
       !wantsReminder &&
       (wantsDeviceAction(userMessage, history, activeWebSession) ||
+        (Boolean(pcScreen?.imageBase64) && wantsScreenAction(userMessage)) ||
+        (Boolean(androidScreen) && wantsScreenAction(userMessage)) ||
         (hasFollowUpAwaiting &&
           userMessage.trim().length <= 120 &&
           !needsCalendarLookup));
@@ -3256,6 +4226,21 @@ export async function POST(req: NextRequest) {
     const igVisualParts = wantsVisualIgFrames
       ? await fetchIgChatThumbnails(igData.media, 1)
       : [];
+
+    const extraVisualParts: UltronContentPart[] = [...igVisualParts];
+    if (pcScreen?.imageBase64) {
+      extraVisualParts.push({
+        type: "image",
+        data: pcScreen.imageBase64.replace(/^data:[^;]+;base64,/, ""),
+        mime_type: "image/jpeg",
+      });
+    } else if (androidScreen?.imageBase64) {
+      extraVisualParts.push({
+        type: "image",
+        data: androidScreen.imageBase64.replace(/^data:[^;]+;base64,/, ""),
+        mime_type: "image/jpeg",
+      });
+    }
 
     const historySliceCount = isFreshStandaloneDataset ? 0 : 6;
     const recentHistoryText =
@@ -3506,12 +4491,37 @@ export async function POST(req: NextRequest) {
           }`
         : "";
 
+    const pcScreenContext = pcScreen
+      ? `LIVE PC SCREEN CAPTURE (${pcScreen.width}x${pcScreen.height}, Active Window: "${pcScreen.activeWindow || "Desktop"}", Cursor: (${pcScreen.cursorX},${pcScreen.cursorY})):\n${
+          pcScreen.uiElements?.length
+            ? `Visible UI Elements:\n${pcScreen.uiElements
+                .slice(0, 20)
+                .map((el) => `- [${el.role}] "${el.name}" @ (${el.x},${el.y})`)
+                .join("\n")}`
+            : ""
+        }`
+      : androidScreen
+      ? `LIVE ANDROID PHONE SCREEN (${androidScreen.width}x${androidScreen.height}, Active App: "${androidScreen.activeApp || "Phone"}"):\n${
+          androidScreen.screenText
+            ? `Visible Screen Text: ${androidScreen.screenText.slice(0, 1200)}\n`
+            : ""
+        }${
+          androidScreen.uiElements?.length
+            ? `Interactive Elements:\n${androidScreen.uiElements
+                .slice(0, 20)
+                .map((el) => `- [${el.role}] "${el.name}" @ (${el.x},${el.y})`)
+                .join("\n")}`
+            : ""
+        }`
+      : "";
+
     const promptText = [
       recentHistoryText ? `Recent chat:\n${recentHistoryText}` : "",
       chatRagBlock
         ? `RECALLED PAST CONVERSATIONS (CHAT RAG):\n${chatRagBlock.slice(0, 3200)}`
         : "",
       sessionSummaryHint,
+      pcScreenContext,
       ragContextBlock
         ? `KNOWLEDGE VAULT (RAG RETRIEVED EXCERPTS):\n${ragContextBlock.slice(0, 6500)}`
         : "",
@@ -3532,7 +4542,7 @@ export async function POST(req: NextRequest) {
     const interactionInput = buildMultimodalInput(
       promptText,
       attachments,
-      igVisualParts
+      extraVisualParts
     );
 
     const useGoogleSearch =
@@ -3589,6 +4599,11 @@ export async function POST(req: NextRequest) {
         "- SEARCH CONSOLE SEO: Cite exact latest clicks/impressions (note 24-48h lag) across verified properties and give 2-3 SEO actions."
       );
     }
+    if (pcScreen || androidScreen) {
+      dynamicSkills.push(
+        "- LIVE SCREEN VISION: You are seeing Boss's live device screen (text, UI elements, and screenshot when available). Explain what is on screen or guide accurately without guessing."
+      );
+    }
     if (attachments.length > 0) {
       dynamicSkills.push(
         "- MEDIA/FILE ANALYST: Inspect any attached image, PDF, video, or doc directly and give concrete, specific feedback."
@@ -3636,6 +4651,9 @@ ${memoryBlock}`;
         needsCalendarLookup,
         ridingMode: Boolean(body.ridingMode),
         pg13Mode,
+        pcScreen,
+        androidScreen,
+        clientPlatform,
         deviceActionPromise,
       });
       if (interactive?.handled) {

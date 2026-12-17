@@ -3039,6 +3039,25 @@ public class BackgroundListenService extends Service {
                 payload.put("pg13Mode", AlarmStore.isPg13Enabled(this));
                 payload.put("timeZone", TimeZone.getDefault().getID());
                 payload.put("ridingMode", AlarmStore.isRidingModeActive(this));
+                payload.put("clientPlatform", "android");
+
+                if (UltronAccessibilityService.isServiceConnected()) {
+                    String lowerScreenCheck = finalUserCmd != null ? finalUserCmd.toLowerCase(Locale.ROOT) : "";
+                    boolean includeImg = lowerScreenCheck.contains("screen")
+                        || lowerScreenCheck.contains("dekh")
+                        || lowerScreenCheck.contains("padh")
+                        || lowerScreenCheck.contains("read")
+                        || lowerScreenCheck.contains("click")
+                        || lowerScreenCheck.contains("tap")
+                        || lowerScreenCheck.contains("type")
+                        || lowerScreenCheck.contains("send")
+                        || lowerScreenCheck.contains("kya likha")
+                        || lowerScreenCheck.contains("kya khula");
+                    JSONObject androidSnap = UltronAccessibilityService.captureScreenSnapshot(includeImg);
+                    if (androidSnap != null) {
+                        payload.put("androidScreen", androidSnap);
+                    }
+                }
 
                 JSONArray bgHistory = AlarmStore.getBgChatHistory(this);
                 if (bgHistory.length() > 0) {
@@ -3163,14 +3182,22 @@ public class BackgroundListenService extends Service {
                 nextWebSession != null ? nextWebSession.optString("awaitingStep", "").trim() : "";
             final boolean expectsFollowUp =
                 !awaitingAfterReply.isEmpty() || finalReply.trim().endsWith("?");
+            final boolean isSilentAction =
+                finalDeviceAction != null && finalDeviceAction.optBoolean("silentExecution", false);
 
             if (mainHandler != null) {
                 mainHandler.post(() -> {
+                    boolean overridePromptOnly = false;
+                    String overrideSpeech = "";
                     if (finalDeviceAction != null) {
                         boolean hasOverlay =
                             Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this);
                         DeviceActionExecutor.ActionResult res =
                             DeviceActionExecutor.executeDeviceActionJson(this, finalDeviceAction);
+                        if (res.needsAccessibilityPermission) {
+                            overridePromptOnly = true;
+                            overrideSpeech = res.statusMessage;
+                        }
                         if (res.needsContactSuggestion && res.contactSuggestions != null && !res.contactSuggestions.isEmpty()) {
                             pendingContactSuggestions = res.contactSuggestions;
                             pendingSuggestionSimHint = res.pendingContactSimHint;
@@ -3201,7 +3228,7 @@ public class BackgroundListenService extends Service {
                             promptAndListenForChoice(buildAppChoicePrompt(res.requestedAppName, res.appOptions), null);
                             return;
                         }
-                        if (!res.opened || !hasOverlay) {
+                        if (!res.needsAccessibilityPermission && (!res.opened || !hasOverlay)) {
                             String label = finalDeviceAction.optString("targetName", "Action");
                             if (res.fallbackIntent != null) {
                                 postActionFallbackNotification(label, res.fallbackIntent);
@@ -3212,6 +3239,16 @@ public class BackgroundListenService extends Service {
                     if ("call_target".equals(awaitingAfterReply)) {
                         pendingCallTargetAsk = true;
                         pendingChoiceSetAtMs = System.currentTimeMillis();
+                    }
+
+                    if (overridePromptOnly && !overrideSpeech.isEmpty()) {
+                        allowBargeInDuringTts = true;
+                        speakText(overrideSpeech, overrideSpeech);
+                        isExecutingCommand = false;
+                        if (shouldListen && !isDestroyed) {
+                            scheduleNextVadMonitor(450L);
+                        }
+                        return;
                     }
 
                     if (expectsFollowUp && shouldListen && !isDestroyed) {
@@ -3228,8 +3265,10 @@ public class BackgroundListenService extends Service {
                         return;
                     }
 
-                    allowBargeInDuringTts = true;
-                    speakText(finalReply, finalSpeak);
+                    if (!isSilentAction) {
+                        allowBargeInDuringTts = true;
+                        speakText(finalReply, finalSpeak);
+                    }
 
                     // Release lock right away so headset VAD can hear Boss interrupt ("Ruko" / "Stop" / "Hey Ultron")
                     isExecutingCommand = false;

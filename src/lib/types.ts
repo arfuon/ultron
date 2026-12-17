@@ -164,6 +164,108 @@ export interface UiDesignSpec {
   htmlCode: string;
 }
 
+export type PcActionKind =
+  | "open_app"
+  | "close_app"
+  | "open_folder"
+  | "volume"
+  | "brightness"
+  | "media"
+  | "window"
+  | "type_text"
+  | "screenshot"
+  | "lock"
+  | "sleep"
+  | "system_stats"
+  | "list_windows"
+  | "find_file"
+  | "mouse_move"
+  | "mouse_click"
+  | "mouse_drag"
+  | "highlight_box"
+  | "focus_window"
+  | "hotkey"
+  | "ui_click";
+
+export interface PcControlSpec {
+  kind: PcActionKind;
+  target?: string;
+  value?: string;
+  numericValue?: number;
+  x?: number;
+  y?: number;
+  x2?: number;
+  y2?: number;
+  width?: number;
+  height?: number;
+  button?: "left" | "right" | "double";
+  label?: string;
+  keys?: string;
+}
+
+export interface PcUiElement {
+  name: string;
+  role: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PcScreenSnapshot {
+  imageBase64: string;
+  width: number;
+  height: number;
+  cursorX: number;
+  cursorY: number;
+  activeWindow: string;
+  uiElements: PcUiElement[];
+}
+
+export type AndroidActionKind =
+  | "back"
+  | "home"
+  | "recents"
+  | "notifications"
+  | "quick_settings"
+  | "lock"
+  | "screenshot"
+  | "power_dialog"
+  | "scroll"
+  | "swipe"
+  | "tap_text"
+  | "ui_click"
+  | "tap_xy"
+  | "type_text"
+  | "flashlight"
+  | "volume"
+  | "ringer"
+  | "dnd"
+  | "brightness"
+  | "wifi_panel"
+  | "bluetooth"
+  | "accessibility_settings";
+
+export interface AndroidControlSpec {
+  kind: AndroidActionKind;
+  target?: string;
+  value?: string;
+  direction?: "up" | "down" | "left" | "right";
+  numericValue?: number;
+  x?: number;
+  y?: number;
+}
+
+export interface AndroidScreenSnapshot {
+  width: number;
+  height: number;
+  activeApp?: string;
+  screenText?: string;
+  uiElements?: PcUiElement[];
+  imageBase64?: string;
+  accessibilityEnabled?: boolean;
+}
+
 export type DeviceActionType =
   | "open_url"
   | "open_app"
@@ -171,7 +273,9 @@ export type DeviceActionType =
   | "search_web"
   | "media_control"
   | "call_contact"
-  | "riding_mode";
+  | "riding_mode"
+  | "pc_control"
+  | "android_control";
 
 export type WebSessionStep = "site_action" | "song_name" | "call_target";
 
@@ -258,6 +362,11 @@ export interface DeviceActionSpec {
   selectedPackage?: string;
   userSerial?: number;
   ridingModeAction?: "activate" | "deactivate" | null;
+  pcControl?: PcControlSpec;
+  pcSteps?: PcControlSpec[];
+  androidControl?: AndroidControlSpec;
+  androidSteps?: AndroidControlSpec[];
+  silentExecution?: boolean;
 }
 
 export interface ChatMessage {

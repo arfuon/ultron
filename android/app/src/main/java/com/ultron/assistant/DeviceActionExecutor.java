@@ -1,5 +1,6 @@
 package com.ultron.assistant;
 
+import android.app.NotificationManager;
 import android.app.SearchManager;
 import android.content.ComponentName;
 import android.content.Context;
@@ -8,6 +9,8 @@ import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
@@ -27,6 +30,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -121,12 +125,25 @@ public final class DeviceActionExecutor {
         public final String queriedContactName;
         public final String pendingContactSimHint;
         public final List<RidingCallManager.ContactMatch> contactSuggestions;
+        public final boolean needsAccessibilityPermission;
+        public final String statusMessage;
 
         public ActionResult(
             boolean opened,
             String packageName,
             boolean usedFallbackUrl,
             Intent fallbackIntent
+        ) {
+            this(opened, packageName, usedFallbackUrl, fallbackIntent, false, "");
+        }
+
+        public ActionResult(
+            boolean opened,
+            String packageName,
+            boolean usedFallbackUrl,
+            Intent fallbackIntent,
+            boolean needsAccessibilityPermission,
+            String statusMessage
         ) {
             this.opened = opened;
             this.packageName = packageName;
@@ -143,6 +160,16 @@ public final class DeviceActionExecutor {
             this.queriedContactName = "";
             this.pendingContactSimHint = "";
             this.contactSuggestions = Collections.emptyList();
+            this.needsAccessibilityPermission = needsAccessibilityPermission;
+            this.statusMessage = statusMessage != null ? statusMessage : "";
+        }
+
+        public static ActionResult forAccessibilityNeeded(String msg) {
+            return new ActionResult(false, "", false, null, true, msg);
+        }
+
+        public static ActionResult forSystemResult(boolean ok, String msg) {
+            return new ActionResult(ok, "", false, null, false, msg);
         }
 
         public static ActionResult forSimChoice(
@@ -189,6 +216,8 @@ public final class DeviceActionExecutor {
             this.queriedContactName = "";
             this.pendingContactSimHint = "";
             this.contactSuggestions = Collections.emptyList();
+            this.needsAccessibilityPermission = false;
+            this.statusMessage = "";
         }
 
         private ActionResult(
@@ -210,6 +239,8 @@ public final class DeviceActionExecutor {
             this.queriedContactName = "";
             this.pendingContactSimHint = "";
             this.contactSuggestions = Collections.emptyList();
+            this.needsAccessibilityPermission = false;
+            this.statusMessage = "";
         }
 
         private ActionResult(
@@ -232,6 +263,8 @@ public final class DeviceActionExecutor {
             this.queriedContactName = queriedContactName != null ? queriedContactName : "";
             this.pendingContactSimHint = pendingContactSimHint != null ? pendingContactSimHint : "";
             this.contactSuggestions = contactSuggestions != null ? contactSuggestions : Collections.emptyList();
+            this.needsAccessibilityPermission = false;
+            this.statusMessage = "";
         }
     }
 
@@ -908,6 +941,27 @@ public final class DeviceActionExecutor {
             return new ActionResult(true, "", false, null);
         }
 
+        if ("android_control".equals(actionType)) {
+            JSONArray steps = actionObj.optJSONArray("androidSteps");
+            if (steps != null && steps.length() > 0) {
+                ActionResult last = ActionResult.forSystemResult(true, "Done");
+                for (int i = 0; i < steps.length(); i++) {
+                    JSONObject st = steps.optJSONObject(i);
+                    if (st == null) continue;
+                    last = executeAndroidControlJson(ctx, st);
+                    if (last.needsAccessibilityPermission || !last.opened) {
+                        return last;
+                    }
+                    if (i < steps.length() - 1) {
+                        try { Thread.sleep(240L); } catch (InterruptedException ignored) {}
+                    }
+                }
+                return last;
+            }
+            JSONObject single = actionObj.optJSONObject("androidControl");
+            return executeAndroidControlJson(ctx, single);
+        }
+
         if ("play_music".equals(actionType) && "next".equals(mediaCommand)) {
             if (dispatchMediaKey(ctx, "next", true)) {
                 return new ActionResult(true, "", false, null);
@@ -971,5 +1025,227 @@ public final class DeviceActionExecutor {
             return playMedia(ctx, !query.isEmpty() ? query : targetName, appHint, fallbackUrl);
         }
         return openUrl(ctx, fallbackUrl, appHint);
+    }
+
+    private static ActionResult toggleFlashlight(Context ctx, boolean enable) {
+        try {
+            CameraManager cm = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
+            if (cm == null) return ActionResult.forSystemResult(false, "Flashlight service available nahi hai.");
+            for (String camId : cm.getCameraIdList()) {
+                CameraCharacteristics cc = cm.getCameraCharacteristics(camId);
+                Boolean hasFlash = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                if (Boolean.TRUE.equals(hasFlash) && (facing == null || facing == CameraCharacteristics.LENS_FACING_BACK)) {
+                    cm.setTorchMode(camId, enable);
+                    return ActionResult.forSystemResult(true, enable ? "Flashlight ON kar di, Boss!" : "Flashlight OFF kar di, Boss!");
+                }
+            }
+            return ActionResult.forSystemResult(false, "Phone par rear flash nahi mili.");
+        } catch (Exception e) {
+            return ActionResult.forSystemResult(false, "Flashlight toggle nahi ho paayi.");
+        }
+    }
+
+    private static ActionResult adjustSystemVolume(Context ctx, String mode, int numericPct) {
+        try {
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return ActionResult.forSystemResult(false, "Audio service unavailable.");
+            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            String m = mode != null ? mode.toLowerCase(Locale.ROOT) : "";
+
+            if (numericPct >= 0 && numericPct <= 100) {
+                int target = Math.max(0, Math.min(max, Math.round((numericPct / 100f) * max)));
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI);
+                return ActionResult.forSystemResult(true, "Volume " + numericPct + "% set.");
+            }
+            if (m.contains("mute") && !m.contains("unmute")) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI);
+                } else {
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, AudioManager.FLAG_SHOW_UI);
+                }
+                return ActionResult.forSystemResult(true, "Media mute.");
+            }
+            if (m.contains("unmute")) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI);
+                }
+                return ActionResult.forSystemResult(true, "Media unmuted.");
+            }
+            if (m.contains("max") || m.contains("full")) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, max, AudioManager.FLAG_SHOW_UI);
+                return ActionResult.forSystemResult(true, "Volume full.");
+            }
+            if (m.contains("down") || m.contains("kam")) {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0);
+                return ActionResult.forSystemResult(true, "Volume down.");
+            }
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0);
+            return ActionResult.forSystemResult(true, "Volume up.");
+        } catch (Exception e) {
+            return ActionResult.forSystemResult(false, "Volume change nahi ho paaya.");
+        }
+    }
+
+    private static ActionResult setRingerOrDnd(Context ctx, String mode) {
+        String m = mode != null ? mode.toLowerCase(Locale.ROOT) : "";
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+
+            if (m.contains("dnd")) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm != null && !nm.isNotificationPolicyAccessGranted()) {
+                    Intent i = new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(i);
+                    return ActionResult.forSystemResult(false, "DND ke liye Do Not Disturb access allow karein, Boss.");
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm != null) {
+                    boolean enable = !m.contains("off") && !m.contains("disable");
+                    nm.setInterruptionFilter(enable
+                        ? NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                        : NotificationManager.INTERRUPTION_FILTER_ALL);
+                    return ActionResult.forSystemResult(true, enable ? "DND ON." : "DND OFF.");
+                }
+            }
+
+            if (am != null) {
+                if (m.contains("silent") || m.contains("mute")) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm != null && !nm.isNotificationPolicyAccessGranted()) {
+                        am.setRingerMode(AudioManager.RINGER_MODE_VIBRATE);
+                        return ActionResult.forSystemResult(true, "Phone vibrate mode par set.");
+                    }
+                    am.setRingerMode(AudioManager.RINGER_MODE_SILENT);
+                    return ActionResult.forSystemResult(true, "Phone silent mode.");
+                }
+                if (m.contains("vibrate")) {
+                    am.setRingerMode(AudioManager.RINGER_MODE_VIBRATE);
+                    return ActionResult.forSystemResult(true, "Phone vibrate mode.");
+                }
+                am.setRingerMode(AudioManager.RINGER_MODE_NORMAL);
+                return ActionResult.forSystemResult(true, "Phone ring mode ON.");
+            }
+        } catch (Exception ignored) {}
+        return ActionResult.forSystemResult(false, "Ringer mode change nahi ho paaya.");
+    }
+
+    private static ActionResult setBrightnessOrOpenDisplay(Context ctx, String mode, int numericPct) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(ctx)) {
+                Intent i = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + ctx.getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+                return ActionResult.forSystemResult(false, "Brightness control ke liye Modify System Settings ON karein, Boss.");
+            }
+            Settings.System.putInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+            int cur = Settings.System.getInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
+            int next = cur;
+            String m = mode != null ? mode.toLowerCase(Locale.ROOT) : "";
+            if (numericPct >= 0 && numericPct <= 100) {
+                next = Math.max(10, Math.min(255, Math.round((numericPct / 100f) * 255)));
+            } else if (m.contains("down") || m.contains("kam") || m.contains("low")) {
+                next = Math.max(15, cur - 55);
+            } else {
+                next = Math.min(255, cur + 55);
+            }
+            Settings.System.putInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, next);
+            return ActionResult.forSystemResult(true, "Brightness adjusted.");
+        } catch (Exception e) {
+            return openSystemPanel(ctx, "display");
+        }
+    }
+
+    private static ActionResult openSystemPanel(Context ctx, String kind) {
+        try {
+            Intent intent;
+            String k = kind != null ? kind.toLowerCase(Locale.ROOT) : "";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (k.contains("wifi") || k.contains("internet"))) {
+                intent = new Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY);
+            } else if (k.contains("bluetooth")) {
+                intent = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS);
+            } else if (k.contains("display")) {
+                intent = new Intent(Settings.ACTION_DISPLAY_SETTINGS);
+            } else if (k.contains("accessibility")) {
+                intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            } else if (k.contains("location")) {
+                intent = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+            } else {
+                intent = new Intent(Settings.ACTION_WIFI_SETTINGS);
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            return ActionResult.forSystemResult(true, "Settings panel opened.");
+        } catch (Exception e) {
+            return ActionResult.forSystemResult(false, "Settings panel open nahi ho paaya.");
+        }
+    }
+
+    public static ActionResult executeAndroidControlJson(Context ctx, JSONObject spec) {
+        if (ctx == null || spec == null) return ActionResult.forSystemResult(false, "Empty control command.");
+        String kind = spec.optString("kind", "").trim().toLowerCase(Locale.ROOT);
+        String target = spec.optString("target", "").trim();
+        String value = spec.optString("value", "").trim();
+        String direction = spec.optString("direction", "").trim();
+        int numVal = spec.optInt("numericValue", -1);
+
+        // Hardware/system controls that work immediately without Accessibility
+        if ("flashlight".equals(kind)) {
+            String v = !value.isEmpty() ? value.toLowerCase(Locale.ROOT) : target.toLowerCase(Locale.ROOT);
+            boolean on = !v.contains("off") && !v.contains("band");
+            return toggleFlashlight(ctx, on);
+        }
+        if ("volume".equals(kind)) {
+            return adjustSystemVolume(ctx, !value.isEmpty() ? value : target, numVal);
+        }
+        if ("ringer".equals(kind) || "dnd".equals(kind)) {
+            return setRingerOrDnd(ctx, !value.isEmpty() ? value : kind);
+        }
+        if ("brightness".equals(kind)) {
+            return setBrightnessOrOpenDisplay(ctx, !value.isEmpty() ? value : target, numVal);
+        }
+        if ("wifi_panel".equals(kind) || "bluetooth".equals(kind) || "accessibility_settings".equals(kind)) {
+            return openSystemPanel(ctx, kind);
+        }
+
+        // Screen navigation, gestures, tap, scroll & text entry require Accessibility Service
+        if (!UltronAccessibilityService.isServiceConnected()) {
+            UltronAccessibilityService.openAccessibilitySettings(ctx);
+            return ActionResult.forAccessibilityNeeded(
+                "Mobile screen control ke liye ek baar Accessibility settings mein ULTRON ON kar dein, Boss!"
+            );
+        }
+
+        if ("back".equals(kind) || "home".equals(kind) || "recents".equals(kind)
+            || "notifications".equals(kind) || "quick_settings".equals(kind)
+            || "lock".equals(kind) || "screenshot".equals(kind) || "power_dialog".equals(kind)) {
+            boolean ok = UltronAccessibilityService.performGlobalNavigation(kind);
+            return ActionResult.forSystemResult(ok, ok ? (kind + " executed.") : (kind + " fail hua."));
+        }
+        if ("scroll".equals(kind) || "swipe".equals(kind)) {
+            String dir = !direction.isEmpty() ? direction : (!value.isEmpty() ? value : "down");
+            boolean ok = UltronAccessibilityService.swipeDirection(dir);
+            return ActionResult.forSystemResult(ok, ok ? ("Scrolled " + dir) : "Scroll fail hua.");
+        }
+        if ("tap_text".equals(kind) || "ui_click".equals(kind)) {
+            String label = !target.isEmpty() ? target : value;
+            boolean ok = UltronAccessibilityService.tapByText(label);
+            return ActionResult.forSystemResult(ok, ok ? ("Tapped " + label) : ("Screen par \"" + label + "\" nahi mila, Boss."));
+        }
+        if ("tap_xy".equals(kind)) {
+            float x = (float) spec.optDouble("x", -1);
+            float y = (float) spec.optDouble("y", -1);
+            boolean longPress = "long".equalsIgnoreCase(value);
+            boolean ok = UltronAccessibilityService.tapAt(x, y, longPress);
+            return ActionResult.forSystemResult(ok, ok ? "Tapped." : "Tap coordinates invalid.");
+        }
+        if ("type_text".equals(kind)) {
+            String txt = !value.isEmpty() ? value : target;
+            boolean ok = UltronAccessibilityService.typeTextIntoFocusedOrFirstInput(txt);
+            return ActionResult.forSystemResult(ok, ok ? "Text typed." : "Screen par active input box nahi mila, Boss.");
+        }
+
+        return ActionResult.forSystemResult(false, "Unsupported Android control: " + kind);
     }
 }

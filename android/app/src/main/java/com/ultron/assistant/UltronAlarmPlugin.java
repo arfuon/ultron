@@ -688,6 +688,66 @@ public class UltronAlarmPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openAccessibilitySettings(PluginCall call) {
+        UltronAccessibilityService.openAccessibilitySettings(getContext());
+        call.resolve(buildPermissionStatus());
+    }
+
+    @PluginMethod
+    public void captureAndroidScreen(PluginCall call) {
+        boolean includeImage = Boolean.TRUE.equals(call.getBoolean("includeImage", false));
+        if (!UltronAccessibilityService.isServiceConnected()) {
+            JSObject ret = new JSObject();
+            ret.put("available", false);
+            ret.put("accessibilityEnabled", false);
+            call.resolve(ret);
+            return;
+        }
+        new Thread(() -> {
+            org.json.JSONObject snap = UltronAccessibilityService.captureScreenSnapshot(includeImage);
+            JSObject ret = new JSObject();
+            if (snap == null) {
+                ret.put("available", false);
+                ret.put("accessibilityEnabled", true);
+                call.resolve(ret);
+                return;
+            }
+            ret.put("available", true);
+            ret.put("accessibilityEnabled", true);
+            ret.put("width", snap.optInt("width", 1080));
+            ret.put("height", snap.optInt("height", 2400));
+            ret.put("activeApp", snap.optString("activeApp", ""));
+            ret.put("screenText", snap.optString("screenText", ""));
+            ret.put("uiElements", snap.optJSONArray("uiElements"));
+            if (snap.has("imageBase64")) {
+                ret.put("imageBase64", snap.optString("imageBase64", ""));
+            }
+            call.resolve(ret);
+        }).start();
+    }
+
+    @PluginMethod
+    public void executeAndroidAction(PluginCall call) {
+        String actionJson = call.getString("actionJson", "");
+        JSObject ret = new JSObject();
+        try {
+            org.json.JSONObject obj = (actionJson != null && !actionJson.trim().isEmpty())
+                ? new org.json.JSONObject(actionJson)
+                : call.getData();
+            DeviceActionExecutor.ActionResult res =
+                DeviceActionExecutor.executeDeviceActionJson(getContext(), obj);
+            ret.put("executed", res.opened);
+            ret.put("needsAccessibilityPermission", res.needsAccessibilityPermission);
+            ret.put("message", res.statusMessage);
+        } catch (Exception e) {
+            ret.put("executed", false);
+            ret.put("needsAccessibilityPermission", false);
+            ret.put("message", e.getMessage());
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void setRidingMode(PluginCall call) {
         Context ctx = getContext();
         boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
@@ -897,6 +957,7 @@ public class UltronAlarmPlugin extends Plugin {
         status.put("microphone", mic);
         status.put("fullScreenIntent", fullScreen);
         status.put("overlay", overlay);
+        status.put("accessibility", UltronAccessibilityService.isServiceConnected());
         status.put("ridingReady", contacts && phoneState && callLog && callPhone && answerCalls);
         return status;
     }

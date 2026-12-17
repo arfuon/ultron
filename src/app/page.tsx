@@ -8,13 +8,16 @@ import {
   CalendarCheck,
   CalendarPlus,
   CheckCircle2,
+  Download,
   ExternalLink,
+  Eye,
   FileText,
   Film,
   Image as ImageIcon,
   Loader2,
   Mic,
   MicOff,
+  Monitor,
   Navigation,
   Paperclip,
   Pencil,
@@ -59,15 +62,21 @@ import {
   upsertReminder,
 } from "@/lib/memory";
 import {
+  abortPcDesktopSequence,
   callNativeContact,
+  captureAndroidScreenSnapshot,
+  capturePcScreenSnapshot,
+  checkPcControlStatus,
   consumePendingNativeBgCommand,
   consumePendingNativeBgHistory,
   consumePendingNativeLaunchAction,
   executeDeviceAction,
   getNativeBackgroundListenActive,
+  getNativePermissionStatus,
   getNativeRidingModeStatus,
   hasNativeOverlayPermission,
   isAndroidApkRuntime,
+  openAndroidAccessibilitySettings,
   openNativeOverlaySettings,
   pauseNativeBackgroundListen,
   requestNativeRidingPermissions,
@@ -76,6 +85,7 @@ import {
   startGoogleOAuthLogin,
   startNativeBackgroundListen,
   stopNativeBackgroundListen,
+  type PcControlStatus,
 } from "@/lib/native-bridge";
 import { syncReminderToCloud } from "@/lib/push-client";
 import { sanitizePg13Text } from "@/lib/pg13";
@@ -146,8 +156,20 @@ export default function UltronHomePage() {
   const [callModalOpen, setCallModalOpen] = useState(false);
   const [keepAwake, setKeepAwake] = useState(false);
   const [androidRuntime, setAndroidRuntime] = useState(false);
+  const [pcCtrlStatus, setPcCtrlStatus] = useState<PcControlStatus>({
+    available: false,
+    mode: "unavailable",
+  });
+  const pcCtrlStatusRef = useRef<PcControlStatus>({
+    available: false,
+    mode: "unavailable",
+  });
+  const [screenWatchEnabled, setScreenWatchEnabled] = useState(false);
+  const screenWatchRef = useRef(false);
+  const [pcSetupOpen, setPcSetupOpen] = useState(false);
   const [bgListenActive, setBgListenActive] = useState(false);
   const [bgOverlayGranted, setBgOverlayGranted] = useState(true);
+  const [androidAccessGranted, setAndroidAccessGranted] = useState(true);
   const [ridingModeActive, setRidingModeActive] = useState(false);
   const [ridingPermsReady, setRidingPermsReady] = useState(true);
   const ridingModeRef = useRef(false);
@@ -274,21 +296,31 @@ export default function UltronHomePage() {
       setSecureContextOk(isSecure);
       const isApk = isAndroidApkRuntime();
       setAndroidRuntime(isApk);
+      if (!isApk) {
+        void checkPcControlStatus().then((st) => {
+          pcCtrlStatusRef.current = st;
+          setPcCtrlStatus(st);
+        });
+      }
       if (!isSecure || isApk || isMobileBrowser()) {
         // Prevent mobile WebView/Chrome from repeatedly chiming the system mic beep on startup
         setWakeWordEnabled(false);
       }
       if (isApk) {
         const syncBgState = async () => {
-          const [active, overlayOk, ridingSt, bgLogs] = await Promise.all([
+          const [active, overlayOk, ridingSt, permSt, bgLogs] = await Promise.all([
             getNativeBackgroundListenActive(),
             hasNativeOverlayPermission(),
             getNativeRidingModeStatus(),
+            getNativePermissionStatus(),
             consumePendingNativeBgHistory(),
           ]);
           setBgListenActive(active);
           if (active) setWakeWordEnabled(false);
           setBgOverlayGranted(overlayOk);
+          if (typeof permSt?.accessibility === "boolean") {
+            setAndroidAccessGranted(permSt.accessibility);
+          }
           if (ridingSt) {
             setRidingModeActive(Boolean(ridingSt.active));
             ridingModeRef.current = Boolean(ridingSt.active);
@@ -444,8 +476,15 @@ export default function UltronHomePage() {
       }
     };
 
+    const onKeyDownGlobal = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && pcCtrlStatusRef.current.mode === "local_agent") {
+        void abortPcDesktopSequence();
+      }
+    };
+
     window.addEventListener("ultron-reminder-fired", onReminderFired);
     window.addEventListener("ultron-call-active", onCallActive);
+    window.addEventListener("keydown", onKeyDownGlobal);
     return () => {
       if (backfillTimer) clearTimeout(backfillTimer);
       removeVisListener?.();
@@ -453,6 +492,7 @@ export default function UltronHomePage() {
       window.removeEventListener("ultron-quick-listen", onQuickListen);
       window.removeEventListener("ultron-reminder-fired", onReminderFired);
       window.removeEventListener("ultron-call-active", onCallActive);
+      window.removeEventListener("keydown", onKeyDownGlobal);
       stopSpeaking();
       activeRecRef.current?.abort();
       activeMicCleanupRef.current?.();
@@ -1102,6 +1142,26 @@ export default function UltronHomePage() {
           ? []
           : buildChatRagPayloadForQuery(displayText, recentUserTexts);
 
+        const wantsScreenLook =
+          !androidRuntime &&
+          pcCtrlStatusRef.current.available &&
+          pcCtrlStatusRef.current.mode === "local_agent" &&
+          (screenWatchRef.current ||
+            /\b(screen|dekh|error|click|dabao|tap|highlight|dikhao\s*kahan|kahan\s*click|fill|button|form|search\s*bar|yeh\s*kya|code\s*samjhao|read\s*my)\b/i.test(
+              clean
+            ));
+        const pcScreenSnapshot = wantsScreenLook
+          ? await capturePcScreenSnapshot()
+          : null;
+        const wantsAndroidScreenLook =
+          androidRuntime &&
+          /\b(screen|dekh|padh|read|click|dabao|tap|type|send|kya\s*likha|kya\s*khula|scroll|button)\b/i.test(
+            clean
+          );
+        const androidScreenSnapshot = wantsAndroidScreenLook
+          ? await captureAndroidScreenSnapshot(true)
+          : null;
+
         const resp = await fetch("/api/chat?stream=1", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1140,6 +1200,11 @@ export default function UltronHomePage() {
               : {}),
             ...(ragDocsPayload.length > 0 ? { ragDocs: ragDocsPayload } : {}),
             ...(chatRagPayload.length > 0 ? { chatRag: chatRagPayload } : {}),
+            ...(pcScreenSnapshot ? { pcScreen: pcScreenSnapshot } : {}),
+            ...(androidScreenSnapshot
+              ? { androidScreen: androidScreenSnapshot }
+              : {}),
+            ...(androidRuntime ? { clientPlatform: "android" as const } : {}),
           }),
         });
         if (chatTimeoutTimer) {
@@ -1284,6 +1349,7 @@ export default function UltronHomePage() {
         let overridePendingChoice: PendingNativeChoice | null = null;
         let overrideCallNotFoundMsg: string | null = null;
         let overrideCallResolvedName: string | null = null;
+        let overridePcResultMsg: string | null = null;
         if (donePayload?.deviceAction) {
           const action = donePayload.deviceAction;
           if (action.actionType === "riding_mode") {
@@ -1295,13 +1361,39 @@ export default function UltronHomePage() {
               setBgListenActive(true);
             }
           }
+          const wantsAwaitPc =
+            !androidRuntime &&
+            (action.actionType === "pc_control" ||
+              action.actionType === "open_app" ||
+              action.actionType === "media_control");
           if (
-            androidRuntime &&
-            (action.actionType === "call_contact" || action.actionType === "open_app")
+            wantsAwaitPc ||
+            (androidRuntime &&
+              (action.actionType === "call_contact" ||
+                action.actionType === "open_app" ||
+                action.actionType === "android_control"))
           ) {
             const execRes = await executeDeviceAction(action);
             recordMediaFromDeviceAction(action, execRes.resolvedUrl);
-            if (execRes.pendingChoice) {
+            if (action.actionType === "android_control" && execRes.needPermission) {
+              setAndroidAccessGranted(false);
+              overridePcResultMsg =
+                execRes.pcMessage ||
+                "Phone screen control ke liye Accessibility settings mein ULTRON ON karein, Boss!";
+            } else if (execRes.pcMessage && action.actionType !== "android_control") {
+              const isVisionSequence = Boolean(action.pcSteps?.length);
+              if (execRes.needsPcAgent) {
+                overridePcResultMsg =
+                  "ULTRON Desktop software active nahi hai Boss — 'Download ULTRON-Desktop.exe' par click karke open karein!";
+                setPcSetupOpen(true);
+                void checkPcControlStatus().then((st) => {
+                  pcCtrlStatusRef.current = st;
+                  setPcCtrlStatus(st);
+                });
+              } else if (!isVisionSequence || !execRes.executed) {
+                overridePcResultMsg = execRes.pcMessage;
+              }
+            } else if (execRes.pendingChoice) {
               overridePendingChoice = execRes.pendingChoice;
               pendingNativeChoiceRef.current = execRes.pendingChoice;
             } else if (action.actionType === "call_contact") {
@@ -1350,12 +1442,17 @@ export default function UltronHomePage() {
           ? overridePendingChoice.promptText
           : overrideCallNotFoundMsg
           ? overrideCallNotFoundMsg
+          : overridePcResultMsg
+          ? overridePcResultMsg
           : overrideCallResolvedName &&
             donePayload?.deviceAction?.contactQuery === "__RECENT_CALL__"
           ? `Recent call — ${overrideCallResolvedName} ko call laga rahi hoon, Boss!`
           : donePayload?.reply || streamedText.trim() || "Systems ready, Boss.";
         const effectiveTtsText =
-          overridePendingChoice || overrideCallNotFoundMsg || overrideCallResolvedName
+          overridePendingChoice ||
+          overrideCallNotFoundMsg ||
+          overridePcResultMsg ||
+          overrideCallResolvedName
             ? undefined
             : donePayload?.ttsText;
 
@@ -1413,7 +1510,13 @@ export default function UltronHomePage() {
             donePayload?.webSession?.awaitingStep ||
             finalText.trim().endsWith("?")
         );
-        if (voiceEnabled && assistantMsg.text) {
+        const suppressSilentTts =
+          Boolean(donePayload?.deviceAction?.silentExecution) &&
+          !overridePendingChoice &&
+          !overrideCallNotFoundMsg &&
+          !donePayload?.webSession?.awaitingStep;
+
+        if (voiceEnabled && !suppressSilentTts && assistantMsg.text) {
           await speakReply(assistantMsg.text, effectiveTtsText);
         } else {
           pendingFollowUpInputRef.current = false;
@@ -1726,6 +1829,8 @@ export default function UltronHomePage() {
 
     let cancelled = false;
     let pausedForBackground = false;
+    let hiddenAuthRetries = 0;
+    const mobileOrApk = isMobileBrowser() || androidRuntime;
     let restartTimer: ReturnType<typeof setTimeout> | null = null;
     let interimTriggerTimer: ReturnType<typeof setTimeout> | null = null;
     let staleRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1827,7 +1932,8 @@ export default function UltronHomePage() {
         !wakeActiveRef.current ||
         meetingActiveRef.current ||
         busyRef.current ||
-        (typeof document !== "undefined" &&
+        (mobileOrApk &&
+          typeof document !== "undefined" &&
           document.visibilityState === "hidden")
       ) {
         return;
@@ -1860,6 +1966,7 @@ export default function UltronHomePage() {
 
       rec.onstart = () => {
         if (!cancelled) {
+          hiddenAuthRetries = 0;
           if (!isSpeakingRef.current) {
             setCoreState("wake_listening");
           }
@@ -1982,7 +2089,12 @@ export default function UltronHomePage() {
             typeof document !== "undefined" &&
             document.visibilityState !== "visible";
           if (isHidden) {
-            // Mobile OS / browser suspends web SpeechRecognition when PWA is backgrounded;
+            if (!mobileOrApk && hiddenAuthRetries < 2) {
+              hiddenAuthRetries += 1;
+              restartTimer = setTimeout(spawnWakeRecognizer, 500);
+              return;
+            }
+            // OS / browser suspended background SpeechRecognition;
             // keep wakeWordEnabled=true so it auto-resumes as soon as user returns!
             pausedForBackground = true;
             releaseWakeBoost();
@@ -2056,14 +2168,24 @@ export default function UltronHomePage() {
     const onVisibilityOrFocus = () => {
       if (cancelled) return;
       if (document.visibilityState === "hidden") {
-        // Pause wake recognizer cleanly so OS doesn't emit permission errors while minimized
-        pausedForBackground = true;
-        if (wakeRecRef.current) {
-          try {
-            wakeRecRef.current.stop();
-          } catch {
-            // Ignore
+        if (mobileOrApk) {
+          // On mobile browsers, pause cleanly so OS doesn't emit mic errors while backgrounded
+          pausedForBackground = true;
+          if (wakeRecRef.current) {
+            try {
+              wakeRecRef.current.stop();
+            } catch {
+              // Ignore
+            }
           }
+        } else {
+          // On Desktop PC, keep wake-word listening active across tab switches
+          void startBackgroundKeepAlive(() => {
+            if (!cancelled && !wakeRecRef.current) {
+              pausedForBackground = false;
+              spawnWakeRecognizer();
+            }
+          });
         }
         return;
       }
@@ -2077,6 +2199,7 @@ export default function UltronHomePage() {
           !activeRecRef.current)
       ) {
         pausedForBackground = false;
+        hiddenAuthRetries = 0;
         if (restartTimer) clearTimeout(restartTimer);
         restartTimer = setTimeout(spawnWakeRecognizer, 60);
       }
@@ -2104,7 +2227,7 @@ export default function UltronHomePage() {
       }
       releaseWakeBoost();
     };
-  }, [speechLang, stopWakeListener, wakeShouldRun]);
+  }, [androidRuntime, speechLang, stopWakeListener, wakeShouldRun]);
 
   const startMeetingMode = () => {
     const Ctor = getSpeechRecognitionCtor();
@@ -2586,6 +2709,9 @@ export default function UltronHomePage() {
             onClick={() => {
               setWakeWordEnabled((prev) => {
                 const next = !prev;
+                if (next && !androidRuntime && !isMobileBrowser()) {
+                  void startBackgroundKeepAlive();
+                }
                 if (next && bgListenActive) {
                   void stopNativeBackgroundListen().then((stillOn) =>
                     setBgListenActive(stillOn)
@@ -2601,7 +2727,7 @@ export default function UltronHomePage() {
             title={
               androidRuntime
                 ? "Foreground WebView wake word (keep OFF when BG MIC is ON to avoid mic beep)"
-                : `Hands-free 'Hey ${wakeWord}' wake phrase`
+                : `Hands-free 'Hey ${wakeWord}' wake phrase (stays active across desktop tabs)`
             }
             className={`px-3 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1.5 ${
               wakeWordEnabled
@@ -2657,6 +2783,58 @@ export default function UltronHomePage() {
             {keepAwake ? "AWAKE: ON" : "KEEP AWAKE"}
           </button>
 
+          {!androidRuntime && (
+            <button
+              type="button"
+              onClick={async () => {
+                const st = await checkPcControlStatus();
+                pcCtrlStatusRef.current = st;
+                setPcCtrlStatus(st);
+                setPcSetupOpen((v) => !v);
+                if (st.available) setStatusError(null);
+              }}
+              title={
+                pcCtrlStatus.available
+                  ? `ULTRON Desktop active (${pcCtrlStatus.mode}${pcCtrlStatus.hostname ? `: ${pcCtrlStatus.hostname}` : ""})`
+                  : "Download ULTRON-Desktop.exe (Skydive-style Windows App + Screen Vision + Ctrl+Alt+U HUD)"
+              }
+              className={`px-2.5 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1 ${
+                pcCtrlStatus.available
+                  ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.2)]"
+                  : "border-cyan-500/45 bg-cyan-500/10 text-cyan-200 hover:bg-cyan-500/20"
+              }`}
+            >
+              {pcCtrlStatus.available ? (
+                <Monitor className="w-3 h-3" />
+              ) : (
+                <Download className="w-3 h-3" />
+              )}
+              {pcCtrlStatus.available ? "DESKTOP: READY" : "GET DESKTOP APP"}
+            </button>
+          )}
+
+          {!androidRuntime &&
+            pcCtrlStatus.available &&
+            pcCtrlStatus.mode === "local_agent" && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !screenWatchEnabled;
+                  screenWatchRef.current = next;
+                  setScreenWatchEnabled(next);
+                }}
+                title="Always share live Windows screen with ULTRON on every turn (Screen Vision + UI Click/Highlight)"
+                className={`px-2.5 py-1.5 rounded-full border transition cursor-pointer flex items-center gap-1 ${
+                  screenWatchEnabled
+                    ? "border-[#00e5ff]/70 bg-[#00e5ff]/15 text-cyan-100 shadow-[0_0_10px_rgba(0,229,255,0.25)]"
+                    : "border-zinc-800 bg-zinc-950/90 text-zinc-400 hover:border-[#00e5ff]/40"
+                }`}
+              >
+                <Eye className="w-3 h-3" />
+                VISION: {screenWatchEnabled ? "ON" : "AUTO"}
+              </button>
+            )}
+
           {androidRuntime && (
             <button
               type="button"
@@ -2686,6 +2864,23 @@ export default function UltronHomePage() {
             <Navigation className="w-3 h-3" />
             RIDING: {ridingModeActive ? "ON" : "OFF"}
           </button>
+
+          {androidRuntime && !androidAccessGranted && (
+            <button
+              type="button"
+              onClick={() => {
+                void openAndroidAccessibilitySettings().then((st) => {
+                  if (st && typeof st.accessibility === "boolean") {
+                    setAndroidAccessGranted(st.accessibility);
+                  }
+                });
+              }}
+              title="Enable ULTRON Screen Control in Android Accessibility Settings (tap, scroll, back/home, screenshot, read screen)"
+              className="px-2.5 py-1.5 rounded-full border border-emerald-500/60 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25 transition cursor-pointer"
+            >
+              ENABLE SCREEN CONTROL
+            </button>
+          )}
 
           {androidRuntime && bgListenActive && !bgOverlayGranted && (
             <button
@@ -2767,6 +2962,74 @@ export default function UltronHomePage() {
           </Link>
         </div>
       </div>
+
+      {/* WINDOWS PC CONTROL SOFTWARE DOWNLOAD PANEL */}
+      {pcSetupOpen && !androidRuntime && (
+        <section className="w-full rounded-2xl border border-emerald-500/40 bg-zinc-950/95 p-4 space-y-3 shadow-[0_0_24px_rgba(16,185,129,0.12)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-mono text-emerald-300">
+              <Monitor className="w-4 h-4" />
+              <span>
+                ULTRON DESKTOP SOFTWARE (WINDOWS){" "}
+                {pcCtrlStatus.available
+                  ? `— CONNECTED (${pcCtrlStatus.hostname || pcCtrlStatus.mode})`
+                  : "— STANDALONE APP + SCREEN VISION"}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPcSetupOpen(false)}
+              aria-label="Close PC software panel"
+              className="text-zinc-500 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <p className="text-xs text-zinc-300 leading-relaxed">
+            Proper standalone Windows app Boss —{" "}
+            <strong className="text-white">ULTRON-Desktop.exe</strong> (52 KB) double-click karte hi khud install hokar{" "}
+            <span className="text-emerald-300">Desktop Shortcut</span>, dedicated app window,{" "}
+            <span className="text-cyan-300">Ctrl+Alt+U Floating Quick HUD</span>,{" "}
+            <span className="text-cyan-300">Live Screen Vision</span>, aur{" "}
+            <span className="text-cyan-300">Visual Click/Highlight Overlay</span> chalu kar deta hai!
+          </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href="/api/pc-control/download?format=exe"
+              download="ULTRON-Desktop.exe"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-mono font-semibold transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download ULTRON-Desktop.exe
+            </a>
+            <a
+              href="/api/pc-control/download?format=cmd"
+              download="ULTRON-PC-Agent-Setup.cmd"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-700 bg-black hover:border-cyan-500/50 text-zinc-200 text-xs font-mono transition"
+            >
+              Download .CMD Installer
+            </a>
+            <button
+              type="button"
+              onClick={async () => {
+                const st = await checkPcControlStatus();
+                pcCtrlStatusRef.current = st;
+                setPcCtrlStatus(st);
+                if (st.available) setStatusError(null);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#00e5ff]/45 bg-[#00e5ff]/10 hover:bg-[#00e5ff]/20 text-cyan-200 text-xs font-mono cursor-pointer transition"
+            >
+              {pcCtrlStatus.available ? "Desktop App Connected ✓" : "Test Connection"}
+            </button>
+          </div>
+
+          <div className="text-[11px] font-mono text-zinc-400 pt-1 border-t border-zinc-800/80">
+            Skydive commands: &ldquo;Screen dekh ke error batao&rdquo; · &ldquo;Search bar par click karke AI search karo&rdquo; · &ldquo;Highlight karke dikhao kahan click karun&rdquo; · &ldquo;VS Code kholo&rdquo; · Esc to stop anytime
+          </div>
+        </section>
+      )}
 
       {/* CUSTOM WAKE WORD EDITOR */}
       {wakeEditorOpen && (
