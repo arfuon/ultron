@@ -1190,6 +1190,21 @@ public final class DeviceActionExecutor {
         String direction = spec.optString("direction", "").trim();
         int numVal = spec.optInt("numericValue", -1);
 
+        // App/URL/Delay steps usable directly inside multi-step androidSteps sequences
+        if ("open_app".equals(kind)) {
+            String app = !target.isEmpty() ? target : value;
+            return launchApp(ctx, app, "");
+        }
+        if ("open_url".equals(kind)) {
+            String url = !target.isEmpty() ? target : value;
+            return openUrl(ctx, url, "");
+        }
+        if ("wait".equals(kind)) {
+            int ms = numVal > 0 ? Math.min(4000, Math.max(50, numVal)) : 700;
+            try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
+            return ActionResult.forSystemResult(true, "Waited " + ms + "ms.");
+        }
+
         // Hardware/system controls that work immediately without Accessibility
         if ("flashlight".equals(kind)) {
             String v = !value.isEmpty() ? value.toLowerCase(Locale.ROOT) : target.toLowerCase(Locale.ROOT);

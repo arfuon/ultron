@@ -169,6 +169,7 @@ export type PcActionKind =
   | "open_url"
   | "close_app"
   | "open_folder"
+  | "wait"
   | "volume"
   | "brightness"
   | "media"
@@ -224,6 +225,9 @@ export interface PcScreenSnapshot {
 }
 
 export type AndroidActionKind =
+  | "open_app"
+  | "open_url"
+  | "wait"
   | "back"
   | "home"
   | "recents"

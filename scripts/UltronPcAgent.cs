@@ -1650,6 +1650,12 @@ namespace UltronPcAgent
                 if (kind == "open_app") return HandleOpenApp(string.IsNullOrEmpty(target) ? value : target);
                 if (kind == "close_app") return HandleCloseApp(string.IsNullOrEmpty(target) ? value : target);
                 if (kind == "open_folder") return HandleOpenFolder(string.IsNullOrEmpty(target) ? value : target);
+                if (kind == "wait")
+                {
+                    int ms = numVal.HasValue ? Math.Max(50, Math.Min(4000, numVal.Value)) : 650;
+                    Thread.Sleep(ms);
+                    return Ok("Waited " + ms + "ms.");
+                }
                 if (kind == "volume") return HandleVolume(string.IsNullOrEmpty(value) ? target : value, numVal);
                 if (kind == "brightness") return HandleBrightness(string.IsNullOrEmpty(value) ? target : value, numVal);
                 if (kind == "media") return HandleMedia(string.IsNullOrEmpty(value) ? target : value);
@@ -2004,6 +2010,15 @@ namespace UltronPcAgent
                     YieldAndFocusLaunched(null, rawName);
                     return Ok(rawName + " opened.");
                 }
+
+                // Deep fallback: search Start Menu shortcuts, Desktop, Program Files & drive roots for game/app .lnk/.exe or folder
+                string foundMatch = FindMatchingFileOrFolder(rawName, true);
+                if (!string.IsNullOrEmpty(foundMatch))
+                {
+                    Process fp = Process.Start(new ProcessStartInfo(foundMatch) { UseShellExecute = true });
+                    YieldAndFocusLaunched(fp, rawName);
+                    return Ok(rawName + " opened.");
+                }
                 return Fail("PC par \"" + rawName + "\" launch nahi ho paaya, Boss.");
             }
         }
@@ -2041,33 +2056,117 @@ namespace UltronPcAgent
 
         private static Dictionary<string, object> HandleOpenFolder(string raw)
         {
-            string q = (raw ?? "downloads").Trim().ToLowerInvariant();
+            string trimmed = (raw ?? "downloads").Trim();
+            string q = trimmed.ToLowerInvariant();
             string path = "";
             string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (q.StartsWith("download")) path = Path.Combine(profile, "Downloads");
+            string pf64 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+
+            if (Directory.Exists(trimmed)) path = trimmed;
+            else if (q.StartsWith("download")) path = Path.Combine(profile, "Downloads");
             else if (q.StartsWith("document") || q == "docs") path = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
             else if (q == "desktop") path = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
             else if (q.StartsWith("picture") || q.StartsWith("photo") || q.StartsWith("image")) path = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
             else if (q.StartsWith("screenshot")) path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Screenshots");
             else if (q == "music") path = Environment.GetFolderPath(Environment.SpecialFolder.MyMusic);
             else if (q.StartsWith("video")) path = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
+            else if (q == "program files (x86)" || q == "program files x86" || q.Contains("x86")) path = pf86;
+            else if (q == "program files" || q == "programfiles" || q == "c:\\program files") path = pf64;
+            else if (q == "windows" || q == "c:\\windows") path = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            else if (q == "appdata") path = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             else if (q == "home" || q == "profile" || q == "user") path = profile;
             else if (q.Length >= 1 && q.Length <= 3 && char.IsLetter(q[0])) path = char.ToUpper(q[0]) + ":\\";
             else
             {
-                string cand = Path.Combine(profile, raw.Trim());
+                string cand = Path.Combine(profile, trimmed);
                 if (Directory.Exists(cand)) path = cand;
-                else if (Directory.Exists(raw.Trim())) path = raw.Trim();
+                else
+                {
+                    string[] driveCands = new string[] { @"C:\", @"D:\", @"E:\" };
+                    for (int i = 0; i < driveCands.Length; i++)
+                    {
+                        string dc = Path.Combine(driveCands[i], trimmed);
+                        if (Directory.Exists(dc)) { path = dc; break; }
+                    }
+                    if (string.IsNullOrEmpty(path))
+                    {
+                        path = FindMatchingFolder(trimmed);
+                    }
+                }
             }
 
             if (!string.IsNullOrEmpty(path) && Directory.Exists(path))
             {
-                OverlayHudForm.ShowActionPill("ULTRON • Opening " + Path.GetFileName(path.TrimEnd('\\')));
+                OverlayHudForm.ShowActionPill("ULTRON • Opening " + (Path.GetFileName(path.TrimEnd('\\')) ?? path));
                 Process p = Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = true });
                 YieldAndFocusLaunched(p, Path.GetFileName(path.TrimEnd('\\')));
                 return Ok("Opened folder: " + path);
             }
             return Fail("PC par \"" + raw + "\" folder nahi mila, Boss.");
+        }
+
+        private static string FindMatchingFolder(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query)) return null;
+            string q = query.Trim().ToLowerInvariant();
+            string[] roots = new string[]
+            {
+                @"C:\", @"D:\", @"E:\",
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")
+            };
+            for (int r = 0; r < roots.Length; r++)
+            {
+                if (!Directory.Exists(roots[r])) continue;
+                try
+                {
+                    foreach (string dir in Directory.GetDirectories(roots[r]))
+                    {
+                        string name = Path.GetFileName(dir).ToLowerInvariant();
+                        if (name == q || name.Contains(q)) return dir;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static string FindMatchingFileOrFolder(string query, bool preferExecutable)
+        {
+            if (string.IsNullOrWhiteSpace(query)) return null;
+            string q = query.Trim().ToLowerInvariant();
+            string[] roots = new string[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Start Menu\Programs"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Windows\Start Menu\Programs"),
+                @"C:\", @"D:\", @"E:\",
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+            };
+            List<string> hits = new List<string>();
+            for (int r = 0; r < roots.Length; r++)
+            {
+                if (!Directory.Exists(roots[r])) continue;
+                SearchDirSafe(roots[r], q, 0, 2, hits);
+                if (hits.Count > 0)
+                {
+                    if (preferExecutable)
+                    {
+                        foreach (string h in hits)
+                        {
+                            string ext = Path.GetExtension(h).ToLowerInvariant();
+                            if (ext == ".lnk" || ext == ".exe" || ext == ".url") return h;
+                        }
+                    }
+                    return hits[0];
+                }
+            }
+            return FindMatchingFolder(query);
         }
 
         private static Dictionary<string, object> HandleVolume(string mode, int? pct)
@@ -2454,108 +2553,135 @@ namespace UltronPcAgent
 
             using (mutex)
             {
-                if (!createdNew) return;
-
-                string appUrl = ResolveAppUrl();
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-
-                string installedExe = EnsureSelfInstalledAndShortcuts();
-
-                OverlayHudForm.EnsureInitializedOnUiThread();
-                UltronBackgroundEngine bgEngine = new UltronBackgroundEngine(appUrl);
-                HotkeyWindow hotkeyWin = new HotkeyWindow(
-                    delegate { LaunchDesktopAppWindow(appUrl, false); },
-                    delegate { bgEngine.TriggerDirectListen(); }
-                );
-
-                HttpListener listener = new HttpListener();
-                listener.Prefixes.Add("http://127.0.0.1:" + Port + "/");
-                listener.Start();
-
-                Thread serverThread = new Thread(delegate() { RunServer(listener); });
-                serverThread.IsBackground = true;
-                serverThread.Start();
-
-                NotifyIcon tray = new NotifyIcon();
-                tray.Icon = SystemIcons.Shield;
-                tray.Text = "ULTRON Desktop — 'Hey Ultron' Active (Ctrl+Alt+U / Ctrl+Alt+Space)";
-                tray.Visible = true;
-                tray.DoubleClick += delegate { LaunchDesktopAppWindow(appUrl, false); };
-
-                ContextMenuStrip menu = new ContextMenuStrip();
-                ToolStripMenuItem headerItem = new ToolStripMenuItem("ULTRON AI Desktop Service");
-                headerItem.Enabled = false;
-                menu.Items.Add(headerItem);
-                menu.Items.Add(new ToolStripSeparator());
-
-                ToolStripMenuItem openUiItem = new ToolStripMenuItem("Open ULTRON Web App (Ctrl+Alt+U)");
-                openUiItem.Click += delegate { LaunchDesktopAppWindow(appUrl, false); };
-                menu.Items.Add(openUiItem);
-
-                ToolStripMenuItem listenNowItem = new ToolStripMenuItem("Speak Command Now (Ctrl+Alt+Space)");
-                listenNowItem.Click += delegate { bgEngine.TriggerDirectListen(); };
-                menu.Items.Add(listenNowItem);
-
-                menu.Items.Add(new ToolStripSeparator());
-
-                ToolStripMenuItem wakeItem = new ToolStripMenuItem("Home-Screen Wake ('Hey Ultron')");
-                wakeItem.Checked = true;
-                wakeItem.Click += delegate
+                if (!createdNew)
                 {
-                    bool next = !bgEngine.WakeListeningEnabled;
-                    bgEngine.SetWakeListening(next);
-                    wakeItem.Checked = next;
-                };
-                menu.Items.Add(wakeItem);
+                    MessageBox.Show("ULTRON Desktop pehle se running hai — System Tray mein check karein.", "ULTRON Desktop", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
 
-                ToolStripMenuItem ttsItem = new ToolStripMenuItem("Neural Voice Replies");
-                ttsItem.Checked = bgEngine.VoiceRepliesEnabled;
-                ttsItem.Click += delegate
+                try
                 {
-                    bgEngine.VoiceRepliesEnabled = !bgEngine.VoiceRepliesEnabled;
+                    string appUrl = ResolveAppUrl();
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+
+                    string installedExe = EnsureSelfInstalledAndShortcuts();
+
+                    OverlayHudForm.EnsureInitializedOnUiThread();
+                    UltronBackgroundEngine bgEngine = new UltronBackgroundEngine(appUrl);
+                    HotkeyWindow hotkeyWin = new HotkeyWindow(
+                        delegate { LaunchDesktopAppWindow(appUrl, false); },
+                        delegate { bgEngine.TriggerDirectListen(); }
+                    );
+
+                    HttpListener listener = null;
+                    for (int attempt = 0; attempt < 5; attempt++)
+                    {
+                        try
+                        {
+                            listener = new HttpListener();
+                            listener.Prefixes.Add("http://127.0.0.1:" + Port + "/");
+                            listener.Start();
+                            break;
+                        }
+                        catch
+                        {
+                            listener = null;
+                            Thread.Sleep(300);
+                        }
+                    }
+
+                    if (listener != null)
+                    {
+                        Thread serverThread = new Thread(delegate() { RunServer(listener); });
+                        serverThread.IsBackground = true;
+                        serverThread.Start();
+                    }
+
+                    NotifyIcon tray = new NotifyIcon();
+                    tray.Icon = SystemIcons.Shield;
+                    tray.Text = "ULTRON Desktop — 'Hey Ultron' Active";
+                    tray.Visible = true;
+                    tray.DoubleClick += delegate { LaunchDesktopAppWindow(appUrl, false); };
+
+                    ContextMenuStrip menu = new ContextMenuStrip();
+                    ToolStripMenuItem headerItem = new ToolStripMenuItem("ULTRON AI Desktop Service");
+                    headerItem.Enabled = false;
+                    menu.Items.Add(headerItem);
+                    menu.Items.Add(new ToolStripSeparator());
+
+                    ToolStripMenuItem openUiItem = new ToolStripMenuItem("Open ULTRON Web App (Ctrl+Alt+U)");
+                    openUiItem.Click += delegate { LaunchDesktopAppWindow(appUrl, false); };
+                    menu.Items.Add(openUiItem);
+
+                    ToolStripMenuItem listenNowItem = new ToolStripMenuItem("Speak Command Now (Ctrl+Alt+Space)");
+                    listenNowItem.Click += delegate { bgEngine.TriggerDirectListen(); };
+                    menu.Items.Add(listenNowItem);
+
+                    menu.Items.Add(new ToolStripSeparator());
+
+                    ToolStripMenuItem wakeItem = new ToolStripMenuItem("Home-Screen Wake ('Hey Ultron')");
+                    wakeItem.Checked = true;
+                    wakeItem.Click += delegate
+                    {
+                        bool next = !bgEngine.WakeListeningEnabled;
+                        bgEngine.SetWakeListening(next);
+                        wakeItem.Checked = next;
+                    };
+                    menu.Items.Add(wakeItem);
+
+                    ToolStripMenuItem ttsItem = new ToolStripMenuItem("Neural Voice Replies");
                     ttsItem.Checked = bgEngine.VoiceRepliesEnabled;
-                };
-                menu.Items.Add(ttsItem);
+                    ttsItem.Click += delegate
+                    {
+                        bgEngine.VoiceRepliesEnabled = !bgEngine.VoiceRepliesEnabled;
+                        ttsItem.Checked = bgEngine.VoiceRepliesEnabled;
+                    };
+                    menu.Items.Add(ttsItem);
 
-                ToolStripMenuItem startupItem = new ToolStripMenuItem("Auto-Start on Windows Boot (--tray)");
-                startupItem.Checked = IsStartupEnabled();
-                startupItem.Click += delegate
-                {
-                    bool next = !startupItem.Checked;
-                    SetStartupEnabled(next, installedExe);
+                    ToolStripMenuItem startupItem = new ToolStripMenuItem("Auto-Start on Windows Boot (--tray)");
                     startupItem.Checked = IsStartupEnabled();
-                    tray.ShowBalloonTip(2500, "ULTRON Desktop",
-                        startupItem.Checked ? "Auto-Start enabled! Say 'Hey Ultron' right after Windows boot." : "Auto-Start disabled.",
-                        ToolTipIcon.Info);
-                };
-                menu.Items.Add(startupItem);
+                    startupItem.Click += delegate
+                    {
+                        bool next = !startupItem.Checked;
+                        SetStartupEnabled(next, installedExe);
+                        startupItem.Checked = IsStartupEnabled();
+                        tray.ShowBalloonTip(2500, "ULTRON Desktop",
+                            startupItem.Checked ? "Auto-Start enabled! Say 'Hey Ultron' right after Windows boot." : "Auto-Start disabled.",
+                            ToolTipIcon.Info);
+                    };
+                    menu.Items.Add(startupItem);
 
-                menu.Items.Add(new ToolStripSeparator());
-                ToolStripMenuItem exitItem = new ToolStripMenuItem("Stop & Exit ULTRON Desktop");
-                exitItem.Click += delegate
-                {
-                    bgEngine.StopWakeListener();
-                    try { listener.Stop(); } catch { }
-                    try { hotkeyWin.Close(); } catch { }
-                    tray.Visible = false;
-                    Application.Exit();
-                };
-                menu.Items.Add(exitItem);
+                    menu.Items.Add(new ToolStripSeparator());
+                    ToolStripMenuItem exitItem = new ToolStripMenuItem("Stop & Exit ULTRON Desktop");
+                    exitItem.Click += delegate
+                    {
+                        bgEngine.StopWakeListener();
+                        try { if (listener != null) listener.Stop(); } catch { }
+                        try { hotkeyWin.Close(); } catch { }
+                        tray.Visible = false;
+                        Application.Exit();
+                    };
+                    menu.Items.Add(exitItem);
 
-                tray.ContextMenuStrip = menu;
+                    tray.ContextMenuStrip = menu;
 
-                bgEngine.StartWakeListenerAuto();
-                if (!startHiddenTray)
-                {
-                    LaunchDesktopAppWindow(appUrl, false);
-                    OverlayHudForm.ShowActionPill("ULTRON Ready • Say 'Hey Ultron'", 2500);
+                    bgEngine.StartWakeListenerAuto();
+                    if (!startHiddenTray)
+                    {
+                        LaunchDesktopAppWindow(appUrl, false);
+                        OverlayHudForm.ShowActionPill("ULTRON Ready • Say 'Hey Ultron'", 2500);
+                    }
+                    else
+                    {
+                        OverlayHudForm.ShowActionPill("ULTRON Listening • Say 'Hey Ultron'", 2200);
+                    }
+                    Application.Run();
                 }
-                else
+                catch (Exception ex)
                 {
-                    OverlayHudForm.ShowActionPill("ULTRON Listening • Say 'Hey Ultron'", 2200);
+                    MessageBox.Show("ULTRON startup error: " + ex.Message, "ULTRON Desktop", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
-                Application.Run();
             }
         }
 

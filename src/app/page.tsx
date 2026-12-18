@@ -1154,10 +1154,11 @@ export default function UltronHomePage() {
 
         const wantsScreenLook =
           !androidRuntime &&
+          !isFreshDatasetTurn &&
           pcCtrlStatusRef.current.available &&
           pcCtrlStatusRef.current.mode === "local_agent" &&
           (screenWatchRef.current ||
-            /\b(screen|dekh|error|click|dabao|tap|highlight|dikhao\s*kahan|kahan\s*click|fill|button|form|search\s*bar|yeh\s*kya|code\s*samjhao|read\s*my)\b/i.test(
+            !/\b(word\s*file|docx|pdf|ppt|pptx|excel|proposal|outreach|search\s*console|instagram\s*analytics|youtube\s*analytics)\b/i.test(
               clean
             ));
         const pcScreenSnapshot = wantsScreenLook
@@ -1165,11 +1166,14 @@ export default function UltronHomePage() {
           : null;
         const wantsAndroidScreenLook =
           androidRuntime &&
-          /\b(screen|dekh|padh|read|click|dabao|daba|tap|type|likh|likho|send|bhej|bhejo|chat|message|msg|1st|first|2nd|second|3rd|third|pehli|pehla|dusri|dusra|video|reel|comment|like|subscribe|kya\s*likha|kya\s*khula|scroll|swipe|button)\b/i.test(
+          !isFreshDatasetTurn;
+        const wantsAndroidImage =
+          wantsAndroidScreenLook &&
+          /\b(screen|dekh|padh|read|click|dabao|daba|tap|type|likh|likho|send|bhej|bhejo|chat|message|msg|1st|first|2nd|second|3rd|third|pehli|pehla|dusri|dusra|video|reel|comment|like|subscribe|kya\s*likha|kya\s*khula|scroll|swipe|button|chala|play)\b/i.test(
             clean
           );
         const androidScreenSnapshot = wantsAndroidScreenLook
-          ? await captureAndroidScreenSnapshot(true)
+          ? await captureAndroidScreenSnapshot(wantsAndroidImage)
           : null;
 
         const resp = await fetch("/api/chat?stream=1", {

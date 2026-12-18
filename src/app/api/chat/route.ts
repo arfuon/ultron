@@ -769,6 +769,7 @@ function parseAndroidControlIntent(
 } | null {
   const clean = text.trim();
   const lower = clean.toLowerCase();
+  if (isCompoundOrMultiStepCommand(clean)) return null;
   const verbKar = voiceGender === "female" ? "kar rahi hoon" : "kar raha hoon";
 
   // 1. Flashlight / Torch
@@ -910,6 +911,19 @@ function parseAndroidControlIntent(
   return null;
 }
 
+function isCompoundOrMultiStepCommand(text: string): boolean {
+  const lower = text.toLowerCase().trim();
+  const hasConnector =
+    /\b(aur|and|phir|fir|then|usmein|usme|uske\s*baad|usk[aei]|karke|krke|ke\s*andar|mein\s*jaake|me\s*jake|hoga)\b/i.test(
+      lower
+    );
+  if (hasConnector) return true;
+  if (/\b(program\s*files|wali\s*video|wala\s*video|wali\s*chat|folder\s*hoga|naam\s*se\s*folder)\b/i.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
 function parsePcControlIntent(
   text: string,
   voiceGender: VoiceGender = "female",
@@ -923,6 +937,7 @@ function parsePcControlIntent(
 } | null {
   const clean = text.trim();
   const lower = clean.toLowerCase();
+  if (isCompoundOrMultiStepCommand(clean)) return null;
   const verbRaha = voiceGender === "female" ? "kar rahi hoon" : "kar raha hoon";
 
   // 0. Direct Windows System Utilities, Folders-as-Apps, & Desktop Apps (never send to Google Search)
@@ -1247,7 +1262,7 @@ function parsePcControlIntent(
 
 function wantsScreenAction(text: string): boolean {
   const lower = text.toLowerCase();
-  return /\b(click|dabao|daba|tap|press\s*(?:button|enter|tab|esc|escape)|highlight|dikhao\s*kahan|kahan\s*click|fill\s*(?:kar|kardo|karo|form)|move\s*(?:mouse|cursor)|drag|focus\s*window|search\s*bar|submit\s*(?:karo|kardo|button)|hotkey|(?:1st|first|2nd|second|3rd|third|pehli|pehla|dusri|dusra|top)\s*(?:chat|message|msg|video|reel|result|item|row|person|contact)|(?:ki|ka)\s*chat\s*(?:open|khol|kholo)|(?:likh|likho|type|bhej|bhejo|send)\s*(?:kar|karo|kardo|do)?|(?:like|subscribe|comment)\s*(?:button|karo|kardo|dabao|kholo))\b/i.test(
+  return /\b(click|dabao|daba|tap|press\s*(?:button|enter|tab|esc|escape)|highlight|dikhao\s*kahan|kahan\s*click|fill\s*(?:kar|kardo|karo|form)|move\s*(?:mouse|cursor)|drag|focus\s*window|search\s*bar|submit\s*(?:karo|kardo|button)|hotkey|(?:1st|first|2nd|second|3rd|third|pehli|pehla|dusri|dusra|top)\s*(?:chat|message|msg|video|reel|result|item|row|person|contact)|(?:ki|ka)\s*chat\s*(?:open|khol|kholo)|(?:likh|likho|type|bhej|bhejo|send)\s*(?:kar|karo|kardo|do)?|(?:like|subscribe|comment)\s*(?:button|karo|kardo|dabao|kholo)|(?:wali|wala)\s*(?:video|song|gaana|reel|chat|link|file|folder)|chala\s*do|program\s*files|naam\s*se\s*folder|usmein|usme|aur\s+(?:type|likho|open|kholo|play|chalao|click|send))\b/i.test(
     lower
   );
 }
@@ -1265,6 +1280,11 @@ const PC_VISION_PLAN_SCHEMA = {
           kind: {
             type: "string",
             enum: [
+              "open_app",
+              "open_folder",
+              "open_url",
+              "find_file",
+              "wait",
               "mouse_click",
               "mouse_move",
               "mouse_drag",
@@ -1273,10 +1293,17 @@ const PC_VISION_PLAN_SCHEMA = {
               "hotkey",
               "ui_click",
               "focus_window",
+              "volume",
+              "brightness",
+              "media",
+              "window",
+              "screenshot",
+              "lock",
             ],
           },
           target: { type: "string" },
           value: { type: "string" },
+          numericValue: { type: "number" },
           x: { type: "number" },
           y: { type: "number" },
           x2: { type: "number" },
@@ -1297,18 +1324,26 @@ const PC_VISION_PLAN_SCHEMA = {
 async function generateAndroidScreenSteps(
   userMessage: string,
   androidScreen: AndroidScreenSnapshot,
-  voiceGender: VoiceGender
+  voiceGender: VoiceGender,
+  recentHistory: ChatTurnInput[] = []
 ): Promise<{ reply: string; steps: AndroidControlSpec[] } | null> {
   try {
     const uiHint = (androidScreen.uiElements || [])
-      .slice(0, 30)
+      .slice(0, 32)
       .map(
         (el) =>
           `- [${el.role}] "${el.name}" @ (${el.x},${el.y}) [${el.w}x${el.h}]`
       )
       .join("\n");
+    const histHint = recentHistory
+      .slice(-4)
+      .map((h) => `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text.slice(0, 140)}`)
+      .join("\n");
 
-    const prompt = `Boss wants to control their live Android phone screen (${androidScreen.width}x${androidScreen.height}, active app: "${androidScreen.activeApp || "unknown"}").
+    const prompt = `You are ULTRON's general autonomous Android Phone Agent (${androidScreen.width}x${androidScreen.height}, active app: "${androidScreen.activeApp || "unknown"}").
+Recent context:
+${histHint || "None"}
+
 On-screen UI elements:
 ${uiHint || "None detected."}
 Visible screen text:
@@ -1316,13 +1351,14 @@ ${(androidScreen.screenText || "").slice(0, 1200)}
 
 User command: "${userMessage}"
 
-Plan minimal exact Android steps (1 to 4 steps max). Rules:
+Plan minimal exact Android steps (1 to 7 steps max) to complete the ENTIRE user goal end-to-end:
+- You can chain: open_app -> wait(numericValue=1300) -> tap_text / tap_xy / type_text / scroll!
 - Visible rows/cards in WhatsApp, YouTube, Instagram appear as [ListRow] "Name • details" @ (x, y).
 - To open a specific person's chat or item ("Rahul ki chat kholo", "Maan Panu video"), use tap_text with that person/title name OR tap_xy at the matching [ListRow] center (x, y).
 - For ordinal items ("1st chat kholo", "first video chalao", "pehli chat", "2nd video"), pick the 1st/2nd [ListRow] in top-to-bottom order and output tap_xy at its (x, y) (or tap_text="1st chat").
-- For typing & sending a message ("hello likh ke send karo"), emit type_text (value="hello") followed by tap_text (target="Send").
-- Use scroll (direction: "up"|"down"|"left"|"right"), back, home, recents, notifications, quick_settings, screenshot, lock, type_text (value="text"), flashlight, volume, ringer, dnd, brightness.
-- If the user is ONLY asking what is on the phone screen (e.g. "kya likha hai", "screen padho", "batao"), return steps=[] so conversational reply answers cleanly!
+- For typing & sending a message ("hello likh ke send karo"), emit type_text(value="hello") -> wait(numericValue=250) -> tap_text(target="Send").
+- Use open_url, scroll(direction="up"|"down"|"left"|"right"), back, home, recents, notifications, quick_settings, screenshot, lock, flashlight, volume, ringer, dnd, brightness.
+- ONLY return steps=[] if the user is purely asking an informational question about what is on screen ("kya likha hai", "screen padho").
 - Keep reply ultra brief (${voiceGender === "female" ? "feminine Hinglish" : "masculine Hinglish"}).`;
 
     const parts: UltronContentPart[] = [{ type: "text", text: prompt }];
@@ -1356,6 +1392,9 @@ Plan minimal exact Android steps (1 to 4 steps max). Rules:
                   kind: {
                     type: "string",
                     enum: [
+                      "open_app",
+                      "open_url",
+                      "wait",
                       "back",
                       "home",
                       "recents",
@@ -1401,7 +1440,7 @@ Plan minimal exact Android steps (1 to 4 steps max). Rules:
     if (!parsed?.steps || parsed.steps.length === 0) return null;
     return {
       reply: parsed.reply?.trim() || "Phone screen action done, Boss!",
-      steps: parsed.steps.slice(0, 5),
+      steps: parsed.steps.slice(0, 7),
     };
   } catch {
     return null;
@@ -1508,7 +1547,8 @@ function mapPcIntentToAndroidIfPhone(
 async function generatePcVisionSteps(
   userMessage: string,
   pcScreen: PcScreenSnapshot,
-  voiceGender: VoiceGender
+  voiceGender: VoiceGender,
+  recentHistory: ChatTurnInput[] = []
 ): Promise<{ reply: string; ttsText?: string; steps: PcControlSpec[] } | null> {
   try {
     const uiHint = (pcScreen.uiElements || [])
@@ -1518,17 +1558,27 @@ async function generatePcVisionSteps(
           `- [${el.role}] "${el.name}" center=(${el.x},${el.y}) size=${el.w}x${el.h}`
       )
       .join("\n");
+    const histHint = recentHistory
+      .slice(-4)
+      .map((h) => `${h.role === "user" ? "Boss" : "Ultron"}: ${h.text.slice(0, 140)}`)
+      .join("\n");
 
-    const prompt = `Boss wants to act on their live Windows desktop screen (${pcScreen.width}x${pcScreen.height}, active window: "${pcScreen.activeWindow || "Desktop"}", cursor at (${pcScreen.cursorX},${pcScreen.cursorY})).
-Request: "${userMessage}"
+    const prompt = `You are ULTRON's general autonomous Windows PC Agent (${pcScreen.width}x${pcScreen.height}, active window: "${pcScreen.activeWindow || "Desktop"}", cursor at (${pcScreen.cursorX},${pcScreen.cursorY})).
+Recent context:
+${histHint || "None"}
+
+User command: "${userMessage}"
 
 UI Automation interactive elements on foreground window (physical screen coordinates):
-${uiHint || "None detected — estimate coordinates visually on the ${pcScreen.width}x${pcScreen.height} screen."}
+${uiHint || "None detected — estimate coordinates visually on the screenshot."}
 
-Rules:
-- Use exact (x, y) in physical ${pcScreen.width}x${pcScreen.height} screen coordinates. Prefer matching UI Automation element coordinates when present.
-- If Boss says "highlight" / "dikhao kahan" / "where is", use "highlight_box" with x, y (top-left), width, height, and short label (DO NOT click).
-- For clicking an input and typing, chain: mouse_click -> type_text -> hotkey("enter").
+Plan 1 to 7 exact steps to complete Boss's ENTIRE command cleanly:
+- Open app + type ("Notepad open karo aur usmein type karo X"): open_app(target="notepad") -> wait(numericValue=750) -> type_text(value="X").
+- Open folders/drives ("Program Files kholo", "C drive me Technology folder kholo"): open_folder(target="C:\\Program Files") or open_folder(target="C:\\Technology") or find_file(target="Technology", value="open").
+- Open games/apps (including speech typos like "Ji O Ji" -> "IGI"): open_app(target="IGI") or find_file(target="IGI", value="open").
+- Contextual screen actions ("Dilbara wali video chala do", "first video click karo", "is button par click karo"): look at the live screenshot & uiElements and emit mouse_click(x, y, button="left") directly on the matching video thumbnail/title/button!
+- Highlighting ("dikhao kahan" / "where is"): highlight_box with top-left x, y, width, height, label (DO NOT click).
+- Clicking an input and typing: mouse_click -> wait(numericValue=180) -> type_text -> hotkey(keys="enter").
 - Keep reply warm & concise in Hinglish (${voiceGender === "female" ? "feminine verbs: kar rahi hoon" : "masculine verbs: kar raha hoon"}).`;
 
     const res = await createInteractionWithFallback({
@@ -1541,7 +1591,7 @@ Rules:
         },
       ],
       fastMode: true,
-      generation_config: { thinking_level: "low", max_output_tokens: 450 },
+      generation_config: { thinking_level: "low", max_output_tokens: 500 },
       response_format: {
         type: "text",
         mime_type: "application/json",
@@ -1557,9 +1607,9 @@ Rules:
 
     if (!parsed?.steps || parsed.steps.length === 0) return null;
     return {
-      reply: parsed.reply?.trim() || "Screen action execute kar rahi hoon, Boss!",
+      reply: parsed.reply?.trim() || "Execute kar rahi hoon, Boss!",
       ttsText: parsed.tts_text?.trim(),
-      steps: parsed.steps.slice(0, 6),
+      steps: parsed.steps.slice(0, 7),
     };
   } catch {
     return null;
@@ -2999,11 +3049,12 @@ async function resolveInteractiveWebCommand(params: {
     };
   }
 
-  if (androidScreen && wantsScreenAction(userMessage)) {
+  if (androidScreen && (wantsScreenAction(userMessage) || isCompoundOrMultiStepCommand(userMessage))) {
     const androidPlan = await generateAndroidScreenSteps(
       userMessage,
       androidScreen,
-      voiceGender
+      voiceGender,
+      history
     );
     if (androidPlan && androidPlan.steps.length > 0) {
       return {
@@ -3021,11 +3072,12 @@ async function resolveInteractiveWebCommand(params: {
     }
   }
 
-  if (pcScreen?.imageBase64 && wantsScreenAction(userMessage)) {
+  if (pcScreen?.imageBase64 && (wantsScreenAction(userMessage) || isCompoundOrMultiStepCommand(userMessage))) {
     const visionPlan = await generatePcVisionSteps(
       userMessage,
       pcScreen,
-      voiceGender
+      voiceGender,
+      history
     );
     if (visionPlan && visionPlan.steps.length > 0) {
       return {
@@ -3034,7 +3086,7 @@ async function resolveInteractiveWebCommand(params: {
         ttsText: "",
         deviceAction: {
           actionType: "pc_control",
-          targetName: "Screen Vision Control",
+          targetName: "PC Agent Execution",
           pcSteps: visionPlan.steps,
           silentExecution: true,
         },
@@ -4070,8 +4122,10 @@ export async function POST(req: NextRequest) {
       !wantsUi &&
       !wantsReminder &&
       (wantsDeviceAction(userMessage, history, activeWebSession) ||
-        (Boolean(pcScreen?.imageBase64) && wantsScreenAction(userMessage)) ||
-        (Boolean(androidScreen) && wantsScreenAction(userMessage)) ||
+        (Boolean(pcScreen?.imageBase64) &&
+          (wantsScreenAction(userMessage) || isCompoundOrMultiStepCommand(userMessage))) ||
+        (Boolean(androidScreen) &&
+          (wantsScreenAction(userMessage) || isCompoundOrMultiStepCommand(userMessage))) ||
         (hasFollowUpAwaiting &&
           userMessage.trim().length <= 120 &&
           !needsCalendarLookup));
