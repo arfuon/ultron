@@ -912,7 +912,8 @@ function parseAndroidControlIntent(
 
 function parsePcControlIntent(
   text: string,
-  voiceGender: VoiceGender = "female"
+  voiceGender: VoiceGender = "female",
+  forAndroidClient = false
 ): {
   spec: PcControlSpec;
   targetName: string;
@@ -926,10 +927,19 @@ function parsePcControlIntent(
 
   // 0. Direct Windows System Utilities, Folders-as-Apps, & Desktop Apps (never send to Google Search)
   if (
+    !forAndroidClient &&
     /\b(open|kholo?|khol\s*do|launch|start|dikhao)\b/i.test(lower) &&
     !/\b(website|site|search|google|youtube|tab|link)\b/i.test(lower)
   ) {
     const sysTargets: Array<[RegExp, string]> = [
+      [/\b(google\s*chrome|\bchrome\b)\b/i, "chrome"],
+      [/\b(microsoft\s*edge|\bedge\b)\b/i, "edge"],
+      [/\b(brave)\b/i, "brave"],
+      [/\b(firefox)\b/i, "firefox"],
+      [/\b(whatsapp|what'?s\s*app)\b/i, "whatsapp"],
+      [/\b(spotify)\b/i, "spotify"],
+      [/\b(discord)\b/i, "discord"],
+      [/\b(telegram)\b/i, "telegram"],
       [/\b(this\s*pc|my\s*computer|pc\s*explorer|computer\s*kholo?)\b/i, "this pc"],
       [/\b(recycle\s*bin|trash)\b/i, "recycle bin"],
       [/\b(control\s*panel)\b/i, "control panel"],
@@ -1237,7 +1247,7 @@ function parsePcControlIntent(
 
 function wantsScreenAction(text: string): boolean {
   const lower = text.toLowerCase();
-  return /\b(click|dabao|daba|tap|press\s*(?:button|enter|tab|esc|escape)|highlight|dikhao\s*kahan|kahan\s*click|fill\s*(?:kar|kardo|karo|form)|move\s*(?:mouse|cursor)|drag|focus\s*window|search\s*bar|submit\s*(?:karo|kardo|button)|hotkey)\b/i.test(
+  return /\b(click|dabao|daba|tap|press\s*(?:button|enter|tab|esc|escape)|highlight|dikhao\s*kahan|kahan\s*click|fill\s*(?:kar|kardo|karo|form)|move\s*(?:mouse|cursor)|drag|focus\s*window|search\s*bar|submit\s*(?:karo|kardo|button)|hotkey|(?:1st|first|2nd|second|3rd|third|pehli|pehla|dusri|dusra|top)\s*(?:chat|message|msg|video|reel|result|item|row|person|contact)|(?:ki|ka)\s*chat\s*(?:open|khol|kholo)|(?:likh|likho|type|bhej|bhejo|send)\s*(?:kar|karo|kardo|do)?|(?:like|subscribe|comment)\s*(?:button|karo|kardo|dabao|kholo))\b/i.test(
     lower
   );
 }
@@ -1307,7 +1317,10 @@ ${(androidScreen.screenText || "").slice(0, 1200)}
 User command: "${userMessage}"
 
 Plan minimal exact Android steps (1 to 4 steps max). Rules:
-- Prefer tap_text with the exact UI element text/label when visible, or tap_xy at the element's center (x, y) in ${androidScreen.width}x${androidScreen.height} coordinates.
+- Visible rows/cards in WhatsApp, YouTube, Instagram appear as [ListRow] "Name • details" @ (x, y).
+- To open a specific person's chat or item ("Rahul ki chat kholo", "Maan Panu video"), use tap_text with that person/title name OR tap_xy at the matching [ListRow] center (x, y).
+- For ordinal items ("1st chat kholo", "first video chalao", "pehli chat", "2nd video"), pick the 1st/2nd [ListRow] in top-to-bottom order and output tap_xy at its (x, y) (or tap_text="1st chat").
+- For typing & sending a message ("hello likh ke send karo"), emit type_text (value="hello") followed by tap_text (target="Send").
 - Use scroll (direction: "up"|"down"|"left"|"right"), back, home, recents, notifications, quick_settings, screenshot, lock, type_text (value="text"), flashlight, volume, ringer, dnd, brightness.
 - If the user is ONLY asking what is on the phone screen (e.g. "kya likha hai", "screen padho", "batao"), return steps=[] so conversational reply answers cleanly!
 - Keep reply ultra brief (${voiceGender === "female" ? "feminine Hinglish" : "masculine Hinglish"}).`;
@@ -2938,7 +2951,7 @@ async function resolveInteractiveWebCommand(params: {
     };
   }
 
-  const pcIntent = parsePcControlIntent(userMessage, voiceGender);
+  const pcIntent = parsePcControlIntent(userMessage, voiceGender, isAndroidClient);
   if (pcIntent) {
     if (isAndroidClient) {
       const mappedAndroid = mapPcIntentToAndroidIfPhone(pcIntent);
@@ -2966,6 +2979,21 @@ async function resolveInteractiveWebCommand(params: {
         targetName: pcIntent.targetName,
         pcControl: pcIntent.spec,
         silentExecution: pcIntent.silent,
+      },
+      nextWebSession: activeSession,
+    };
+  }
+
+  if (isAndroidClient && !androidScreen && wantsScreenAction(userMessage)) {
+    return {
+      handled: true,
+      reply: "Phone screen control ke liye ek baar Accessibility settings mein ULTRON ON kar dein, Boss!",
+      ttsText: "",
+      deviceAction: {
+        actionType: "android_control",
+        targetName: "Accessibility Permission",
+        androidControl: { kind: "tap_text", target: userMessage },
+        silentExecution: true,
       },
       nextWebSession: activeSession,
     };

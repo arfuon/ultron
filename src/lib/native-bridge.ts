@@ -1220,37 +1220,68 @@ export async function executeDeviceAction(
     return { executed: true, resolvedUrl };
   }
 
-  if (!isAndroidApkRuntime() && action.actionType === "open_app") {
-    const appLower = (action.appHint || action.targetName || "").toLowerCase().trim();
-    const isDesktopOnly = PC_DESKTOP_ONLY_APPS.has(appLower);
-    const isDesktopCapable =
-      isDesktopOnly ||
-      appLower === "whatsapp" ||
-      appLower === "spotify" ||
-      appLower === "discord" ||
-      appLower === "telegram";
-    if (isDesktopCapable) {
-      const pcStatus = await checkPcControlStatus();
-      if (pcStatus.available) {
-        const pcRes = await executePcDesktopAction({
-          kind: "open_app",
-          target: action.appHint || action.targetName,
-        });
-        if (pcRes.ok || isDesktopOnly) {
+  if (!isAndroidApkRuntime()) {
+    const pcStatus = await checkPcControlStatus();
+    if (action.actionType === "open_app") {
+      const appLower = (action.appHint || action.targetName || "").toLowerCase().trim();
+      const isDesktopOnly = PC_DESKTOP_ONLY_APPS.has(appLower);
+      const isDesktopCapable =
+        isDesktopOnly ||
+        appLower === "chrome" ||
+        appLower === "google chrome" ||
+        appLower === "edge" ||
+        appLower === "microsoft edge" ||
+        appLower === "brave" ||
+        appLower === "firefox" ||
+        appLower === "whatsapp" ||
+        appLower === "spotify" ||
+        appLower === "discord" ||
+        appLower === "telegram" ||
+        appLower === "youtube";
+      if (isDesktopCapable) {
+        if (pcStatus.available) {
+          const pcRes = await executePcDesktopAction({
+            kind: appLower === "youtube" ? "open_url" : "open_app",
+            target: appLower === "youtube" ? resolvedUrl : (action.appHint || action.targetName),
+          });
+          if (pcRes.ok || isDesktopOnly) {
+            return {
+              executed: pcRes.ok,
+              resolvedUrl,
+              pcMessage: pcRes.message,
+              needsPcAgent: pcRes.needsLocalAgent,
+            };
+          }
+        } else if (isDesktopOnly) {
           return {
-            executed: pcRes.ok,
+            executed: false,
             resolvedUrl,
-            pcMessage: pcRes.message,
-            needsPcAgent: pcRes.needsLocalAgent,
+            needsPcAgent: true,
+            pcMessage:
+              `"${action.targetName}" open karne ke liye ULTRON-Desktop.exe software chalayein, Boss!`,
           };
         }
-      } else if (isDesktopOnly) {
+      }
+    }
+
+    // Bypass async browser popup blockers for voice/AI open_url, play_music, and search_web when ULTRON Desktop Agent is live!
+    if (
+      pcStatus.available &&
+      pcStatus.mode === "local_agent" &&
+      (action.actionType === "open_url" ||
+        action.actionType === "play_music" ||
+        action.actionType === "search_web") &&
+      resolvedUrl
+    ) {
+      const pcRes = await executePcDesktopAction({
+        kind: "open_url",
+        target: resolvedUrl,
+        label: action.targetName || resolvedUrl,
+      });
+      if (pcRes.ok) {
         return {
-          executed: false,
+          executed: true,
           resolvedUrl,
-          needsPcAgent: true,
-          pcMessage:
-            `"${action.targetName}" open karne ke liye ULTRON-Desktop.exe software chalayein, Boss!`,
         };
       }
     }

@@ -166,6 +166,7 @@ export interface UiDesignSpec {
 
 export type PcActionKind =
   | "open_app"
+  | "open_url"
   | "close_app"
   | "open_folder"
   | "volume"

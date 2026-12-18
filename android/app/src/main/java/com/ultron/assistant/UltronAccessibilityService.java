@@ -27,15 +27,22 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Full on-screen UI control, gestures, text input, and screen vision for ULTRON on Android.
+ * Full on-screen UI control, gestures, container-row text extraction, text input,
+ * and screen vision for ULTRON on Android.
  */
 public class UltronAccessibilityService extends AccessibilityService {
     private static volatile UltronAccessibilityService instance;
     private static final ExecutorService SCREENSHOT_EXEC = Executors.newSingleThreadExecutor();
+    private static final Pattern ORDINAL_PATTERN = Pattern.compile(
+        "^(?:the\\s*)?(?:(1st|first|pehla|pehli|top)|(2nd|second|dusra|dusri|doosra|doosri)|(3rd|third|teesra|teesri)|(4th|fourth|chautha|chauthi))\\b",
+        Pattern.CASE_INSENSITIVE
+    );
 
     @Override
     protected void onServiceConnected() {
@@ -51,9 +58,7 @@ public class UltronAccessibilityService extends AccessibilityService {
     }
 
     @Override
-    public void onInterrupt() {
-        // Keep service alive while enabled
-    }
+    public void onInterrupt() {}
 
     @Override
     public boolean onUnbind(Intent intent) {
@@ -116,7 +121,7 @@ public class UltronAccessibilityService extends AccessibilityService {
         if (svc == null || x < 0f || y < 0f) return false;
         Path path = new Path();
         path.moveTo(x, y);
-        long duration = longPress ? 620L : 65L;
+        long duration = longPress ? 620L : 70L;
         GestureDescription.StrokeDescription stroke =
             new GestureDescription.StrokeDescription(path, 0L, duration);
         GestureDescription gesture = new GestureDescription.Builder().addStroke(stroke).build();
@@ -130,20 +135,17 @@ public class UltronAccessibilityService extends AccessibilityService {
         int w = Math.max(480, dm.widthPixels);
         int h = Math.max(800, dm.heightPixels);
         float cx = w * 0.5f;
-        float cy = h * 0.5f;
         String dir = direction != null ? direction.toLowerCase(Locale.ROOT).trim() : "down";
 
         float x1 = cx;
-        float y1 = cy;
+        float y1 = h * 0.5f;
         float x2 = cx;
-        float y2 = cy;
+        float y2 = h * 0.5f;
 
         if (dir.contains("down") || dir.contains("neeche") || dir.contains("niche")) {
-            // Finger swipes UP to scroll content DOWN
             y1 = h * 0.72f;
             y2 = h * 0.28f;
         } else if (dir.contains("up") || dir.contains("upar") || dir.contains("oopar")) {
-            // Finger swipes DOWN to scroll content UP
             y1 = h * 0.28f;
             y2 = h * 0.72f;
         } else if (dir.contains("left") || dir.contains("baay")) {
@@ -166,13 +168,130 @@ public class UltronAccessibilityService extends AccessibilityService {
         return svc.dispatchGesture(gesture, null, null);
     }
 
+    /**
+     * Collects readable child labels inside clickable ViewGroup rows (e.g., WhatsApp chats, YouTube cards).
+     */
+    private static String collectNodeCompositeLabel(AccessibilityNodeInfo rootNode) {
+        if (rootNode == null) return "";
+        CharSequence ownTxt = rootNode.getText();
+        CharSequence ownDesc = rootNode.getContentDescription();
+        String direct = (!TextUtils.isEmpty(ownTxt) ? ownTxt.toString().trim() : "")
+            + (!TextUtils.isEmpty(ownDesc) ? " " + ownDesc.toString().trim() : "");
+        direct = direct.trim();
+        if (!direct.isEmpty()) return direct;
+
+        List<String> parts = new ArrayList<>();
+        ArrayDeque<AccessibilityNodeInfo> q = new ArrayDeque<>();
+        int rootKids = Math.min(20, rootNode.getChildCount());
+        for (int i = 0; i < rootKids; i++) {
+            AccessibilityNodeInfo ch = rootNode.getChild(i);
+            if (ch != null) q.add(ch);
+        }
+        int seen = 0;
+        while (!q.isEmpty() && seen < 24 && parts.size() < 4) {
+            AccessibilityNodeInfo n = q.poll();
+            if (n == null) continue;
+            seen++;
+            if (n.isVisibleToUser()) {
+                CharSequence t = n.getText();
+                CharSequence d = n.getContentDescription();
+                String s = !TextUtils.isEmpty(t)
+                    ? t.toString().trim()
+                    : (!TextUtils.isEmpty(d) ? d.toString().trim() : "");
+                if (!s.isEmpty() && !parts.contains(s)) {
+                    parts.add(s.length() > 36 ? s.substring(0, 36) : s);
+                }
+            }
+            int kc = Math.min(12, n.getChildCount());
+            for (int j = 0; j < kc; j++) {
+                AccessibilityNodeInfo sub = n.getChild(j);
+                if (sub != null) q.add(sub);
+            }
+        }
+        return TextUtils.join(" • ", parts);
+    }
+
+    private static boolean clickNodeOrAncestorOrBounds(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        AccessibilityNodeInfo cur = node;
+        for (int hop = 0; hop < 5 && cur != null; hop++) {
+            if (cur.isClickable()) {
+                if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true;
+                }
+            }
+            cur = cur.getParent();
+        }
+        Rect rect = new Rect();
+        node.getBoundsInScreen(rect);
+        if (rect.width() > 4 && rect.height() > 4) {
+            return tapAt(rect.centerX(), rect.centerY(), false);
+        }
+        return false;
+    }
+
+    private static boolean tapNthContentRow(AccessibilityNodeInfo root, int oneBasedIndex) {
+        UltronAccessibilityService svc = instance;
+        if (svc == null || root == null || oneBasedIndex < 1) return false;
+        DisplayMetrics dm = svc.getResources().getDisplayMetrics();
+        int screenH = Math.max(800, dm.heightPixels);
+        int screenW = Math.max(480, dm.widthPixels);
+
+        List<AccessibilityNodeInfo> contentRows = new ArrayList<>();
+        ArrayDeque<AccessibilityNodeInfo> queue = new ArrayDeque<>();
+        queue.add(root);
+        int visited = 0;
+
+        while (!queue.isEmpty() && visited < 280) {
+            AccessibilityNodeInfo node = queue.poll();
+            if (node == null) continue;
+            visited++;
+
+            if (node.isVisibleToUser() && node.isClickable() && !node.isEditable()) {
+                Rect r = new Rect();
+                node.getBoundsInScreen(r);
+                // Content row/card heuristic: reasonably wide & positioned below top status/header bar (> 16% screen height)
+                boolean inBodyArea = r.top >= screenH * 0.14 && r.bottom <= screenH * 0.90;
+                boolean rowSized = r.width() >= screenW * 0.42 && r.height() >= 90;
+                if (inBodyArea && rowSized) {
+                    String lbl = collectNodeCompositeLabel(node);
+                    if (!lbl.isEmpty()) {
+                        contentRows.add(node);
+                    }
+                }
+            }
+
+            int count = Math.min(35, node.getChildCount());
+            for (int i = 0; i < count; i++) {
+                AccessibilityNodeInfo ch = node.getChild(i);
+                if (ch != null) queue.add(ch);
+            }
+        }
+
+        if (contentRows.size() >= oneBasedIndex) {
+            return clickNodeOrAncestorOrBounds(contentRows.get(oneBasedIndex - 1));
+        }
+        return false;
+    }
+
     public static boolean tapByText(String query) {
         UltronAccessibilityService svc = instance;
         if (svc == null || query == null || query.trim().isEmpty()) return false;
         AccessibilityNodeInfo root = svc.getRootInActiveWindow();
         if (root == null) return false;
 
-        String qLower = query.trim().toLowerCase(Locale.ROOT);
+        String trimmed = query.trim();
+        String qLower = trimmed.toLowerCase(Locale.ROOT);
+
+        // Handle ordinal requests like "1st chat", "first video", "pehli chat", "2nd row"
+        Matcher ordM = ORDINAL_PATTERN.matcher(qLower);
+        if (ordM.find()) {
+            int idx = ordM.group(1) != null ? 1 : ordM.group(2) != null ? 2 : ordM.group(3) != null ? 3 : 4;
+            if (tapNthContentRow(root, idx)) {
+                return true;
+            }
+        }
+
         AccessibilityNodeInfo exactNode = null;
         AccessibilityNodeInfo partialNode = null;
 
@@ -180,7 +299,7 @@ public class UltronAccessibilityService extends AccessibilityService {
         queue.add(root);
         int visited = 0;
 
-        while (!queue.isEmpty() && visited < 260) {
+        while (!queue.isEmpty() && visited < 300) {
             AccessibilityNodeInfo node = queue.poll();
             if (node == null) continue;
             visited++;
@@ -192,6 +311,10 @@ public class UltronAccessibilityService extends AccessibilityService {
                     + " "
                     + (!TextUtils.isEmpty(desc) ? desc.toString() : "");
                 String cleanLower = combined.trim().toLowerCase(Locale.ROOT);
+
+                if (cleanLower.isEmpty() && node.isClickable()) {
+                    cleanLower = collectNodeCompositeLabel(node).toLowerCase(Locale.ROOT);
+                }
 
                 if (!cleanLower.isEmpty()) {
                     if ((txt != null && txt.toString().trim().equalsIgnoreCase(qLower))
@@ -213,25 +336,7 @@ public class UltronAccessibilityService extends AccessibilityService {
         }
 
         AccessibilityNodeInfo chosen = exactNode != null ? exactNode : partialNode;
-        if (chosen == null) return false;
-
-        // Walk up to nearest clickable parent if node itself isn't clickable
-        AccessibilityNodeInfo clickTarget = chosen;
-        for (int hop = 0; hop < 4 && clickTarget != null; hop++) {
-            if (clickTarget.isClickable()) {
-                if (clickTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    return true;
-                }
-            }
-            clickTarget = clickTarget.getParent();
-        }
-
-        Rect rect = new Rect();
-        chosen.getBoundsInScreen(rect);
-        if (rect.width() > 0 && rect.height() > 0) {
-            return tapAt(rect.centerX(), rect.centerY(), false);
-        }
-        return false;
+        return clickNodeOrAncestorOrBounds(chosen);
     }
 
     public static boolean typeTextIntoFocusedOrFirstInput(String text) {
@@ -245,7 +350,7 @@ public class UltronAccessibilityService extends AccessibilityService {
             ArrayDeque<AccessibilityNodeInfo> queue = new ArrayDeque<>();
             queue.add(root);
             int visited = 0;
-            while (!queue.isEmpty() && visited < 220) {
+            while (!queue.isEmpty() && visited < 240) {
                 AccessibilityNodeInfo node = queue.poll();
                 if (node == null) continue;
                 visited++;
@@ -263,6 +368,7 @@ public class UltronAccessibilityService extends AccessibilityService {
 
         if (target == null) return false;
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+        target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
         Bundle args = new Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
         return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
@@ -326,10 +432,6 @@ public class UltronAccessibilityService extends AccessibilityService {
         return out[0];
     }
 
-    /**
-     * Captures live UI elements + active window + optional JPEG screenshot for AI screen awareness.
-     * Call from a background thread (captureCompressedScreenJpegBase64 blocks up to 1.1s on R+).
-     */
     public static JSONObject captureScreenSnapshot(boolean includeImage) {
         UltronAccessibilityService svc = instance;
         if (svc == null) return null;
@@ -352,7 +454,7 @@ public class UltronAccessibilityService extends AccessibilityService {
                 queue.add(root);
                 int visited = 0;
 
-                while (!queue.isEmpty() && visited < 220 && uiElements.length() < 42) {
+                while (!queue.isEmpty() && visited < 280 && uiElements.length() < 48) {
                     AccessibilityNodeInfo node = queue.poll();
                     if (node == null) continue;
                     visited++;
@@ -360,36 +462,43 @@ public class UltronAccessibilityService extends AccessibilityService {
                     if (node.isVisibleToUser()) {
                         CharSequence txt = node.getText();
                         CharSequence desc = node.getContentDescription();
-                        String label = !TextUtils.isEmpty(txt)
+                        String directLabel = !TextUtils.isEmpty(txt)
                             ? txt.toString().trim()
                             : (!TextUtils.isEmpty(desc) ? desc.toString().trim() : "");
 
-                        if (!label.isEmpty() && textLines.size() < 36) {
-                            String clipped = label.length() > 90 ? label.substring(0, 90) : label;
+                        if (!directLabel.isEmpty() && textLines.size() < 42) {
+                            String clipped = directLabel.length() > 90 ? directLabel.substring(0, 90) : directLabel;
                             if (!textLines.contains(clipped)) textLines.add(clipped);
                         }
 
-                        boolean interactive = node.isClickable() || node.isEditable() || node.isScrollable();
-                        if (interactive && (!label.isEmpty() || node.isEditable())) {
-                            Rect r = new Rect();
-                            node.getBoundsInScreen(r);
-                            if (r.width() >= 16 && r.height() >= 16) {
-                                JSONObject el = new JSONObject();
-                                String role = node.isEditable()
-                                    ? "Input"
-                                    : (node.isScrollable() ? "Scroll" : "Button");
-                                el.put("name", !label.isEmpty() ? (label.length() > 60 ? label.substring(0, 60) : label) : role);
-                                el.put("role", role);
-                                el.put("x", r.centerX());
-                                el.put("y", r.centerY());
-                                el.put("w", r.width());
-                                el.put("h", r.height());
-                                uiElements.put(el);
+                        boolean interactive = node.isClickable() || node.isEditable();
+                        if (interactive) {
+                            String effectiveLabel = !directLabel.isEmpty()
+                                ? directLabel
+                                : collectNodeCompositeLabel(node);
+                            if (!effectiveLabel.isEmpty() || node.isEditable()) {
+                                Rect r = new Rect();
+                                node.getBoundsInScreen(r);
+                                if (r.width() >= 20 && r.height() >= 20) {
+                                    JSONObject el = new JSONObject();
+                                    String role = node.isEditable()
+                                        ? "Input"
+                                        : (r.width() >= w * 0.42 && r.height() >= 90 ? "ListRow" : "Button");
+                                    el.put("name", !effectiveLabel.isEmpty()
+                                        ? (effectiveLabel.length() > 75 ? effectiveLabel.substring(0, 75) : effectiveLabel)
+                                        : role);
+                                    el.put("role", role);
+                                    el.put("x", r.centerX());
+                                    el.put("y", r.centerY());
+                                    el.put("w", r.width());
+                                    el.put("h", r.height());
+                                    uiElements.put(el);
+                                }
                             }
                         }
                     }
 
-                    int count = Math.min(30, node.getChildCount());
+                    int count = Math.min(35, node.getChildCount());
                     for (int i = 0; i < count; i++) {
                         AccessibilityNodeInfo ch = node.getChild(i);
                         if (ch != null) queue.add(ch);

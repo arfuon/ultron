@@ -3050,7 +3050,16 @@ public class BackgroundListenService extends Service {
                         || lowerScreenCheck.contains("click")
                         || lowerScreenCheck.contains("tap")
                         || lowerScreenCheck.contains("type")
+                        || lowerScreenCheck.contains("likh")
                         || lowerScreenCheck.contains("send")
+                        || lowerScreenCheck.contains("bhej")
+                        || lowerScreenCheck.contains("chat")
+                        || lowerScreenCheck.contains("1st")
+                        || lowerScreenCheck.contains("first")
+                        || lowerScreenCheck.contains("2nd")
+                        || lowerScreenCheck.contains("second")
+                        || lowerScreenCheck.contains("pehli")
+                        || lowerScreenCheck.contains("video")
                         || lowerScreenCheck.contains("kya likha")
                         || lowerScreenCheck.contains("kya khula");
                     JSONObject androidSnap = UltronAccessibilityService.captureScreenSnapshot(includeImg);

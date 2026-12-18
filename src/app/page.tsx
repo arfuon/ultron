@@ -1165,7 +1165,7 @@ export default function UltronHomePage() {
           : null;
         const wantsAndroidScreenLook =
           androidRuntime &&
-          /\b(screen|dekh|padh|read|click|dabao|tap|type|send|kya\s*likha|kya\s*khula|scroll|button)\b/i.test(
+          /\b(screen|dekh|padh|read|click|dabao|daba|tap|type|likh|likho|send|bhej|bhejo|chat|message|msg|1st|first|2nd|second|3rd|third|pehli|pehla|dusri|dusra|video|reel|comment|like|subscribe|kya\s*likha|kya\s*khula|scroll|swipe|button)\b/i.test(
             clean
           );
         const androidScreenSnapshot = wantsAndroidScreenLook

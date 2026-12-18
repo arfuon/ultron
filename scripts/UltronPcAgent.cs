@@ -5,14 +5,11 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
-using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Speech.Recognition;
-using System.Speech.Synthesis;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -214,6 +211,7 @@ namespace UltronPcAgent
             for (int i = mods.Count - 1; i >= 0; i--)
             {
                 keybd_event(mods[i], 0, 2, UIntPtr.Zero);
+                Thread.Sleep(15);
             }
         }
 
@@ -351,7 +349,7 @@ namespace UltronPcAgent
                 _phase += 0.24;
                 if (_closingPill)
                 {
-                    _slideProgress = Math.Max(0.0, _slideProgress - 0.16);
+                    _slideProgress = Math.Max(0.0, _slideProgress - 0.18);
                     if (_slideProgress <= 0.01)
                     {
                         _closingPill = false;
@@ -364,7 +362,7 @@ namespace UltronPcAgent
                 }
                 else if (_slideProgress < 1.0)
                 {
-                    _slideProgress = Math.Min(1.0, _slideProgress + 0.16);
+                    _slideProgress = Math.Min(1.0, _slideProgress + 0.18);
                 }
                 Invalidate();
             };
@@ -425,86 +423,102 @@ namespace UltronPcAgent
         public static void ShowActionPill(string text, int durationMs = 2400)
         {
             if (_instance == null || string.IsNullOrEmpty(text)) return;
-            _instance.BeginInvoke((MethodInvoker)delegate
+            try
             {
-                bool wasVisible = _instance.Visible && !_instance._closingPill;
-                _instance._pillText = text;
-                _instance._closingPill = false;
-                _instance._isVoiceActive = text.IndexOf("Listening", StringComparison.OrdinalIgnoreCase) >= 0
-                    || text.IndexOf("Speaking", StringComparison.OrdinalIgnoreCase) >= 0
-                    || text.IndexOf("Thinking", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (!wasVisible) _instance._slideProgress = 0.08;
-                _instance.Bounds = Screen.PrimaryScreen.Bounds;
-                _instance.Visible = true;
-                _instance._animTimer.Start();
-                _instance.Invalidate();
-                _instance._hideTimer.Stop();
-                _instance._hideTimer.Interval = durationMs;
-                _instance._hideTimer.Start();
-            });
+                _instance.BeginInvoke((MethodInvoker)delegate
+                {
+                    bool wasVisible = _instance.Visible && !_instance._closingPill;
+                    _instance._pillText = text;
+                    _instance._closingPill = false;
+                    _instance._isVoiceActive = text.IndexOf("Listening", StringComparison.OrdinalIgnoreCase) >= 0
+                        || text.IndexOf("Speaking", StringComparison.OrdinalIgnoreCase) >= 0
+                        || text.IndexOf("Thinking", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!wasVisible) _instance._slideProgress = 0.08;
+                    _instance.Bounds = Screen.PrimaryScreen.Bounds;
+                    _instance.Visible = true;
+                    _instance._animTimer.Start();
+                    _instance.Invalidate();
+                    _instance._hideTimer.Stop();
+                    _instance._hideTimer.Interval = durationMs;
+                    _instance._hideTimer.Start();
+                });
+            }
+            catch { }
         }
 
         public static void HideActionPill()
         {
             if (_instance == null) return;
-            _instance.BeginInvoke((MethodInvoker)delegate
+            try
             {
-                if (_instance.Visible && !string.IsNullOrEmpty(_instance._pillText))
+                _instance.BeginInvoke((MethodInvoker)delegate
                 {
-                    _instance._hideTimer.Stop();
-                    _instance._closingPill = true;
-                    _instance._animTimer.Start();
-                }
-            });
+                    if (_instance.Visible && !string.IsNullOrEmpty(_instance._pillText))
+                    {
+                        _instance._hideTimer.Stop();
+                        _instance._closingPill = true;
+                        _instance._animTimer.Start();
+                    }
+                });
+            }
+            catch { }
         }
 
         public static void FlashClickRing(int x, int y, string pillLabel = "")
         {
             if (_instance == null) return;
-            _instance.BeginInvoke((MethodInvoker)delegate
+            try
             {
-                _instance._hasTarget = true;
-                _instance._isRing = true;
-                _instance._targetRect = new Rectangle(x - 30, y - 30, 60, 60);
-                _instance._label = "ULTRON";
-                _instance._closingPill = false;
-                if (!string.IsNullOrEmpty(pillLabel))
+                _instance.BeginInvoke((MethodInvoker)delegate
                 {
-                    _instance._pillText = pillLabel;
-                    _instance._isVoiceActive = false;
-                    if (!_instance.Visible) _instance._slideProgress = 0.1;
-                }
-                _instance.Bounds = Screen.PrimaryScreen.Bounds;
-                _instance.Visible = true;
-                _instance._animTimer.Start();
-                _instance.Invalidate();
-                _instance._hideTimer.Stop();
-                _instance._hideTimer.Interval = 950;
-                _instance._hideTimer.Start();
-            });
+                    _instance._hasTarget = true;
+                    _instance._isRing = true;
+                    _instance._targetRect = new Rectangle(x - 30, y - 30, 60, 60);
+                    _instance._label = "ULTRON";
+                    _instance._closingPill = false;
+                    if (!string.IsNullOrEmpty(pillLabel))
+                    {
+                        _instance._pillText = pillLabel;
+                        _instance._isVoiceActive = false;
+                        if (!_instance.Visible) _instance._slideProgress = 0.1;
+                    }
+                    _instance.Bounds = Screen.PrimaryScreen.Bounds;
+                    _instance.Visible = true;
+                    _instance._animTimer.Start();
+                    _instance.Invalidate();
+                    _instance._hideTimer.Stop();
+                    _instance._hideTimer.Interval = 950;
+                    _instance._hideTimer.Start();
+                });
+            }
+            catch { }
         }
 
         public static void ShowHighlightBox(int x, int y, int w, int h, string label)
         {
             if (_instance == null) return;
-            _instance.BeginInvoke((MethodInvoker)delegate
+            try
             {
-                _instance._hasTarget = true;
-                _instance._isRing = false;
-                _instance._targetRect = new Rectangle(x, y, Math.Max(40, w), Math.Max(28, h));
-                _instance._label = string.IsNullOrEmpty(label) ? "Look Here (ULTRON)" : label;
-                _instance._pillText = "ULTRON • " + _instance._label;
-                _instance._closingPill = false;
-                _instance._isVoiceActive = false;
-                if (!_instance.Visible) _instance._slideProgress = 0.1;
-                _instance.Bounds = Screen.PrimaryScreen.Bounds;
-                _instance.Visible = true;
-                _instance._animTimer.Start();
-                _instance.Invalidate();
-                _instance._hideTimer.Stop();
-                _instance._hideTimer.Interval = 3600;
-                _instance._hideTimer.Start();
-            });
+                _instance.BeginInvoke((MethodInvoker)delegate
+                {
+                    _instance._hasTarget = true;
+                    _instance._isRing = false;
+                    _instance._targetRect = new Rectangle(x, y, Math.Max(40, w), Math.Max(28, h));
+                    _instance._label = string.IsNullOrEmpty(label) ? "Look Here (ULTRON)" : label;
+                    _instance._pillText = "ULTRON • " + _instance._label;
+                    _instance._closingPill = false;
+                    _instance._isVoiceActive = false;
+                    if (!_instance.Visible) _instance._slideProgress = 0.1;
+                    _instance.Bounds = Screen.PrimaryScreen.Bounds;
+                    _instance.Visible = true;
+                    _instance._animTimer.Start();
+                    _instance.Invalidate();
+                    _instance._hideTimer.Stop();
+                    _instance._hideTimer.Interval = 3600;
+                    _instance._hideTimer.Start();
+                });
+            }
+            catch { }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -521,7 +535,7 @@ namespace UltronPcAgent
                 using (Font pf = new Font("Segoe UI Semibold", 10.5f, FontStyle.Bold))
                 {
                     SizeF psz = e.Graphics.MeasureString(_pillText, pf);
-                    int pw = Math.Max(210, (int)Math.Ceiling(psz.Width) + 76);
+                    int pw = Math.Max(220, (int)Math.Ceiling(psz.Width) + 78);
                     int ph = 42;
                     int px = (Width - pw) / 2;
                     int py = (int)Math.Round(-ph - 12 + (18 + ph + 12) * ease);
@@ -551,7 +565,6 @@ namespace UltronPcAgent
                         e.Graphics.FillPath(bgBrush, pillPath);
                         e.Graphics.DrawPath(borderPen, pillPath);
 
-                        // Animated glowing core orb + pulsing outer halo
                         double pulse = 0.5 + 0.5 * Math.Sin(_phase * 1.4);
                         int dotX = px + 18;
                         int dotY = py + ph / 2;
@@ -563,7 +576,6 @@ namespace UltronPcAgent
                             e.Graphics.FillEllipse(coreBrush, dotX - 5, dotY - 5, 10, 10);
                         }
 
-                        // Animated voice/activity equalizer bars on the right side
                         for (int b = 0; b < 4; b++)
                         {
                             double wave = 0.5 + 0.5 * Math.Sin(_phase * 2.1 + b * 1.15);
@@ -625,21 +637,17 @@ namespace UltronPcAgent
         }
     }
 
-    internal sealed class DesktopCompanionForm : Form
+    /**
+     * Pure background Windows voice + neural TTS + AI agent (zero 90s WinForms UI, mirrors Android BackgroundListenService).
+     */
+    internal sealed class UltronBackgroundEngine : Form
     {
-        public static DesktopCompanionForm Instance;
+        public static UltronBackgroundEngine Instance;
 
         private readonly string _backendBaseUrl;
-        private readonly string _exeInstallPath;
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
-        private RichTextBox _chatLog;
-        private TextBox _inputBox;
-        private Button _micBtn;
-        private Button _pinBtn;
-        private Button _ttsBtn;
-        private Button _bootBtn;
-        private Label _statusLbl;
-        private bool _pinnedOnTop = false;
+        private readonly List<Dictionary<string, string>> _bgHistory = new List<Dictionary<string, string>>();
+        private string _prevInteractionId = null;
         private bool _voiceRepliesOn = true;
         private bool _wakeListeningOn = false;
         private bool _awaitingCommandAfterWake = false;
@@ -654,10 +662,7 @@ namespace UltronPcAgent
         private IntPtr _waveInHandle = IntPtr.Zero;
         private Thread _waveThread = null;
         private volatile bool _waveLoopRunning = false;
-        private SpeechSynthesizer _tts;
         private System.Windows.Forms.Timer _followUpResetTimer;
-        private Point _dragStart;
-        private bool _dragging = false;
 
         public bool VoiceRepliesEnabled
         {
@@ -666,15 +671,6 @@ namespace UltronPcAgent
             {
                 _voiceRepliesOn = value;
                 if (!_voiceRepliesOn) StopActiveSpeech();
-                if (!IsDisposed && _ttsBtn != null)
-                {
-                    BeginInvoke((MethodInvoker)delegate
-                    {
-                        _ttsBtn.Text = _voiceRepliesOn ? "Voice: ON" : "Voice: OFF";
-                        _ttsBtn.ForeColor = _voiceRepliesOn ? Color.FromArgb(255, 110, 125) : Color.Silver;
-                        _ttsBtn.FlatAppearance.BorderColor = _voiceRepliesOn ? Color.FromArgb(255, 62, 88) : Color.FromArgb(63, 63, 70);
-                    });
-                }
             }
         }
 
@@ -683,314 +679,99 @@ namespace UltronPcAgent
             get { return _wakeListeningOn; }
         }
 
+        public UltronBackgroundEngine(string backendBaseUrl)
+        {
+            Instance = this;
+            _backendBaseUrl = backendBaseUrl;
+            _json.MaxJsonLength = 10485760;
+
+            ShowInTaskbar = false;
+            FormBorderStyle = FormBorderStyle.None;
+            WindowState = FormWindowState.Minimized;
+            Size = new Size(0, 0);
+            IntPtr forceHandle = Handle;
+
+            _followUpResetTimer = new System.Windows.Forms.Timer();
+            _followUpResetTimer.Interval = 9000;
+            _followUpResetTimer.Tick += delegate
+            {
+                _followUpResetTimer.Stop();
+                _awaitingCommandAfterWake = false;
+            };
+        }
+
         public void SetWakeListening(bool enable)
         {
             if (IsDisposed) return;
             BeginInvoke((MethodInvoker)delegate
             {
-                if (enable && !_wakeListeningOn) StartWakeListenerInternal();
+                if (enable && !_wakeListeningOn) StartWakeListenerAuto();
                 else if (!enable && _wakeListeningOn) StopWakeListener();
             });
         }
 
-        public DesktopCompanionForm(string backendBaseUrl, string exeInstallPath)
-        {
-            Instance = this;
-            _backendBaseUrl = backendBaseUrl;
-            _exeInstallPath = exeInstallPath;
-            _json.MaxJsonLength = 10485760;
-
-            Text = "ULTRON Desktop AI";
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            Width = 450;
-            Height = 700;
-            BackColor = Color.FromArgb(7, 10, 18);
-            ShowInTaskbar = true;
-
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            Left = Math.Max(wa.Left + 10, wa.Right - Width - 18);
-            Top = wa.Top + 18;
-
-            Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (Pen borderPen = new Pen(Color.FromArgb(0, 229, 255), 2f))
-                {
-                    e.Graphics.DrawRectangle(borderPen, 1, 1, Width - 3, Height - 3);
-                }
-            };
-
-            _followUpResetTimer = new System.Windows.Forms.Timer();
-            _followUpResetTimer.Interval = 7500;
-            _followUpResetTimer.Tick += delegate
-            {
-                _followUpResetTimer.Stop();
-                _awaitingCommandAfterWake = false;
-                if (_wakeListeningOn)
-                {
-                    SetStatus("Listening for 'Hey " + _wakeWord + "' anywhere on Desktop...");
-                }
-            };
-
-            BuildUi();
-            AppendLine("ULTRON", "ULTRON Desktop Ready! Say 'Hey " + _wakeWord + "' right on your Windows Home Screen (no browser needed). Try: 'Hey Ultron open this pc' or 'Hey Ultron downloads kholo'.", Color.FromArgb(0, 229, 255));
-        }
-
-        private void BuildUi()
-        {
-            Panel header = new Panel();
-            header.BackColor = Color.FromArgb(11, 16, 28);
-            header.Location = new Point(2, 2);
-            header.Size = new Size(Width - 4, 42);
-            header.MouseDown += delegate(object s, MouseEventArgs e)
-            {
-                if (e.Button == MouseButtons.Left) { _dragging = true; _dragStart = e.Location; }
-            };
-            header.MouseMove += delegate(object s, MouseEventArgs e)
-            {
-                if (_dragging) { Location = new Point(Left + e.X - _dragStart.X, Top + e.Y - _dragStart.Y); }
-            };
-            header.MouseUp += delegate { _dragging = false; };
-            Controls.Add(header);
-
-            Label title = new Label();
-            title.Text = "ULTRON DESKTOP  //  HOME-SCREEN VOICE";
-            title.ForeColor = Color.FromArgb(0, 229, 255);
-            title.Font = new Font("Consolas", 9.5f, FontStyle.Bold);
-            title.Location = new Point(12, 12);
-            title.AutoSize = true;
-            header.Controls.Add(title);
-
-            Button hideBtn = MakeHeaderBtn("X", Width - 36, delegate { Hide(); });
-            Button minBtn = MakeHeaderBtn("_", Width - 66, delegate { WindowState = FormWindowState.Minimized; });
-            header.Controls.Add(hideBtn);
-            header.Controls.Add(minBtn);
-
-            FlowLayoutPanel modeBar = new FlowLayoutPanel();
-            modeBar.Location = new Point(10, 48);
-            modeBar.Size = new Size(Width - 20, 32);
-            modeBar.BackColor = Color.Transparent;
-            Controls.Add(modeBar);
-
-            _pinBtn = MakePillBtn("Pin: OFF", Color.FromArgb(63, 63, 70), Color.Silver);
-            _pinBtn.Click += delegate
-            {
-                _pinnedOnTop = !_pinnedOnTop;
-                TopMost = _pinnedOnTop;
-                _pinBtn.Text = _pinnedOnTop ? "Pin: ON" : "Pin: OFF";
-                _pinBtn.ForeColor = _pinnedOnTop ? Color.FromArgb(0, 229, 255) : Color.Silver;
-            };
-            modeBar.Controls.Add(_pinBtn);
-
-            _ttsBtn = MakePillBtn("Voice: ON", Color.FromArgb(255, 62, 88), Color.FromArgb(255, 110, 125));
-            _ttsBtn.Click += delegate
-            {
-                VoiceRepliesEnabled = !_voiceRepliesOn;
-            };
-            modeBar.Controls.Add(_ttsBtn);
-
-            bool bootOn = Program.IsStartupEnabled();
-            _bootBtn = MakePillBtn(bootOn ? "Boot Start: ON" : "Boot Start: OFF",
-                bootOn ? Color.FromArgb(16, 185, 129) : Color.FromArgb(63, 63, 70),
-                bootOn ? Color.FromArgb(110, 231, 183) : Color.Silver);
-            _bootBtn.Click += delegate
-            {
-                bool next = !Program.IsStartupEnabled();
-                Program.SetStartupEnabled(next, _exeInstallPath);
-                bool now = Program.IsStartupEnabled();
-                _bootBtn.Text = now ? "Boot Start: ON" : "Boot Start: OFF";
-                _bootBtn.ForeColor = now ? Color.FromArgb(110, 231, 183) : Color.Silver;
-                _bootBtn.FlatAppearance.BorderColor = now ? Color.FromArgb(16, 185, 129) : Color.FromArgb(63, 63, 70);
-                OverlayHudForm.ShowActionPill(now ? "ULTRON • Auto-Start on Boot Enabled" : "ULTRON • Auto-Start Disabled");
-            };
-            modeBar.Controls.Add(_bootBtn);
-
-            Button webBtn = MakePillBtn("Web App", Color.FromArgb(0, 229, 255), Color.FromArgb(165, 243, 252));
-            webBtn.Click += delegate { Program.LaunchDesktopAppWindow(_backendBaseUrl, false); };
-            modeBar.Controls.Add(webBtn);
-
-            FlowLayoutPanel quickPills = new FlowLayoutPanel();
-            quickPills.Location = new Point(10, 84);
-            quickPills.Size = new Size(Width - 20, 62);
-            quickPills.BackColor = Color.FromArgb(10, 14, 24);
-            Controls.Add(quickPills);
-
-            AddQuickPill(quickPills, "This PC", delegate { RunLocalOrAi("open this pc"); });
-            AddQuickPill(quickPills, "Downloads", delegate { RunLocalOrAi("open downloads folder"); });
-            AddQuickPill(quickPills, "Screen Dekh", delegate { RunLocalOrAi("meri screen dekh ke batao kya khula hai"); });
-            AddQuickPill(quickPills, "Screenshot", delegate { RunLocalOrAi("screenshot lo"); });
-            AddQuickPill(quickPills, "VS Code", delegate { RunLocalOrAi("open vscode"); });
-            AddQuickPill(quickPills, "PC Stats", delegate { RunLocalOrAi("pc cpu ram battery stats batao"); });
-            AddQuickPill(quickPills, "Vol -", delegate { RunLocalOrAi("volume down"); });
-            AddQuickPill(quickPills, "Vol +", delegate { RunLocalOrAi("volume up"); });
-            AddQuickPill(quickPills, "Mute", delegate { RunLocalOrAi("mute karo"); });
-            AddQuickPill(quickPills, "Min All", delegate { RunLocalOrAi("minimize all"); });
-
-            _chatLog = new RichTextBox();
-            _chatLog.Location = new Point(12, 154);
-            _chatLog.Size = new Size(Width - 24, Height - 252);
-            _chatLog.BackColor = Color.FromArgb(10, 14, 23);
-            _chatLog.ForeColor = Color.WhiteSmoke;
-            _chatLog.BorderStyle = BorderStyle.FixedSingle;
-            _chatLog.ReadOnly = true;
-            _chatLog.Font = new Font("Segoe UI", 9.5f);
-            Controls.Add(_chatLog);
-
-            _statusLbl = new Label();
-            _statusLbl.Text = "Starting Home-Screen Wake Listener ('Hey Ultron')...";
-            _statusLbl.ForeColor = Color.FromArgb(110, 231, 183);
-            _statusLbl.Font = new Font("Consolas", 8f);
-            _statusLbl.Location = new Point(12, Height - 92);
-            _statusLbl.Size = new Size(Width - 24, 16);
-            Controls.Add(_statusLbl);
-
-            _inputBox = new TextBox();
-            _inputBox.Location = new Point(12, Height - 70);
-            _inputBox.Size = new Size(Width - 172, 30);
-            _inputBox.BackColor = Color.FromArgb(14, 20, 34);
-            _inputBox.ForeColor = Color.White;
-            _inputBox.BorderStyle = BorderStyle.FixedSingle;
-            _inputBox.Font = new Font("Segoe UI", 10f);
-            _inputBox.KeyDown += delegate(object s, KeyEventArgs e)
-            {
-                if (e.KeyCode == Keys.Enter)
-                {
-                    e.SuppressKeyPress = true;
-                    string txt = (_inputBox.Text ?? "").Trim();
-                    if (!string.IsNullOrEmpty(txt))
-                    {
-                        _inputBox.Text = "";
-                        RunLocalOrAi(txt);
-                    }
-                }
-            };
-            Controls.Add(_inputBox);
-
-            _micBtn = new Button();
-            _micBtn.Text = "Wake: OFF";
-            _micBtn.FlatStyle = FlatStyle.Flat;
-            _micBtn.FlatAppearance.BorderColor = Color.FromArgb(0, 229, 255);
-            _micBtn.BackColor = Color.FromArgb(12, 26, 40);
-            _micBtn.ForeColor = Color.FromArgb(165, 243, 252);
-            _micBtn.Font = new Font("Consolas", 8f, FontStyle.Bold);
-            _micBtn.Location = new Point(Width - 154, Height - 70);
-            _micBtn.Size = new Size(82, 28);
-            _micBtn.Click += delegate { ToggleWakeListener(); };
-            Controls.Add(_micBtn);
-
-            Button sendBtn = new Button();
-            sendBtn.Text = "Run";
-            sendBtn.FlatStyle = FlatStyle.Flat;
-            sendBtn.FlatAppearance.BorderColor = Color.FromArgb(0, 229, 255);
-            sendBtn.BackColor = Color.FromArgb(12, 34, 48);
-            sendBtn.ForeColor = Color.FromArgb(165, 243, 252);
-            sendBtn.Font = new Font("Consolas", 8.5f, FontStyle.Bold);
-            sendBtn.Location = new Point(Width - 66, Height - 70);
-            sendBtn.Size = new Size(54, 28);
-            sendBtn.Click += delegate
-            {
-                string txt = (_inputBox.Text ?? "").Trim();
-                if (!string.IsNullOrEmpty(txt))
-                {
-                    _inputBox.Text = "";
-                    RunLocalOrAi(txt);
-                }
-            };
-            Controls.Add(sendBtn);
-
-            Label hint = new Label();
-            hint.Text = "Say 'Hey Ultron' even when minimized/closed to tray!  |  Ctrl+Alt+U toggles HUD";
-            hint.ForeColor = Color.Gray;
-            hint.Font = new Font("Consolas", 7.5f);
-            hint.Location = new Point(12, Height - 34);
-            hint.Size = new Size(Width - 24, 24);
-            Controls.Add(hint);
-        }
-
-        private Button MakeHeaderBtn(string text, int x, Action onClick)
-        {
-            Button b = new Button();
-            b.Text = text;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 0;
-            b.ForeColor = Color.Silver;
-            b.Font = new Font("Consolas", 9f, FontStyle.Bold);
-            b.Location = new Point(x, 8);
-            b.Size = new Size(28, 26);
-            b.Click += delegate { onClick(); };
-            return b;
-        }
-
-        private Button MakePillBtn(string text, Color border, Color fg)
-        {
-            Button b = new Button();
-            b.Text = text;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = border;
-            b.BackColor = Color.FromArgb(14, 20, 34);
-            b.ForeColor = fg;
-            b.Font = new Font("Consolas", 8f);
-            b.AutoSize = true;
-            b.Padding = new Padding(4, 1, 4, 1);
-            b.Margin = new Padding(0, 2, 5, 2);
-            return b;
-        }
-
-        private void AddQuickPill(FlowLayoutPanel panel, string label, Action onClick)
-        {
-            Button b = MakePillBtn(label, Color.FromArgb(0, 180, 220), Color.FromArgb(207, 250, 254));
-            b.Click += delegate { onClick(); };
-            panel.Controls.Add(b);
-        }
-
-        public void YieldForegroundTemporarily()
-        {
-            if (IsDisposed) return;
-            try
-            {
-                if (_pinnedOnTop)
-                {
-                    BeginInvoke((MethodInvoker)delegate { TopMost = false; });
-                }
-            }
-            catch { }
-        }
-
-        private void AppendLine(string speaker, string text, Color color)
-        {
-            if (IsDisposed) return;
-            if (InvokeRequired)
-            {
-                BeginInvoke((MethodInvoker)delegate { AppendLine(speaker, text, color); });
-                return;
-            }
-            _chatLog.SelectionStart = _chatLog.TextLength;
-            _chatLog.SelectionColor = color;
-            _chatLog.SelectionFont = new Font("Consolas", 8.5f, FontStyle.Bold);
-            _chatLog.AppendText("[" + speaker + "] ");
-            _chatLog.SelectionColor = Color.Gainsboro;
-            _chatLog.SelectionFont = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-            _chatLog.AppendText(text + "\n\n");
-            _chatLog.ScrollToCaret();
-        }
-
-        private void SetStatus(string txt)
-        {
-            if (IsDisposed) return;
-            if (InvokeRequired) { BeginInvoke((MethodInvoker)delegate { SetStatus(txt); }); return; }
-            _statusLbl.Text = txt;
-        }
-
         public void StartWakeListenerAuto()
         {
-            if (_wakeListeningOn) return;
-            StartWakeListenerInternal();
+            if (_waveLoopRunning) return;
+            try
+            {
+                if (NativeWin32.waveInGetNumDevs() == 0)
+                {
+                    _wakeListeningOn = false;
+                    OverlayHudForm.ShowActionPill("ULTRON • No Microphone Found", 3500);
+                    return;
+                }
+
+                NativeWin32.WAVEFORMATEX fmt = new NativeWin32.WAVEFORMATEX();
+                fmt.wFormatTag = 1;
+                fmt.nChannels = 1;
+                fmt.nSamplesPerSec = 16000;
+                fmt.wBitsPerSample = 16;
+                fmt.nBlockAlign = 2;
+                fmt.nAvgBytesPerSec = 32000;
+                fmt.cbSize = 0;
+
+                IntPtr hWave;
+                int openRes = NativeWin32.waveInOpen(out hWave, 0xFFFFFFFF, ref fmt, IntPtr.Zero, IntPtr.Zero, 0);
+                if (openRes != 0 || hWave == IntPtr.Zero)
+                {
+                    _wakeListeningOn = false;
+                    OverlayHudForm.ShowActionPill("ULTRON • Check Windows Mic Permission", 3800);
+                    return;
+                }
+
+                _waveInHandle = hWave;
+                _waveLoopRunning = true;
+                _wakeListeningOn = true;
+
+                _waveThread = new Thread(delegate() { RunWaveInCaptureLoop(hWave); });
+                _waveThread.IsBackground = true;
+                _waveThread.Start();
+            }
+            catch { _wakeListeningOn = false; }
         }
 
-        private void ToggleWakeListener()
+        public void StopWakeListener()
         {
-            if (_wakeListeningOn) StopWakeListener();
-            else StartWakeListenerInternal();
+            _waveLoopRunning = false;
+            _wakeListeningOn = false;
+            _awaitingCommandAfterWake = false;
+        }
+
+        public void TriggerDirectListen()
+        {
+            if (IsDisposed) return;
+            StopActiveSpeech();
+            _awaitingCommandAfterWake = true;
+            _wakeExpireUtc = DateTime.UtcNow.AddSeconds(9.0);
+            BeginInvoke((MethodInvoker)delegate
+            {
+                _followUpResetTimer.Stop();
+                _followUpResetTimer.Interval = 9000;
+                _followUpResetTimer.Start();
+                OverlayHudForm.ShowActionPill("ULTRON • Listening, Boss...", 8500);
+            });
+            ThreadPool.QueueUserWorkItem(delegate { try { Console.Beep(880, 70); } catch { } });
         }
 
         private static double ComputePcm16Rms(byte[] pcm, int len)
@@ -1027,79 +808,6 @@ namespace UltronPcAgent
                 bw.Write(pcm.Length);
                 bw.Write(pcm);
                 return ms.ToArray();
-            }
-        }
-
-        public void TriggerDirectListen()
-        {
-            if (IsDisposed) return;
-            StopActiveSpeech();
-            _awaitingCommandAfterWake = true;
-            _wakeExpireUtc = DateTime.UtcNow.AddSeconds(9.0);
-            BeginInvoke((MethodInvoker)delegate
-            {
-                _followUpResetTimer.Stop();
-                _followUpResetTimer.Interval = 9000;
-                _followUpResetTimer.Start();
-                SetStatus("Listening directly, Boss... Boliye!");
-                OverlayHudForm.ShowActionPill("ULTRON • Listening, Boss...", 8500);
-            });
-            ThreadPool.QueueUserWorkItem(delegate { try { Console.Beep(880, 70); } catch { } });
-        }
-
-        private void StartWakeListenerInternal()
-        {
-            if (_waveLoopRunning) return;
-            try
-            {
-                if (NativeWin32.waveInGetNumDevs() == 0)
-                {
-                    _wakeListeningOn = false;
-                    _micBtn.Text = "No Mic";
-                    SetStatus("Microphone nahi mila PC par!");
-                    OverlayHudForm.ShowActionPill("ULTRON • No Microphone Found", 3500);
-                    return;
-                }
-
-                NativeWin32.WAVEFORMATEX fmt = new NativeWin32.WAVEFORMATEX();
-                fmt.wFormatTag = 1;
-                fmt.nChannels = 1;
-                fmt.nSamplesPerSec = 16000;
-                fmt.wBitsPerSample = 16;
-                fmt.nBlockAlign = 2;
-                fmt.nAvgBytesPerSec = 32000;
-                fmt.cbSize = 0;
-
-                IntPtr hWave;
-                int openRes = NativeWin32.waveInOpen(out hWave, 0xFFFFFFFF, ref fmt, IntPtr.Zero, IntPtr.Zero, 0);
-                if (openRes != 0 || hWave == IntPtr.Zero)
-                {
-                    _wakeListeningOn = false;
-                    _micBtn.Text = "Mic: ERR";
-                    SetStatus("Mic open failed (code " + openRes + ") — check Windows Mic Privacy");
-                    OverlayHudForm.ShowActionPill("ULTRON • Check Windows Mic Permission", 3800);
-                    return;
-                }
-
-                _waveInHandle = hWave;
-                _waveLoopRunning = true;
-                _wakeListeningOn = true;
-
-                _micBtn.Text = "Wake: ON";
-                _micBtn.BackColor = Color.FromArgb(14, 52, 42);
-                _micBtn.ForeColor = Color.FromArgb(110, 231, 183);
-                _micBtn.FlatAppearance.BorderColor = Color.FromArgb(16, 185, 129);
-                SetStatus("Live Mic Active — Say 'Hey " + _wakeWord + "' anywhere on PC!");
-
-                _waveThread = new Thread(delegate() { RunWaveInCaptureLoop(hWave); });
-                _waveThread.IsBackground = true;
-                _waveThread.Start();
-            }
-            catch (Exception ex)
-            {
-                _wakeListeningOn = false;
-                _micBtn.Text = "Wake: ERR";
-                SetStatus("Mic error: " + ex.Message);
             }
         }
 
@@ -1147,7 +855,7 @@ namespace UltronPcAgent
                     {
                         if (!_waveLoopRunning) break;
                         NativeWin32.WAVEHDR hdr = (NativeWin32.WAVEHDR)Marshal.PtrToStructure(hdrPtrs[i], typeof(NativeWin32.WAVEHDR));
-                        if ((hdr.dwFlags & 1) != 0) // WHDR_DONE
+                        if ((hdr.dwFlags & 1) != 0)
                         {
                             processedAny = true;
                             int recorded = (int)Math.Min(chunkBytes, hdr.dwBytesRecorded);
@@ -1238,10 +946,7 @@ namespace UltronPcAgent
                         }
                     }
 
-                    if (!processedAny)
-                    {
-                        Thread.Sleep(25);
-                    }
+                    if (!processedAny) Thread.Sleep(25);
                 }
             }
             catch { }
@@ -1260,6 +965,19 @@ namespace UltronPcAgent
             }
         }
 
+        private static bool ContainsWakeWord(string text, out string strippedCommand)
+        {
+            strippedCommand = "";
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            Match m = Regex.Match(text.Trim(), @"(?:^|\b)(?:hey|hi|hello|ok|okay|suno|oye)?\s*(?:ultron|altron|oltron|eltron|all\s*drawn|ultra\s*on|alter\s*on)\b[,:.!\s]*(.*)$", RegexOptions.IgnoreCase);
+            if (m.Success)
+            {
+                strippedCommand = (m.Groups[1].Value ?? "").Trim();
+                return true;
+            }
+            return false;
+        }
+
         private void HandleCapturedSpeechWav(byte[] wavBytes)
         {
             if (wavBytes == null || wavBytes.Length < 4000) return;
@@ -1273,7 +991,7 @@ namespace UltronPcAgent
                 {
                     _followUpResetTimer.Stop();
                     OverlayHudForm.ShowActionPill("ULTRON • Thinking...", 8000);
-                    RunLocalOrAi("", wavBytes);
+                    SendVoiceAudioToUltron("", wavBytes);
                 });
                 return;
             }
@@ -1328,17 +1046,17 @@ namespace UltronPcAgent
                     {
                         _followUpResetTimer.Stop();
                         OverlayHudForm.ShowActionPill("ULTRON • " + (cmd.Length > 34 ? cmd.Substring(0, 34) + "..." : cmd), 5000);
-                        RunLocalOrAi(cmd, null);
+                        SendVoiceAudioToUltron(cmd, null);
                     });
                     return;
                 }
 
-                // Fallback compatibility if pointing to an older deployed server without wakeProbeHandled
                 if (parsed.ContainsKey("onlyWake") && parsed["onlyWake"] is bool && (bool)parsed["onlyWake"])
                 {
                     TriggerDirectListen();
                     return;
                 }
+
                 string tr = parsed.ContainsKey("transcript") && parsed["transcript"] != null ? parsed["transcript"].ToString().Trim() : "";
                 string strippedCmd;
                 if (ContainsWakeWord(tr, out strippedCmd))
@@ -1347,7 +1065,7 @@ namespace UltronPcAgent
                     else
                     {
                         StopActiveSpeech();
-                        BeginInvoke((MethodInvoker)delegate { RunLocalOrAi(strippedCmd, null); });
+                        BeginInvoke((MethodInvoker)delegate { SendVoiceAudioToUltron(strippedCmd, null); });
                     }
                 }
             }
@@ -1356,33 +1074,6 @@ namespace UltronPcAgent
             {
                 _probingWake = false;
             }
-        }
-
-        private void StopWakeListener()
-        {
-            _waveLoopRunning = false;
-            _wakeListeningOn = false;
-            _awaitingCommandAfterWake = false;
-            _micBtn.Text = "Wake: OFF";
-            _micBtn.BackColor = Color.FromArgb(12, 26, 40);
-            _micBtn.ForeColor = Color.FromArgb(165, 243, 252);
-            _micBtn.FlatAppearance.BorderColor = Color.FromArgb(0, 229, 255);
-            SetStatus("Wake listener paused — click Wake: OFF to resume");
-        }
-
-        private static bool ContainsWakeWord(string text, out string strippedCommand)
-        {
-            strippedCommand = "";
-            if (string.IsNullOrWhiteSpace(text)) return false;
-            string clean = text.Trim();
-
-            Match m = Regex.Match(clean, @"(?:^|\b)(?:hey|hi|hello|ok|okay|suno|oye)?\s*(?:ultron|altron|oltron|eltron|all\s*drawn|ultra\s*on|alter\s*on)\b[,:.!\s]*(.*)$", RegexOptions.IgnoreCase);
-            if (m.Success)
-            {
-                strippedCommand = (m.Groups[1].Value ?? "").Trim();
-                return true;
-            }
-            return false;
         }
 
         private void StopActiveSpeech()
@@ -1401,139 +1092,93 @@ namespace UltronPcAgent
                     _activeMciAlias = null;
                 }
             }
-            try { if (_tts != null) _tts.SpeakAsyncCancelAll(); } catch { }
             _isSpeaking = false;
         }
 
-        private bool PlayNeuralTtsFromApi(string text, int seq)
-        {
-            string tmpMp3 = null;
-            string alias = "ultron_tts_" + seq;
-            try
-            {
-                Dictionary<string, object> reqObj = new Dictionary<string, object>();
-                reqObj["text"] = text;
-                reqObj["voiceGender"] = "female";
-                reqObj["preferNatural"] = true;
-                string bodyJson = _json.Serialize(reqObj);
-
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(_backendBaseUrl.TrimEnd('/') + "/api/tts");
-                req.Method = "POST";
-                req.ContentType = "application/json; charset=utf-8";
-                req.Timeout = 10000;
-                byte[] bodyBytes = Encoding.UTF8.GetBytes(bodyJson);
-                req.ContentLength = bodyBytes.Length;
-                using (Stream s = req.GetRequestStream())
-                {
-                    s.Write(bodyBytes, 0, bodyBytes.Length);
-                }
-
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                {
-                    if ((int)resp.StatusCode != 200 || seq != Interlocked.CompareExchange(ref _speechSeq, 0, 0)) return false;
-                    tmpMp3 = Path.Combine(Path.GetTempPath(), "ultron_tts_" + seq + "_" + Guid.NewGuid().ToString("N") + ".mp3");
-                    using (Stream rs = resp.GetResponseStream())
-                    using (FileStream fs = File.Create(tmpMp3))
-                    {
-                        byte[] buf = new byte[8192];
-                        int read;
-                        while ((read = rs.Read(buf, 0, buf.Length)) > 0)
-                        {
-                            if (seq != Interlocked.CompareExchange(ref _speechSeq, 0, 0)) return false;
-                            fs.Write(buf, 0, read);
-                        }
-                    }
-                }
-
-                if (!File.Exists(tmpMp3) || new FileInfo(tmpMp3).Length < 256 || seq != Interlocked.CompareExchange(ref _speechSeq, 0, 0))
-                {
-                    return false;
-                }
-
-                lock (_speechLock)
-                {
-                    if (seq != Interlocked.CompareExchange(ref _speechSeq, 0, 0)) return false;
-                    _activeMciAlias = alias;
-                    int openErr = NativeWin32.mciSendString("open \"" + tmpMp3 + "\" type mpegvideo alias " + alias, null, 0, IntPtr.Zero);
-                    if (openErr != 0)
-                    {
-                        _activeMciAlias = null;
-                        return false;
-                    }
-                }
-
-                OverlayHudForm.ShowActionPill("ULTRON • Speaking...", 12000);
-                NativeWin32.mciSendString("play " + alias + " wait", null, 0, IntPtr.Zero);
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-            finally
-            {
-                lock (_speechLock)
-                {
-                    if (_activeMciAlias == alias)
-                    {
-                        try { NativeWin32.mciSendString("close " + alias, null, 0, IntPtr.Zero); } catch { }
-                        _activeMciAlias = null;
-                    }
-                }
-                if (!string.IsNullOrEmpty(tmpMp3))
-                {
-                    try { File.Delete(tmpMp3); } catch { }
-                }
-            }
-        }
-
-        private void SpeakOfflineFallback(string text, int seq)
-        {
-            if (seq != Interlocked.CompareExchange(ref _speechSeq, 0, 0)) return;
-            try
-            {
-                if (_tts == null)
-                {
-                    _tts = new SpeechSynthesizer();
-                    _tts.Rate = 1;
-                    _tts.Volume = 100;
-                    foreach (InstalledVoice v in _tts.GetInstalledVoices())
-                    {
-                        if (!v.Enabled) continue;
-                        string n = v.VoiceInfo.Name ?? "";
-                        if (n.IndexOf("Heera", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            n.IndexOf("Zira", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            n.IndexOf("Neerja", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            _tts.SelectVoice(n);
-                            break;
-                        }
-                    }
-                }
-                _tts.Speak(text);
-            }
-            catch { }
-        }
-
-        private void SpeakIfEnabled(string text)
+        /**
+         * Pure Neural Edge/Gemini TTS from /api/tts — zero robotic SAPI fallback.
+         */
+        private void SpeakNeural(string text)
         {
             if (!_voiceRepliesOn || string.IsNullOrWhiteSpace(text)) return;
-            int mySeq = Interlocked.Increment(ref _speechSeq);
+            int seq = Interlocked.Increment(ref _speechSeq);
             ThreadPool.QueueUserWorkItem(delegate
             {
+                string tmpMp3 = null;
+                string alias = "ultron_tts_" + seq;
                 try
                 {
                     _isSpeaking = true;
-                    bool playedNeural = PlayNeuralTtsFromApi(text, mySeq);
-                    if (!playedNeural && mySeq == Interlocked.CompareExchange(ref _speechSeq, 0, 0))
+                    Dictionary<string, object> reqObj = new Dictionary<string, object>();
+                    reqObj["text"] = text;
+                    reqObj["voiceGender"] = "female";
+                    reqObj["preferNatural"] = true;
+                    string bodyJson = _json.Serialize(reqObj);
+
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(_backendBaseUrl.TrimEnd('/') + "/api/tts");
+                    req.Method = "POST";
+                    req.ContentType = "application/json; charset=utf-8";
+                    req.Timeout = 10000;
+                    byte[] bodyBytes = Encoding.UTF8.GetBytes(bodyJson);
+                    req.ContentLength = bodyBytes.Length;
+                    using (Stream s = req.GetRequestStream())
                     {
-                        SpeakOfflineFallback(text, mySeq);
+                        s.Write(bodyBytes, 0, bodyBytes.Length);
                     }
+
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    {
+                        if ((int)resp.StatusCode != 200 || seq != Interlocked.CompareExchange(ref _speechSeq, 0, 0)) return;
+                        tmpMp3 = Path.Combine(Path.GetTempPath(), "ultron_tts_" + seq + "_" + Guid.NewGuid().ToString("N") + ".mp3");
+                        using (Stream rs = resp.GetResponseStream())
+                        using (FileStream fs = File.Create(tmpMp3))
+                        {
+                            byte[] buf = new byte[8192];
+                            int read;
+                            while ((read = rs.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                if (seq != Interlocked.CompareExchange(ref _speechSeq, 0, 0)) return;
+                                fs.Write(buf, 0, read);
+                            }
+                        }
+                    }
+
+                    if (!File.Exists(tmpMp3) || new FileInfo(tmpMp3).Length < 256 || seq != Interlocked.CompareExchange(ref _speechSeq, 0, 0))
+                    {
+                        return;
+                    }
+
+                    lock (_speechLock)
+                    {
+                        if (seq != Interlocked.CompareExchange(ref _speechSeq, 0, 0)) return;
+                        _activeMciAlias = alias;
+                        int openErr = NativeWin32.mciSendString("open \"" + tmpMp3 + "\" type mpegvideo alias " + alias, null, 0, IntPtr.Zero);
+                        if (openErr != 0)
+                        {
+                            _activeMciAlias = null;
+                            return;
+                        }
+                    }
+
+                    OverlayHudForm.ShowActionPill("ULTRON • Speaking...", 12000);
+                    NativeWin32.mciSendString("play " + alias + " wait", null, 0, IntPtr.Zero);
                 }
                 catch { }
                 finally
                 {
-                    if (mySeq == Interlocked.CompareExchange(ref _speechSeq, 0, 0))
+                    lock (_speechLock)
+                    {
+                        if (_activeMciAlias == alias)
+                        {
+                            try { NativeWin32.mciSendString("close " + alias, null, 0, IntPtr.Zero); } catch { }
+                            _activeMciAlias = null;
+                        }
+                    }
+                    if (!string.IsNullOrEmpty(tmpMp3))
+                    {
+                        try { File.Delete(tmpMp3); } catch { }
+                    }
+                    if (seq == Interlocked.CompareExchange(ref _speechSeq, 0, 0))
                     {
                         _isSpeaking = false;
                         OverlayHudForm.HideActionPill();
@@ -1542,55 +1187,28 @@ namespace UltronPcAgent
             });
         }
 
-        public void RunLocalOrAi(string prompt, byte[] wavBytes = null)
+        private void SendVoiceAudioToUltron(string promptText, byte[] wavBytes)
         {
-            bool hasAudio = wavBytes != null && wavBytes.Length > 250;
-            if (_busy || (string.IsNullOrWhiteSpace(prompt) && !hasAudio)) return;
-            if (!string.IsNullOrWhiteSpace(prompt))
-            {
-                AppendLine("BOSS", prompt, Color.FromArgb(255, 90, 105));
-            }
-
-            // 1. Instant local zero-latency execution for clear Windows PC commands
-            Dictionary<string, object> fastSpec = !string.IsNullOrWhiteSpace(prompt) ? TryParseInstantPcCommand(prompt) : null;
-            if (fastSpec != null)
-            {
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    Dictionary<string, object> res = PcExecutor.Execute(fastSpec);
-                    string msg = res.ContainsKey("message") && res["message"] != null ? res["message"].ToString() : "Done";
-                    AppendLine("ULTRON", msg, Color.FromArgb(110, 231, 183));
-                    string kind = fastSpec.ContainsKey("kind") ? fastSpec["kind"].ToString() : "";
-                    if (kind == "system_stats" || kind == "list_windows" || kind == "find_file")
-                    {
-                        SpeakIfEnabled(msg);
-                    }
-                    if (_wakeListeningOn)
-                    {
-                        SetStatus("Listening for 'Hey " + _wakeWord + "' anywhere on Desktop...");
-                    }
-                });
-                return;
-            }
-
-            // 2. Full ULTRON AI + Live Screen Vision + Hinglish Audio STT via backend /api/chat
+            if (_busy) return;
             _busy = true;
-            SetStatus("Executing + Screen Vision...");
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
                     Dictionary<string, object> screen = PcExecutor.CaptureScreenSnapshot();
                     Dictionary<string, object> payload = new Dictionary<string, object>();
-                    payload["message"] = prompt;
+                    payload["message"] = promptText ?? "";
                     if (wavBytes != null && wavBytes.Length > 250 && wavBytes.Length < 1200000)
                     {
                         payload["audioBase64"] = Convert.ToBase64String(wavBytes);
                         payload["audioMimeType"] = "audio/wav";
                     }
                     payload["pcScreen"] = screen;
+                    payload["clientPlatform"] = "desktop";
                     payload["wakeWord"] = _wakeWord;
                     payload["voiceGender"] = "female";
+                    if (!string.IsNullOrEmpty(_prevInteractionId)) payload["previousInteractionId"] = _prevInteractionId;
+                    if (_bgHistory.Count > 0) payload["history"] = _bgHistory;
 
                     string bodyJson = _json.Serialize(payload);
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(_backendBaseUrl.TrimEnd('/') + "/api/chat");
@@ -1612,107 +1230,62 @@ namespace UltronPcAgent
                     }
 
                     Dictionary<string, object> parsed = _json.Deserialize<Dictionary<string, object>>(respText);
-                    if (parsed.ContainsKey("transcript") && parsed["transcript"] != null)
+                    if (parsed == null) return;
+
+                    if (parsed.ContainsKey("interactionId") && parsed["interactionId"] != null)
                     {
-                        string tr = parsed["transcript"].ToString().Trim();
-                        if (!string.IsNullOrEmpty(tr) && tr != prompt)
-                        {
-                            AppendLine("HEARD", tr, Color.Gray);
-                        }
+                        _prevInteractionId = parsed["interactionId"].ToString();
                     }
 
-                    string reply = parsed.ContainsKey("reply") && parsed["reply"] != null ? parsed["reply"].ToString() : "Done.";
+                    string heardPrompt = parsed.ContainsKey("transcript") && parsed["transcript"] != null
+                        ? parsed["transcript"].ToString().Trim()
+                        : (promptText ?? "");
+                    string reply = parsed.ContainsKey("reply") && parsed["reply"] != null ? parsed["reply"].ToString() : "Done, Boss!";
+                    string ttsText = parsed.ContainsKey("ttsText") && parsed["ttsText"] != null ? parsed["ttsText"].ToString().Trim() : "";
+                    if (string.IsNullOrEmpty(ttsText)) ttsText = reply;
 
-                    bool executedSilentAction = false;
+                    if (!string.IsNullOrEmpty(heardPrompt))
+                    {
+                        Dictionary<string, string> uTurn = new Dictionary<string, string>();
+                        uTurn["role"] = "user";
+                        uTurn["text"] = heardPrompt;
+                        Dictionary<string, string> aTurn = new Dictionary<string, string>();
+                        aTurn["role"] = "assistant";
+                        aTurn["text"] = reply;
+                        _bgHistory.Add(uTurn);
+                        _bgHistory.Add(aTurn);
+                        while (_bgHistory.Count > 8) _bgHistory.RemoveAt(0);
+                    }
+
+                    bool silentExec = false;
                     if (parsed.ContainsKey("deviceAction") && parsed["deviceAction"] is Dictionary<string, object>)
                     {
                         Dictionary<string, object> dev = (Dictionary<string, object>)parsed["deviceAction"];
                         if (dev.ContainsKey("silentExecution") && dev["silentExecution"] is bool)
                         {
-                            executedSilentAction = (bool)dev["silentExecution"];
+                            silentExec = (bool)dev["silentExecution"];
                         }
-                        if (dev.ContainsKey("pcSteps") && dev["pcSteps"] is System.Collections.ArrayList)
-                        {
-                            System.Collections.ArrayList steps = (System.Collections.ArrayList)dev["pcSteps"];
-                            foreach (object stObj in steps)
-                            {
-                                if (NativeWin32.AbortRequested) break;
-                                if (stObj is Dictionary<string, object>)
-                                {
-                                    PcExecutor.Execute((Dictionary<string, object>)stObj);
-                                    Thread.Sleep(180);
-                                }
-                            }
-                        }
-                        else if (dev.ContainsKey("pcControl") && dev["pcControl"] is Dictionary<string, object>)
-                        {
-                            Dictionary<string, object> r = PcExecutor.Execute((Dictionary<string, object>)dev["pcControl"]);
-                            if (r.ContainsKey("message") && r["message"] != null && !executedSilentAction)
-                            {
-                                reply = r["message"].ToString();
-                            }
-                        }
-                        else if (dev.ContainsKey("url") && dev["url"] != null)
-                        {
-                            string openUrl = dev["url"].ToString();
-                            if (!string.IsNullOrEmpty(openUrl))
-                            {
-                                OverlayHudForm.ShowActionPill("ULTRON • Opening " + (dev.ContainsKey("targetName") ? dev["targetName"].ToString() : openUrl));
-                                Process.Start(new ProcessStartInfo(openUrl) { UseShellExecute = true });
-                            }
-                        }
+                        PcExecutor.ExecuteFullDeviceAction(dev);
                     }
 
-                    AppendLine("ULTRON", reply, Color.FromArgb(0, 229, 255));
-                    if (!executedSilentAction)
+                    if (!silentExec)
                     {
-                        SpeakIfEnabled(reply);
+                        SpeakNeural(ttsText);
+                    }
+                    else
+                    {
+                        OverlayHudForm.ShowActionPill("ULTRON • " + reply, 2000);
                     }
                 }
-                catch (Exception ex)
+                catch
                 {
-                    AppendLine("ULTRON", "AI link error: " + ex.Message, Color.Orange);
+                    OverlayHudForm.ShowActionPill("ULTRON • Connection error", 2400);
                 }
                 finally
                 {
                     _busy = false;
-                    SetStatus(_wakeListeningOn
-                        ? "Listening for 'Hey " + _wakeWord + "' anywhere on Desktop..."
-                        : "Connected: " + _backendBaseUrl + "  |  Local Agent :4789");
                 }
             });
-        }
-
-        private static Dictionary<string, object> TryParseInstantPcCommand(string text)
-        {
-            string l = text.Trim().ToLowerInvariant();
-            Dictionary<string, object> d = new Dictionary<string, object>();
-
-            if (l.Contains("screenshot")) { d["kind"] = "screenshot"; return d; }
-            if (l.Contains("lock pc") || l.Contains("pc lock") || l == "lock") { d["kind"] = "lock"; return d; }
-            if (l.Contains("minimize all") || l.Contains("show desktop")) { d["kind"] = "window"; d["value"] = "minimize_all"; return d; }
-            if (l.Contains("unmute")) { d["kind"] = "volume"; d["value"] = "unmute"; return d; }
-            if (l == "mute" || l.Contains("mute karo")) { d["kind"] = "volume"; d["value"] = "mute"; return d; }
-            if (l.Contains("volume up") || l.Contains("volume badha")) { d["kind"] = "volume"; d["value"] = "up"; return d; }
-            if (l.Contains("volume down") || l.Contains("volume kam")) { d["kind"] = "volume"; d["value"] = "down"; return d; }
-            if (l.Contains("cpu") || l.Contains("ram") || l.Contains("pc stats") || l.Contains("check stats")) { d["kind"] = "system_stats"; return d; }
-            if (l.Contains("kya khula") || l.Contains("open windows") || l.Contains("what is open")) { d["kind"] = "list_windows"; return d; }
-
-            if ((l.Contains("open") || l.Contains("kholo") || l.Contains("khol")) && !l.Contains("search") && !l.Contains("youtube") && !l.Contains("google"))
-            {
-                if (l.Contains("download")) { d["kind"] = "open_folder"; d["target"] = "downloads"; return d; }
-                if (l.Contains("document")) { d["kind"] = "open_folder"; d["target"] = "documents"; return d; }
-                if (l.Contains("this pc") || l.Contains("my computer")) { d["kind"] = "open_app"; d["target"] = "this pc"; return d; }
-                if (l.Contains("recycle bin")) { d["kind"] = "open_app"; d["target"] = "recycle bin"; return d; }
-                if (l.Contains("control panel")) { d["kind"] = "open_app"; d["target"] = "control panel"; return d; }
-                if (l.Contains("task manager")) { d["kind"] = "open_app"; d["target"] = "task manager"; return d; }
-                if (l.Contains("vscode") || l.Contains("vs code")) { d["kind"] = "open_app"; d["target"] = "vscode"; return d; }
-                if (l.Contains("notepad")) { d["kind"] = "open_app"; d["target"] = "notepad"; return d; }
-                if (l.Contains("calculator") || l.Contains("calc")) { d["kind"] = "open_app"; d["target"] = "calculator"; return d; }
-                if (l.Contains("chrome")) { d["kind"] = "open_app"; d["target"] = "chrome"; return d; }
-                if (l.Contains("settings")) { d["kind"] = "open_app"; d["target"] = "settings"; return d; }
-            }
-            return null;
         }
     }
 
@@ -1770,7 +1343,9 @@ namespace UltronPcAgent
             { "outlook", "outlook" },
             { "vlc", "vlc" },
             { "obs", "obs64" },
-            { "obs studio", "obs64" }
+            { "obs studio", "obs64" },
+            { "whatsapp", "whatsapp" },
+            { "spotify", "spotify" }
         };
 
         private static readonly Dictionary<string, string> CloseAliasMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -1864,6 +1439,74 @@ namespace UltronPcAgent
             double d;
             if (double.TryParse(spec[key].ToString(), out d)) return (int)Math.Round(d);
             return null;
+        }
+
+        public static void ExecuteFullDeviceAction(Dictionary<string, object> dev)
+        {
+            if (dev == null) return;
+            string actionType = dev.ContainsKey("actionType") && dev["actionType"] != null ? dev["actionType"].ToString() : "";
+            string targetName = dev.ContainsKey("targetName") && dev["targetName"] != null ? dev["targetName"].ToString() : "";
+            string appHint = dev.ContainsKey("appHint") && dev["appHint"] != null ? dev["appHint"].ToString() : "";
+            string url = dev.ContainsKey("url") && dev["url"] != null ? dev["url"].ToString() : "";
+            string query = dev.ContainsKey("query") && dev["query"] != null ? dev["query"].ToString() : "";
+            string mediaCmd = dev.ContainsKey("mediaCommand") && dev["mediaCommand"] != null ? dev["mediaCommand"].ToString() : "";
+
+            if (dev.ContainsKey("pcSteps") && dev["pcSteps"] is System.Collections.ArrayList)
+            {
+                System.Collections.ArrayList steps = (System.Collections.ArrayList)dev["pcSteps"];
+                foreach (object stObj in steps)
+                {
+                    if (NativeWin32.AbortRequested) break;
+                    if (stObj is Dictionary<string, object>)
+                    {
+                        Execute((Dictionary<string, object>)stObj);
+                        Thread.Sleep(180);
+                    }
+                }
+                return;
+            }
+            if (dev.ContainsKey("pcControl") && dev["pcControl"] is Dictionary<string, object>)
+            {
+                Execute((Dictionary<string, object>)dev["pcControl"]);
+                return;
+            }
+            if (actionType == "media_control" && !string.IsNullOrEmpty(mediaCmd))
+            {
+                HandleMedia(mediaCmd);
+                return;
+            }
+            if (actionType == "open_app")
+            {
+                string chosen = !string.IsNullOrEmpty(appHint) ? appHint : targetName;
+                if (chosen.Equals("youtube", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(url))
+                {
+                    HandleOpenUrl("https://www.youtube.com/", "YouTube");
+                    return;
+                }
+                HandleOpenApp(chosen);
+                return;
+            }
+            if (!string.IsNullOrEmpty(url))
+            {
+                HandleOpenUrl(url, string.IsNullOrEmpty(targetName) ? appHint : targetName);
+                return;
+            }
+            if (actionType == "play_music")
+            {
+                string q = !string.IsNullOrEmpty(query) ? query : targetName;
+                HandleOpenUrl("https://www.youtube.com/results?search_query=" + Uri.EscapeDataString(q), q);
+                return;
+            }
+            if (actionType == "search_web")
+            {
+                string q = !string.IsNullOrEmpty(query) ? query : targetName;
+                HandleOpenUrl("https://www.google.com/search?q=" + Uri.EscapeDataString(q), q);
+                return;
+            }
+            if (!string.IsNullOrEmpty(targetName))
+            {
+                HandleOpenApp(targetName);
+            }
         }
 
         public static Dictionary<string, object> CaptureScreenSnapshot()
@@ -1991,10 +1634,7 @@ namespace UltronPcAgent
 
         public static Dictionary<string, object> Execute(Dictionary<string, object> spec)
         {
-            if (NativeWin32.AbortRequested)
-            {
-                return Fail("Aborted by user (Esc).");
-            }
+            if (NativeWin32.AbortRequested) return Fail("Aborted by user (Esc).");
 
             string kind = spec.ContainsKey("kind") && spec["kind"] != null ? spec["kind"].ToString().Trim() : "";
             string target = spec.ContainsKey("target") && spec["target"] != null ? spec["target"].ToString().Trim() : "";
@@ -2006,6 +1646,7 @@ namespace UltronPcAgent
 
             try
             {
+                if (kind == "open_url") return HandleOpenUrl(string.IsNullOrEmpty(target) ? value : target, label);
                 if (kind == "open_app") return HandleOpenApp(string.IsNullOrEmpty(target) ? value : target);
                 if (kind == "close_app") return HandleCloseApp(string.IsNullOrEmpty(target) ? value : target);
                 if (kind == "open_folder") return HandleOpenFolder(string.IsNullOrEmpty(target) ? value : target);
@@ -2073,18 +1714,9 @@ namespace UltronPcAgent
                     OverlayHudForm.ShowHighlightBox(x, y, w, h, string.IsNullOrEmpty(label) ? target : label);
                     return Ok("Screen par area highlight kar diya hai, Boss!");
                 }
-                if (kind == "focus_window")
-                {
-                    return HandleFocusWindow(string.IsNullOrEmpty(target) ? value : target);
-                }
-                if (kind == "hotkey")
-                {
-                    return HandleHotkey(string.IsNullOrEmpty(keys) ? (string.IsNullOrEmpty(value) ? target : value) : keys);
-                }
-                if (kind == "ui_click")
-                {
-                    return HandleUiClick(string.IsNullOrEmpty(target) ? value : target);
-                }
+                if (kind == "focus_window") return HandleFocusWindow(string.IsNullOrEmpty(target) ? value : target);
+                if (kind == "hotkey") return HandleHotkey(string.IsNullOrEmpty(keys) ? (string.IsNullOrEmpty(value) ? target : value) : keys);
+                if (kind == "ui_click") return HandleUiClick(string.IsNullOrEmpty(target) ? value : target);
 
                 return Fail("Unsupported PC command: " + kind);
             }
@@ -2094,12 +1726,95 @@ namespace UltronPcAgent
             }
         }
 
+        private static string ResolveKnownExePath(string cmd)
+        {
+            if (string.IsNullOrEmpty(cmd)) return null;
+            string c = cmd.Trim().ToLowerInvariant();
+            string pf64 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+            string[] candidates = null;
+            if (c == "chrome" || c == "google chrome")
+            {
+                candidates = new string[] {
+                    Path.Combine(pf64, @"Google\Chrome\Application\chrome.exe"),
+                    Path.Combine(pf86, @"Google\Chrome\Application\chrome.exe"),
+                    Path.Combine(local, @"Google\Chrome\Application\chrome.exe")
+                };
+            }
+            else if (c == "msedge" || c == "edge")
+            {
+                candidates = new string[] {
+                    Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"),
+                    Path.Combine(pf64, @"Microsoft\Edge\Application\msedge.exe")
+                };
+            }
+            else if (c == "brave")
+            {
+                candidates = new string[] {
+                    Path.Combine(pf64, @"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                    Path.Combine(local, @"BraveSoftware\Brave-Browser\Application\brave.exe")
+                };
+            }
+            else if (c == "firefox")
+            {
+                candidates = new string[] {
+                    Path.Combine(pf64, @"Mozilla Firefox\firefox.exe"),
+                    Path.Combine(pf86, @"Mozilla Firefox\firefox.exe")
+                };
+            }
+            else if (c == "code" || c == "vscode")
+            {
+                candidates = new string[] {
+                    Path.Combine(local, @"Programs\Microsoft VS Code\Code.exe"),
+                    Path.Combine(pf64, @"Microsoft VS Code\Code.exe")
+                };
+            }
+            else if (c == "cursor")
+            {
+                candidates = new string[] { Path.Combine(local, @"Programs\cursor\Cursor.exe") };
+            }
+            else if (c == "spotify")
+            {
+                candidates = new string[] { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Spotify\Spotify.exe") };
+            }
+            else if (c == "telegram")
+            {
+                candidates = new string[] { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Telegram Desktop\Telegram.exe") };
+            }
+
+            if (candidates != null)
+            {
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    if (File.Exists(candidates[i])) return candidates[i];
+                }
+            }
+            return null;
+        }
+
+        private static Dictionary<string, object> HandleOpenUrl(string url, string label)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return Fail("Invalid URL.");
+            string title = string.IsNullOrEmpty(label) ? url : label;
+            OverlayHudForm.ShowActionPill("ULTRON • Opening " + title);
+            string chromeExe = ResolveKnownExePath("chrome");
+            Process p = null;
+            if (chromeExe != null)
+            {
+                p = Process.Start(new ProcessStartInfo(chromeExe, "\"" + url + "\"") { UseShellExecute = true });
+            }
+            else
+            {
+                p = Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            YieldAndFocusLaunched(p, chromeExe != null ? "chrome" : "msedge");
+            return Ok("Opened " + title);
+        }
+
         private static void YieldAndFocusLaunched(Process proc, string hintTitleOrProc)
         {
-            if (DesktopCompanionForm.Instance != null)
-            {
-                DesktopCompanionForm.Instance.YieldForegroundTemporarily();
-            }
             Thread.Sleep(380);
             if (proc != null)
             {
@@ -2132,10 +1847,7 @@ namespace UltronPcAgent
                     }
                     catch { }
                 }
-                if (best != IntPtr.Zero)
-                {
-                    NativeWin32.ForceForegroundWindow(best);
-                }
+                if (best != IntPtr.Zero) NativeWin32.ForceForegroundWindow(best);
             }
         }
 
@@ -2173,10 +1885,7 @@ namespace UltronPcAgent
                 if (name == q) { best = item; break; }
                 if (best == null && name.Contains(q)) { best = item; }
             }
-            if (best == null)
-            {
-                return Fail("Active window mein \"" + elementName + "\" button/element nahi mila, Boss.");
-            }
+            if (best == null) return Fail("Active window mein \"" + elementName + "\" button/element nahi mila, Boss.");
             int cx = Convert.ToInt32(best["x"]);
             int cy = Convert.ToInt32(best["y"]);
             HandleMouseClick(cx, cy, "left");
@@ -2225,8 +1934,7 @@ namespace UltronPcAgent
                 }
                 else if (tok.Length == 1)
                 {
-                    char ch = char.ToUpperInvariant(tok[0]);
-                    mainVk = (byte)ch;
+                    mainVk = (byte)char.ToUpperInvariant(tok[0]);
                 }
             }
 
@@ -2277,9 +1985,10 @@ namespace UltronPcAgent
                 catch { }
             }
 
+            string resolvedPath = ResolveKnownExePath(cmd) ?? ResolveKnownExePath(rawName);
             try
             {
-                Process p = Process.Start(new ProcessStartInfo(cmd) { UseShellExecute = true });
+                Process p = Process.Start(new ProcessStartInfo(resolvedPath ?? cmd) { UseShellExecute = true });
                 YieldAndFocusLaunched(p, cmd == "msedge" ? "msedge" : rawName);
                 return Ok(rawName + " opened.");
             }
@@ -2377,36 +2086,46 @@ namespace UltronPcAgent
                     EndpointAudio.SetMute(false);
                     int uv = EndpointAudio.GetVolume();
                     OverlayHudForm.ShowActionPill("ULTRON • Unmuted (" + uv + "%)");
-                    return "Volume unmuted (" + uv + "%).";
+                    return "Unmuted (" + uv + "%).";
                 }
                 if (m.Contains("mute"))
                 {
-                    bool nextMute = EndpointAudio.SetMute(!EndpointAudio.GetMute());
-                    OverlayHudForm.ShowActionPill(nextMute ? "ULTRON • Audio Muted" : "ULTRON • Audio Unmuted");
-                    return nextMute ? "PC audio muted." : "PC audio unmuted.";
+                    EndpointAudio.SetMute(true);
+                    OverlayHudForm.ShowActionPill("ULTRON • Muted");
+                    return "Audio muted.";
                 }
-                if (m.Contains("down") || m.Contains("kam") || m.Contains("low") || m.Contains("decrease"))
+                if (m.Contains("max") || m.Contains("full"))
                 {
-                    int v = EndpointAudio.SetVolume(EndpointAudio.GetVolume() - 12);
-                    OverlayHudForm.ShowActionPill("ULTRON • Volume " + v + "%");
-                    return "Volume lowered to " + v + "%.";
+                    int mv = EndpointAudio.SetVolume(100);
+                    OverlayHudForm.ShowActionPill("ULTRON • Volume " + mv + "%");
+                    return "Volume 100%.";
                 }
-                int upV = EndpointAudio.SetVolume(EndpointAudio.GetVolume() + 12);
-                OverlayHudForm.ShowActionPill("ULTRON • Volume " + upV + "%");
-                return "Volume raised to " + upV + "%.";
+                int cur = EndpointAudio.GetVolume();
+                int next = m.Contains("down") ? Math.Max(0, cur - 10) : Math.Min(100, cur + 10);
+                int fv = EndpointAudio.SetVolume(next);
+                OverlayHudForm.ShowActionPill("ULTRON • Volume " + fv + "%");
+                return "Volume " + fv + "%.";
             });
             return Ok(msg);
         }
 
         private static Dictionary<string, object> HandleBrightness(string mode, int? pct)
         {
-            int targetPct = pct.HasValue ? Math.Max(5, Math.Min(100, pct.Value)) : -1;
-            string m = (mode ?? "up").ToLowerInvariant();
-            string ps = "$curObj = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1;"
-                + "$meth = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1;"
-                + "$cur = [int]$curObj.CurrentBrightness; $pct = " + targetPct + ";"
-                + "if ($pct -ge 0) { $n = $pct } elseif ('" + (m.Contains("down") || m.Contains("kam") || m.Contains("dim") ? "down" : "up") + "' -eq 'down') { $n = [Math]::Max(5, $cur - 15) } else { $n = [Math]::Min(100, $cur + 15) };"
-                + "$meth.WmiSetBrightness(1, $n) | Out-Null; Write-Output $n";
+            string ps;
+            if (pct.HasValue)
+            {
+                int v = Math.Max(5, Math.Min(100, pct.Value));
+                ps = "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1;"
+                    + "if ($m) { $m.WmiSetBrightness(1, " + v + "); Write-Output '" + v + "' }";
+            }
+            else
+            {
+                bool down = (mode ?? "up").ToLowerInvariant().Contains("down");
+                int delta = down ? -15 : 15;
+                ps = "$cur = (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness;"
+                    + "if ($null -ne $cur) { $next = [Math]::Max(5, [Math]::Min(100, [int]$cur + (" + delta + ")));"
+                    + "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1).WmiSetBrightness(1, $next); Write-Output $next }";
+            }
             string outStr = RunPsEncoded(ps);
             int val;
             if (int.TryParse(outStr, out val))
@@ -2509,36 +2228,20 @@ namespace UltronPcAgent
                     int cnt = 0;
                     foreach (ManagementObject mo in s.Get())
                     {
-                        if (mo["LoadPercentage"] != null)
-                        {
-                            sum += Convert.ToInt32(mo["LoadPercentage"]);
-                            cnt++;
-                        }
+                        if (mo["LoadPercentage"] != null) { sum += Convert.ToInt32(mo["LoadPercentage"]); cnt++; }
                     }
-                    if (cnt > 0) cpu = (int)Math.Round((double)sum / cnt);
+                    if (cnt > 0) cpu = sum / cnt;
                 }
             }
             catch { }
 
             PowerStatus ps = SystemInformation.PowerStatus;
-            string batTxt = (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) != 0
-                ? "AC/Desktop"
-                : Math.Round(ps.BatteryLifePercent * 100) + "%" + (ps.PowerLineStatus == PowerLineStatus.Online ? " (Charging)" : "");
-            string activeWin = NativeWin32.GetActiveWindowTitle();
+            string bat = ps.BatteryChargeStatus == BatteryChargeStatus.NoSystemBattery
+                ? "AC Desktop"
+                : string.Format("{0}% ({1})", Math.Round(ps.BatteryLifePercent * 100), ps.PowerLineStatus == PowerLineStatus.Online ? "Charging" : "Battery");
 
-            string summary = string.Format("PC Live Status — CPU: {0}% | RAM: {1}/{2} GB | Battery: {3}{4}",
-                cpu, usedGb, totalGb, batTxt,
-                string.IsNullOrEmpty(activeWin) ? "" : " | Active Window: \"" + activeWin + "\"");
-
-            OverlayHudForm.ShowActionPill(string.Format("ULTRON • CPU {0}% · RAM {1}/{2}GB · {3}", cpu, usedGb, totalGb, batTxt));
-
-            Dictionary<string, object> data = new Dictionary<string, object>();
-            data["cpu"] = cpu;
-            data["usedRamGb"] = usedGb;
-            data["totalRamGb"] = totalGb;
-            data["battery"] = batTxt;
-            data["activeWindow"] = activeWin;
-            return Ok(summary, data);
+            OverlayHudForm.ShowActionPill(string.Format("CPU {0}% • RAM {1}/{2}GB • {3}", cpu, usedGb, totalGb, bat), 3000);
+            return Ok(string.Format("PC Stats -> CPU: {0}% | RAM: {1}/{2} GB | Battery: {3}", cpu, usedGb, totalGb, bat));
         }
 
         private static Dictionary<string, object> HandleListWindows()
@@ -2548,19 +2251,14 @@ namespace UltronPcAgent
             {
                 try
                 {
-                    if (!string.IsNullOrWhiteSpace(p.MainWindowTitle))
+                    if (p.MainWindowHandle != IntPtr.Zero && !string.IsNullOrWhiteSpace(p.MainWindowTitle))
                     {
-                        string title = p.MainWindowTitle.Length > 48 ? p.MainWindowTitle.Substring(0, 48) : p.MainWindowTitle;
-                        items.Add((items.Count + 1) + ". " + p.ProcessName + " (" + title + ")");
-                        if (items.Count >= 12) break;
+                        items.Add(p.ProcessName + ": " + p.MainWindowTitle);
                     }
                 }
                 catch { }
             }
-            if (items.Count == 0)
-            {
-                return Ok("PC par abhi koi visible app window open nahi hai, Boss.");
-            }
+            if (items.Count == 0) return Ok("PC par abhi koi visible app window open nahi hai, Boss.");
             return Ok("PC par abhi yeh open hai: " + string.Join(" | ", items.ToArray()));
         }
 
@@ -2581,10 +2279,7 @@ namespace UltronPcAgent
                 SearchDirSafe(root, qLower, 0, 2, hits);
                 if (hits.Count >= 6) break;
             }
-            if (hits.Count == 0)
-            {
-                return Ok("Desktop, Documents aur Downloads mein \"" + query + "\" naam ki file nahi mili, Boss.");
-            }
+            if (hits.Count == 0) return Ok("Desktop, Documents aur Downloads mein \"" + query + "\" naam ki file nahi mili, Boss.");
             bool shouldOpen = string.Equals(mode, "open", StringComparison.OrdinalIgnoreCase);
             if (shouldOpen)
             {
@@ -2665,6 +2360,7 @@ namespace UltronPcAgent
         private const string RunKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "UltronDesktopAgent";
         private const string CloudUltronUrl = "https://ultron-seven-beta.vercel.app";
+        private static Process _desktopAppProc = null;
 
         private static string ResolveAppUrl()
         {
@@ -2682,9 +2378,8 @@ namespace UltronPcAgent
             return CloudUltronUrl;
         }
 
-        private static bool ReplaceExistingAgentInstances()
+        private static void ReplaceExistingAgentInstances()
         {
-            // First ask any active agent on port 4789 to shut down gracefully (works regardless of .exe filename)
             try
             {
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + Port + "/shutdown");
@@ -2700,7 +2395,6 @@ namespace UltronPcAgent
             {
                 int currentPid = Process.GetCurrentProcess().Id;
                 Process[] all = Process.GetProcesses();
-                bool killedAny = false;
                 for (int i = 0; i < all.Length; i++)
                 {
                     Process p = all[i];
@@ -2711,7 +2405,6 @@ namespace UltronPcAgent
                         if (name.StartsWith("ULTRON-Desktop", StringComparison.OrdinalIgnoreCase) ||
                             name.StartsWith("ULTRON-PC-Agent", StringComparison.OrdinalIgnoreCase))
                         {
-                            killedAny = true;
                             try { p.CloseMainWindow(); } catch { }
                             if (!p.WaitForExit(400))
                             {
@@ -2720,56 +2413,15 @@ namespace UltronPcAgent
                         }
                     }
                     catch { }
-                    finally
-                    {
-                        try { p.Dispose(); } catch { }
-                    }
-                }
-                return killedAny;
-            }
-            catch { return false; }
-        }
-
-        private static Process _desktopAppProc = null;
-
-        private static bool OpenOrFocusPrimaryUi(string appUrl, DesktopCompanionForm fallbackHud)
-        {
-            if (LaunchDesktopAppWindow(appUrl, false))
-            {
-                return true;
-            }
-            if (fallbackHud != null && !fallbackHud.IsDisposed)
-            {
-                fallbackHud.Show();
-                fallbackHud.WindowState = FormWindowState.Normal;
-                NativeWin32.ForceForegroundWindow(fallbackHud.Handle);
-            }
-            return false;
-        }
-
-        private static void TogglePrimaryUi(string appUrl, DesktopCompanionForm fallbackHud)
-        {
-            try
-            {
-                if (_desktopAppProc != null && !_desktopAppProc.HasExited)
-                {
-                    _desktopAppProc.Refresh();
-                    IntPtr h = _desktopAppProc.MainWindowHandle;
-                    if (h != IntPtr.Zero)
-                    {
-                        NativeWin32.ForceForegroundWindow(h);
-                        return;
-                    }
+                    finally { try { p.Dispose(); } catch { } }
                 }
             }
             catch { }
-            OpenOrFocusPrimaryUi(appUrl, fallbackHud);
         }
 
         [STAThread]
         private static void Main(string[] args)
         {
-            // Critical for .NET 4.x WinExe HTTPS requests to Vercel (TLS 1.2)
             try
             {
                 ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768 | SecurityProtocolType.Tls;
@@ -2780,23 +2432,14 @@ namespace UltronPcAgent
             bool startHiddenTray = false;
             for (int i = 0; i < args.Length; i++)
             {
-                if (string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase))
-                {
-                    startHiddenTray = true;
-                }
+                if (string.Equals(args[i], "--tray", StringComparison.OrdinalIgnoreCase)) startHiddenTray = true;
             }
 
             bool createdNew;
             Mutex mutex = new Mutex(true, @"Local\ULTRON_PC_AGENT_MUTEX_4789", out createdNew);
             if (!createdNew)
             {
-                if (startHiddenTray)
-                {
-                    mutex.Close();
-                    return;
-                }
-
-                // Gracefully replace any older ULTRON Desktop / PC Agent background process so new builds launch seamlessly
+                if (startHiddenTray) { mutex.Close(); return; }
                 try { mutex.Close(); } catch { }
                 ReplaceExistingAgentInstances();
                 Thread.Sleep(350);
@@ -2811,28 +2454,19 @@ namespace UltronPcAgent
 
             using (mutex)
             {
-                string appUrl = ResolveAppUrl();
-                if (!createdNew)
-                {
-                    MessageBox.Show(
-                        "ULTRON Desktop close nahi ho paaya. System Tray (neeche right corner) mein ULTRON icon par right-click karke 'Stop & Exit' karein.",
-                        "ULTRON Desktop AI",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Information
-                    );
-                    return;
-                }
+                if (!createdNew) return;
 
+                string appUrl = ResolveAppUrl();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
 
                 string installedExe = EnsureSelfInstalledAndShortcuts();
 
                 OverlayHudForm.EnsureInitializedOnUiThread();
-                DesktopCompanionForm mainWin = new DesktopCompanionForm(appUrl, installedExe);
+                UltronBackgroundEngine bgEngine = new UltronBackgroundEngine(appUrl);
                 HotkeyWindow hotkeyWin = new HotkeyWindow(
-                    delegate { TogglePrimaryUi(appUrl, mainWin); },
-                    delegate { mainWin.TriggerDirectListen(); }
+                    delegate { LaunchDesktopAppWindow(appUrl, false); },
+                    delegate { bgEngine.TriggerDirectListen(); }
                 );
 
                 HttpListener listener = new HttpListener();
@@ -2845,34 +2479,23 @@ namespace UltronPcAgent
 
                 NotifyIcon tray = new NotifyIcon();
                 tray.Icon = SystemIcons.Shield;
-                tray.Text = "ULTRON Desktop — Listening for 'Hey Ultron' (Ctrl+Alt+U)";
+                tray.Text = "ULTRON Desktop — 'Hey Ultron' Active (Ctrl+Alt+U / Ctrl+Alt+Space)";
                 tray.Visible = true;
-                tray.DoubleClick += delegate
-                {
-                    OpenOrFocusPrimaryUi(appUrl, mainWin);
-                };
+                tray.DoubleClick += delegate { LaunchDesktopAppWindow(appUrl, false); };
 
                 ContextMenuStrip menu = new ContextMenuStrip();
-                ToolStripMenuItem headerItem = new ToolStripMenuItem("ULTRON Desktop AI — Home-Screen Wake Active");
+                ToolStripMenuItem headerItem = new ToolStripMenuItem("ULTRON AI Desktop Service");
                 headerItem.Enabled = false;
                 menu.Items.Add(headerItem);
                 menu.Items.Add(new ToolStripSeparator());
 
-                ToolStripMenuItem openUiItem = new ToolStripMenuItem("Open ULTRON Desktop App (Ctrl+Alt+U)");
-                openUiItem.Click += delegate { OpenOrFocusPrimaryUi(appUrl, mainWin); };
+                ToolStripMenuItem openUiItem = new ToolStripMenuItem("Open ULTRON Web App (Ctrl+Alt+U)");
+                openUiItem.Click += delegate { LaunchDesktopAppWindow(appUrl, false); };
                 menu.Items.Add(openUiItem);
 
                 ToolStripMenuItem listenNowItem = new ToolStripMenuItem("Speak Command Now (Ctrl+Alt+Space)");
-                listenNowItem.Click += delegate { mainWin.TriggerDirectListen(); };
+                listenNowItem.Click += delegate { bgEngine.TriggerDirectListen(); };
                 menu.Items.Add(listenNowItem);
-
-                ToolStripMenuItem quickHudItem = new ToolStripMenuItem("Quick Compact HUD (Offline Backup)");
-                quickHudItem.Click += delegate
-                {
-                    if (mainWin.Visible) mainWin.Hide();
-                    else { mainWin.Show(); mainWin.WindowState = FormWindowState.Normal; NativeWin32.ForceForegroundWindow(mainWin.Handle); }
-                };
-                menu.Items.Add(quickHudItem);
 
                 menu.Items.Add(new ToolStripSeparator());
 
@@ -2880,18 +2503,18 @@ namespace UltronPcAgent
                 wakeItem.Checked = true;
                 wakeItem.Click += delegate
                 {
-                    bool next = !mainWin.WakeListeningEnabled;
-                    mainWin.SetWakeListening(next);
+                    bool next = !bgEngine.WakeListeningEnabled;
+                    bgEngine.SetWakeListening(next);
                     wakeItem.Checked = next;
                 };
                 menu.Items.Add(wakeItem);
 
-                ToolStripMenuItem ttsItem = new ToolStripMenuItem("Natural Neural Voice Replies");
-                ttsItem.Checked = mainWin.VoiceRepliesEnabled;
+                ToolStripMenuItem ttsItem = new ToolStripMenuItem("Neural Voice Replies");
+                ttsItem.Checked = bgEngine.VoiceRepliesEnabled;
                 ttsItem.Click += delegate
                 {
-                    mainWin.VoiceRepliesEnabled = !mainWin.VoiceRepliesEnabled;
-                    ttsItem.Checked = mainWin.VoiceRepliesEnabled;
+                    bgEngine.VoiceRepliesEnabled = !bgEngine.VoiceRepliesEnabled;
+                    ttsItem.Checked = bgEngine.VoiceRepliesEnabled;
                 };
                 menu.Items.Add(ttsItem);
 
@@ -2912,6 +2535,7 @@ namespace UltronPcAgent
                 ToolStripMenuItem exitItem = new ToolStripMenuItem("Stop & Exit ULTRON Desktop");
                 exitItem.Click += delegate
                 {
+                    bgEngine.StopWakeListener();
                     try { listener.Stop(); } catch { }
                     try { hotkeyWin.Close(); } catch { }
                     tray.Visible = false;
@@ -2921,18 +2545,15 @@ namespace UltronPcAgent
 
                 tray.ContextMenuStrip = menu;
 
-                // Force window handle & start always-on Wake-Word listener automatically on launch
-                IntPtr forceHandle = mainWin.Handle;
-                mainWin.StartWakeListenerAuto();
-
+                bgEngine.StartWakeListenerAuto();
                 if (!startHiddenTray)
                 {
-                    OpenOrFocusPrimaryUi(appUrl, mainWin);
-                    OverlayHudForm.ShowActionPill("ULTRON Ready • Say 'Hey Ultron'", 2600);
+                    LaunchDesktopAppWindow(appUrl, false);
+                    OverlayHudForm.ShowActionPill("ULTRON Ready • Say 'Hey Ultron'", 2500);
                 }
                 else
                 {
-                    OverlayHudForm.ShowActionPill("ULTRON Listening • Say 'Hey Ultron'", 2400);
+                    OverlayHudForm.ShowActionPill("ULTRON Listening • Say 'Hey Ultron'", 2200);
                 }
                 Application.Run();
             }
@@ -2950,11 +2571,7 @@ namespace UltronPcAgent
                 {
                     for (int attempt = 0; attempt < 4; attempt++)
                     {
-                        try
-                        {
-                            File.Copy(currentExe, targetExe, true);
-                            break;
-                        }
+                        try { File.Copy(currentExe, targetExe, true); break; }
                         catch
                         {
                             if (attempt == 3) throw;
@@ -2970,10 +2587,7 @@ namespace UltronPcAgent
                 string startMenuDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs");
                 CreateShortcut(Path.Combine(startMenuDir, "ULTRON Desktop.lnk"), targetExe, installDir);
             }
-            catch
-            {
-                targetExe = currentExe;
-            }
+            catch { targetExe = currentExe; }
             return targetExe;
         }
 
@@ -2994,7 +2608,7 @@ namespace UltronPcAgent
             catch { }
         }
 
-        public static bool LaunchDesktopAppWindow(string baseUrl, bool quickListen, string prefillQuery = null)
+        public static bool LaunchDesktopAppWindow(string baseUrl, bool quickListen)
         {
             try
             {
@@ -3009,22 +2623,19 @@ namespace UltronPcAgent
                 }
 
                 string url = baseUrl;
-                if (quickListen)
-                {
-                    url += (url.Contains("?") ? "&" : "?") + "quickListen=1";
-                }
+                if (quickListen) url += (url.Contains("?") ? "&" : "?") + "quickListen=1";
+
                 Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-                int winW = Math.Min(490, Math.Max(420, wa.Width / 3));
-                int winH = Math.Min(860, wa.Height - 28);
+                int winW = Math.Min(500, Math.Max(420, wa.Width / 3));
+                int winH = Math.Min(880, wa.Height - 28);
                 int posX = wa.Right - winW - 14;
                 int posY = wa.Top + 14;
 
-                string edge64 = @"C:\Program Files\Microsoft\Edge\Application\msedge.exe";
-                string edge86 = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
                 string chrome64 = @"C:\Program Files\Google\Chrome\Application\chrome.exe";
                 string chrome86 = @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe";
+                string edge86 = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+                string edge64 = @"C:\Program Files\Microsoft\Edge\Application\msedge.exe";
 
-                // Prefer Chrome first so native Web Speech Recognition works reliably alongside Meeting Mode
                 string browser = File.Exists(chrome64) ? chrome64 : File.Exists(chrome86) ? chrome86 : File.Exists(edge86) ? edge86 : File.Exists(edge64) ? edge64 : null;
                 if (browser != null)
                 {
